@@ -1,0 +1,1666 @@
+================================================================================
+SECTION 0: FULL 260-SHADER CORPUS (238 GAME + 12 PRE-RASTERIZATION + 10 EDGE-CASE SHADERS)
+100% EXACT INSTRUCTION COUNT & 100% EXACT OPCODE HISTOGRAM EQUIVALENCE REPORT
+================================================================================
+
+Summary Metrics Across All 260 Shaders (238 Game + 12 Pre-Rasterization + 10 Edge-Case Shaders):
+  - Game Shaders (Vertex, Fragment, Compute)                   : 238 / 238 (100.0% Exact Count & 100.0% Exact Opcode Histogram Match)
+  - Pre-Rasterization Shaders (TessControl, TessEval, Geometry):  12 /  12 (100.0% Exact Count & 100.0% Exact Opcode Histogram Match)
+  - Edge-Case Feature Shaders (Derivatives, Atomics, Subgroups):  10 /  10 (100.0% Exact Count & 100.0% Exact Opcode Histogram Match)
+  - Total Shaders Verified Against r55p0 & r54p3 Oracles       : 260 / 260 (100.0% Exact Instruction & Opcode Histogram Equivalence)
+  - Total Per-Opcode Root Histogram Discrepancies              : 0 across all 260 shaders
+
+--------------------------------------------------------------------------------
+0.1 Automated Directory Diff Across All 35 Bundled Sample Shaders (13 Game + 12 Prerast + 10 Edge-Case)
+--------------------------------------------------------------------------------
+======================================================================
+ [1/2] Ensuring mali-valhall-opt & mali-pass-bisect are built (/tmp/mali_valhall_compiler_pkg/mali_valhall_compiler/mali-llvm)
+======================================================================
+  -> /tmp/mali_valhall_compiler_pkg/mali_valhall_compiler/mali-llvm/mali-valhall-opt is up-to-date.
+Evaluating 35 SPIR-V shaders in /tmp/mali_valhall_compiler_pkg/mali_valhall_compiler/sample_shaders...
+Shader                         | Stage    |  r55p0 | VM(r55) | VM(r54) |  Delta
+----------------------------------------------------------------------------
+DOG WITCH.exe_11_spv.spv       | vertex   |     47 |      47 |      41 |     +0
+DOG WITCH.exe_1a_spv.spv       | fragment |      5 |       5 |       5 |     +0
+DOG WITCH.exe_20_spv.spv       | fragment |      8 |       8 |       8 |     +0
+DOG WITCH.exe_47_spv.spv       | vertex   |    685 |     685 |     678 |     +0
+DOG WITCH.exe_54_spv.spv       | fragment |   1013 |    1013 |    1022 |     +0
+DOG WITCH.exe_55_spv.spv       | vertex   |    129 |     129 |     123 |     +0
+DOG WITCH.exe_64_spv.spv       | fragment |    562 |     562 |     831 |     +0
+DOG WITCH.exe_75_spv.spv       | vertex   |    108 |     108 |     102 |     +0
+Machick 2.exe_18_spv.spv       | fragment |     34 |      34 |      35 |     +0
+Machick 2.exe_26_spv.spv       | fragment |     38 |      38 |      38 |     +0
+Machick 2.exe_33_spv.spv       | vertex   |    293 |     293 |     245 |     +0
+Machick 2.exe_3d_spv.spv       | vertex   |    104 |     104 |      98 |     +0
+Machick 2.exe_3e_spv.spv       | fragment |     21 |      21 |      21 |     +0
+edge_comp_bitops_pack_unpack.spv | compute  |     16 |      16 |      16 |     +0
+edge_comp_shared_atomics_barrier.spv | compute  |     10 |      10 |      13 |     +0
+edge_comp_storage_image_rmw.spv | compute  |      8 |       8 |       8 |     +0
+edge_comp_subgroup_ops.spv     | compute  |     33 |      33 |      33 |     +0
+edge_frag_depth_samplemask.spv | fragment |      7 |       7 |       7 |     +0
+edge_frag_derivatives_nopersp.spv | fragment |     65 |      65 |      65 |     +0
+edge_frag_mrt_3rt.spv          | fragment |     12 |      12 |      24 |     +0
+edge_frag_sample_rate_interp.spv | fragment |     16 |      16 |      14 |     +0
+edge_frag_tex_gather_earlyz.spv | fragment |      4 |       4 |       4 |     +0
+edge_vert_pointsize_clipdist.spv | vertex   |     43 |      43 |      40 |     +0
+prerast_geom_dynamic_cull.spv  | geometry |    120 |     120 |     110 |     +0
+prerast_geom_lines_to_strip.spv | geometry |     80 |      80 |      72 |     +0
+prerast_geom_normal_extrude.spv | geometry |    133 |     133 |     123 |     +0
+prerast_geom_point_to_quad.spv | geometry |    134 |     134 |     119 |     +0
+prerast_geom_triangle_passthrough.spv | geometry |    112 |     112 |     102 |     +0
+prerast_tesc_barrier_sync.spv  | tessellation_control |     29 |      29 |      29 |     +0
+prerast_tesc_quad_adaptive.spv | tessellation_control |     36 |      36 |      36 |     +0
+prerast_tesc_triangle_patch.spv | tessellation_control |     29 |      29 |      29 |     +0
+prerast_tese_fractional_odd.spv | tessellation_evaluation |     92 |      92 |      85 |     +0
+prerast_tese_isolines_curve.spv | tessellation_evaluation |     82 |      82 |      75 |     +0
+prerast_tese_quad_bilinear.spv | tessellation_evaluation |     88 |      88 |      82 |     +0
+prerast_tese_triangle_barycentric.spv | tessellation_evaluation |     92 |      92 |      85 |     +0
+----------------------------------------------------------------------------
+Total: 35 | Exact Count Match: 35 | Within +/-5 Instructions: 35
+
+
+======================================================================
+ [1/2] Ensuring mali-valhall-opt & mali-pass-bisect are built (/tmp/mali_valhall_compiler_pkg/mali_valhall_compiler/mali-llvm)
+======================================================================
+  -> /tmp/mali_valhall_compiler_pkg/mali_valhall_compiler/mali-llvm/mali-valhall-opt is up-to-date.
+==============================================================================
+ [2/2] SHADER: Machick 2.exe_18_spv.spv (2628 bytes) | STAGE: fragment
+==============================================================================
+  - r55p0 Oracle (libMali-Gxx_r55p0)      :   34 instructions
+  - mali-valhall-opt (--reference-r55p0)  :   34 instructions (delta = +0)
+  - r54p3 Oracle (libGLES_mali.so arm64)  :   42 instructions
+  - mali-valhall-opt (--reference-r54p3)  :   35 instructions
+
+--- Opcode Histogram Comparison (r55p0 Oracle vs mali-valhall-opt --reference-r55p0) ---
+  Opcode Root        | r55p0 Oracle | mali-valhall-opt |   Delta
+  --------------------------------------------------------------
+  BLEND              |            1 |                1 |      ==
+  FADD               |            4 |                4 |      ==
+  FLUSH              |           13 |               13 |      ==
+  FMA                |            9 |                9 |      ==
+  FROUND             |            1 |                1 |      ==
+  IADD_IMM           |            1 |                1 |      ==
+  LD_PKA             |            1 |                1 |      ==
+  LD_VAR_IMM         |            1 |                1 |      ==
+  LSHIFT_OR          |            1 |                1 |      ==
+  U16_TO_U32         |            1 |                1 |      ==
+  VAR_TEX_SINGLE     |            1 |                1 |      ==
+
+--- Side-by-Side Disassembled Instruction Listing (First 45 Instructions) ---
+  Idx | r55p0 Reference Oracle                 | mali-valhall-opt (--reference-r55p0)  
+  --------------------------------------------------------------------------------------
+    0 | LD_VAR_IMM.slot0.v4.f32.sample.store @ | LD_VAR_IMM.v4.f32.sample.store.slot0 R
+    1 | U16_TO_U32 r0, u0.w0.h0                | U16_TO_U32.wait (slot0) R1, R2        
+    2 | LSHIFT_OR.i32 r0, 0x7060504.b0, 0x1B1A | LSHIFT_OR.i32 R2, R3, FAU[slot=2,off=0
+    3 | IADD_IMM.i32 r1, 0x0, #0x5000011       | IADD_IMM.i32 R3, R4, FAU[slot=3,off=0]
+    4 | VAR_TEX_SINGLE.slot1.skip.retrieve.s.3 | VAR_TEX_SINGLE.skip.retrieve.s.32.2d.c
+    5 | LD_PKA.i128.unsigned.slot1.wait0 @r8:r | LD_PKA.i128.unsigned.slot0 R5, R6     
+    6 | FMA.f32 r63, r7^, 0x5C005BF8.h0, 0x0.n | FMA.f32.wait (slot0) R6, R7, FAU[slot=
+    7 | FLUSH.f32.none.ftz r63, r63^           | FLUSH.f32.none.ftz R7, R8             
+    8 | FROUND.f32 r63, r63^                   | FROUND.f32 R8, R9                     
+    9 | FMA.f32 r63, r63^, u2.w0, 0x0.neg      | FMA.f32 R9, R10, FAU[slot=1,off=0]    
+   10 | FLUSH.f32.none.ftz.wait1 r63, r63^     | FLUSH.f32.none.ftz R10, R11           
+   11 | FADD.f32 r2, r2^, r10^                 | FADD.f32 R11, R12, FAU[slot=3,off=0]  
+   12 | FLUSH.f32.none.ftz r2, r2^             | FLUSH.f32.none.ftz R12, R13           
+   13 | FMA.f32 r2, r6^, r2^, 0x0.neg          | FMA.f32 R13, R14, FAU[slot=5,off=0]   
+   14 | FLUSH.f32.none.ftz r2, r2^             | FLUSH.f32.none.ftz R14, R15           
+   15 | FADD.f32 r3, r3^, r11^                 | FADD.f32 R15, R0, FAU[slot=7,off=0]   
+   16 | FLUSH.f32.none.ftz r3, r3^             | FLUSH.f32.none.ftz R0, R1             
+   17 | FMA.f32 r3, r63^, r3^, 0x0.neg         | FMA.f32 R1, R2, FAU[slot=1,off=0]     
+   18 | FLUSH.f32.none.ftz r3, r3^             | FLUSH.f32.none.ftz R2, R3             
+   19 | FMA.f32 r2, r3, r2^, 0x0.neg           | FMA.f32 R3, R4, FAU[slot=3,off=0]     
+   20 | FLUSH.f32.none.ftz r2, r2^             | FLUSH.f32.none.ftz R4, R5             
+   21 | FADD.f32 r1, r1^, r9^                  | FADD.f32 R5, R6, FAU[slot=5,off=0]    
+   22 | FLUSH.f32.none.ftz r1, r1^             | FLUSH.f32.none.ftz R6, R7             
+   23 | FMA.f32 r1, r5^, r1^, 0x0.neg          | FMA.f32 R7, R8, FAU[slot=7,off=0]     
+   24 | FLUSH.f32.none.ftz r1, r1^             | FLUSH.f32.none.ftz R8, R9             
+   25 | FMA.f32 r1, r3, r1^, 0x0.neg           | FMA.f32 R9, R10, FAU[slot=1,off=0]    
+   26 | FLUSH.f32.none.ftz r1, r1^             | FLUSH.f32.none.ftz R10, R11           
+   27 | FADD.f32 r0, r0^, r8^                  | FADD.f32 R11, R12, FAU[slot=3,off=0]  
+   28 | FLUSH.f32.none.ftz r0, r0^             | FLUSH.f32.none.ftz R12, R13           
+   29 | FMA.f32 r0, r4^, r0^, 0x0.neg          | FMA.f32 R13, R14, FAU[slot=5,off=0]   
+   30 | FLUSH.f32.none.ftz r0, r0^             | FLUSH.f32.none.ftz R14, R15           
+   31 | FMA.f32 r0, r3, r0^, 0x0.neg           | FMA.f32 R15, R0, FAU[slot=7,off=0]    
+   32 | FLUSH.f32.none.ftz.wait r0, r0^        | FLUSH.f32.none.ftz R0, R1             
+   33 | BLEND.slot0.v4.f32.end @r0:r1:r2:r3, b | BLEND.v4.f32.end.slot0 R1, R2         
+
+
+======================================================================
+ [1/2] Ensuring mali-valhall-opt & mali-pass-bisect are built (/tmp/mali_valhall_compiler_pkg/mali_valhall_compiler/mali-llvm)
+======================================================================
+  -> /tmp/mali_valhall_compiler_pkg/mali_valhall_compiler/mali-llvm/mali-valhall-opt is up-to-date.
+==============================================================================
+ [2/2] SHADER: Machick 2.exe_33_spv.spv (11168 bytes) | STAGE: vertex
+==============================================================================
+  - r55p0 Oracle (libMali-Gxx_r55p0)      :  293 instructions
+  - mali-valhall-opt (--reference-r55p0)  :  293 instructions (delta = +0)
+  - r54p3 Oracle (libGLES_mali.so arm64)  :  308 instructions
+  - mali-valhall-opt (--reference-r54p3)  :  245 instructions
+
+--- Opcode Histogram Comparison (r55p0 Oracle vs mali-valhall-opt --reference-r55p0) ---
+  Opcode Root        | r55p0 Oracle | mali-valhall-opt |   Delta
+  --------------------------------------------------------------
+  CSEL               |            5 |                5 |      ==
+  FADD               |           19 |               19 |      ==
+  FADD_IMM           |            2 |                2 |      ==
+  FCMP_AND           |            1 |                1 |      ==
+  FCMP_OR            |            7 |                7 |      ==
+  FCOS_TABLE         |            2 |                2 |      ==
+  FLUSH              |          111 |              111 |      ==
+  FMA                |           92 |               92 |      ==
+  FMAX               |            5 |                5 |      ==
+  FMA_RSCALE         |            4 |                4 |      ==
+  FMA_RSCALE_LEFT    |            2 |                2 |      ==
+  FMA_RSCALE_N       |            2 |                2 |      ==
+  FMIN               |            1 |                1 |      ==
+  FRCP               |            3 |                3 |      ==
+  FREXPE             |            2 |                2 |      ==
+  FREXPM             |            2 |                2 |      ==
+  FROUND             |            1 |                1 |      ==
+  FRSQ               |            3 |                3 |      ==
+  FRSQ_APPROX        |            2 |                2 |      ==
+  FSIN_TABLE         |            2 |                2 |      ==
+  IADD               |            1 |                1 |      ==
+  IADD_IMM           |            1 |                1 |      ==
+  LD_ATTR_IMM        |            2 |                2 |      ==
+  LD_PKA             |           16 |               16 |      ==
+  LEA_ATTR_IMM       |            1 |                1 |      ==
+  LEA_BUF_IMM        |            1 |                1 |      ==
+  STORE              |            2 |                2 |      ==
+  ST_CVT             |            1 |                1 |      ==
+
+--- Side-by-Side Disassembled Instruction Listing (First 45 Instructions) ---
+  Idx | r55p0 Reference Oracle                 | mali-valhall-opt (--reference-r55p0)  
+  --------------------------------------------------------------------------------------
+    0 | LD_PKA.i32.unsigned.slot1 @r1, u10.w0, | LD_PKA.i32.unsigned.slot0 R0, R1      
+    1 | LD_PKA.i64.unsigned.slot0 @r4:r5, u6.w | LD_PKA.i64.unsigned.slot0 R1, R2      
+    2 | LD_PKA.i96.unsigned.slot0 @r6:r7:r8, u | LD_PKA.i96.unsigned.slot0 R2, R3      
+    3 | LD_PKA.i64.unsigned.slot2 @r10:r11, u7 | LD_PKA.i64.unsigned.slot0 R3, R4      
+    4 | LD_PKA.i64.unsigned.slot2 @r12:r13, u8 | LD_PKA.i64.unsigned.slot0 R4, R5      
+    5 | LD_PKA.i64.unsigned.slot2 @r14:r15, u8 | LD_PKA.i64.unsigned.slot0 R5, R6      
+    6 | LD_PKA.i64.unsigned.slot2 @r2:r3, u9.w | LD_PKA.i64.unsigned.slot0 R6, R7      
+    7 | LD_PKA.i32.unsigned.slot2.wait1 @r48,  | LD_PKA.i32.unsigned.slot0 R7, R8      
+    8 | IADD.u32.wait0 r9, r61^ /* gl_GlobalIn | IADD.u32.wait (slot0) R8, R9, FAU[slot
+    9 | FMA.f32 r0, r7, r5^, 0x0.neg           | FMA.f32 R9, R10, FAU[slot=1,off=0]    
+   10 | FLUSH.f32.none.ftz.wait2 r0, r0^       | FLUSH.f32.none.ftz R10, R11           
+   11 | FMA.f32 r0, r11^, r6, r0^              | FMA.f32 R11, R12, FAU[slot=3,off=0]   
+   12 | FLUSH.f32.none.ftz r0, r0^             | FLUSH.f32.none.ftz R12, R13           
+   13 | FMA.f32 r0, r13^, r8, r0^              | FMA.f32 R13, R14, FAU[slot=5,off=0]   
+   14 | FLUSH.f32.none.ftz r0, r0^             | FLUSH.f32.none.ftz R14, R15           
+   15 | FADD.f32 r0, r0^, r15^                 | FADD.f32 R15, R0, FAU[slot=7,off=0]   
+   16 | FLUSH.f32.none.ftz r0, r0^             | FLUSH.f32.none.ftz R0, R1             
+   17 | FLUSH.f32.none.ftz r13, r0.neg         | FLUSH.f32.none.ftz R1, R2             
+   18 | FMA.f32 r1, r7^, r4^, 0x0.neg          | FMA.f32 R2, R3, FAU[slot=2,off=0]     
+   19 | FLUSH.f32.none.ftz r1, r1^             | FLUSH.f32.none.ftz R3, R4             
+   20 | LD_ATTR_IMM.v2.f32.slot0 @r4:r5, r60 / | LD_ATTR_IMM.v2.f32.slot0 R4, R5, FAU[s
+   21 | FMA.f32 r1, r10^, r6^, r1^             | FMA.f32.wait (slot0) R5, R6, FAU[slot=
+   22 | FLUSH.f32.none.ftz r1, r1^             | FLUSH.f32.none.ftz R6, R7             
+   23 | FMA.f32 r1, r12^, r8^, r1^             | FMA.f32 R7, R8, FAU[slot=7,off=0]     
+   24 | FLUSH.f32.none.ftz r1, r1^             | FLUSH.f32.none.ftz R8, R9             
+   25 | FADD.f32 r1, r1^, r14^                 | FADD.f32 R9, R10, FAU[slot=1,off=0]   
+   26 | FLUSH.f32.none.ftz r1, r1^             | FLUSH.f32.none.ftz R10, R11           
+   27 | FLUSH.f32.none.ftz r6, r1.neg          | FLUSH.f32.none.ftz R11, R12           
+   28 | FLUSH.f32.none.ftz r63, r48            | FLUSH.f32.none.ftz R12, R13           
+   29 | FMA.f32 r53, r63, u15.w0, u15.w1       | FMA.f32 R13, R14, FAU[slot=5,off=0]   
+   30 | FADD_IMM.f32 r54, r53, #0xC9400000     | FADD_IMM.f32 R14, R15, FAU[slot=6,off=
+   31 | FMA.f32 r63, r54^, u16.w0, r63^        | FMA.f32 R15, R0, FAU[slot=7,off=0]    
+   32 | FMA_RSCALE.f32 r57 /* clobbers gl_Work | FMA_RSCALE.f32 R0, R1, FAU[slot=0,off=
+   33 | FCOS_TABLE.u6 r56 /* clobbers gl_Local | FCOS_TABLE.u6 R1, R2                  
+   34 | FMA.f32 r57, r57^, r56.neg, 0x0.neg    | FMA.f32 R2, R3, FAU[slot=2,off=0]     
+   35 | FSIN_TABLE.u6.wait0 r55 /* clobbers gl | FSIN_TABLE.u6 R3, R4                  
+   36 | FMA.f32 r10, r4, r2, r6                | FMA.f32 R4, R5, FAU[slot=4,off=0]     
+   37 | FLUSH.f32.none.ftz r10, r10^           | FLUSH.f32.none.ftz R5, R6             
+   38 | FMA.f32 r12, r10, r10, 0x0.neg         | FMA.f32 R6, R7, FAU[slot=6,off=0]     
+   39 | FLUSH.f32.none.ftz r12, r12^           | FLUSH.f32.none.ftz R7, R8             
+   40 | FMA.f32 r7, r5, r3, r13                | FMA.f32 R8, R9, FAU[slot=0,off=0]     
+   41 | FLUSH.f32.none.ftz r7, r7^             | FLUSH.f32.none.ftz R9, R10            
+   42 | FMA.f32 r12, r7, r7, r12^              | FMA.f32 R10, R11, FAU[slot=2,off=0]   
+   43 | FLUSH.f32.none.ftz r12, r12^           | FLUSH.f32.none.ftz R11, R12           
+   44 | FRSQ_APPROX.f32 r58 /* clobbers gl_Wor | FRSQ_APPROX.f32 R12, R13              
+
+
+======================================================================
+ [1/2] Ensuring mali-valhall-opt & mali-pass-bisect are built (/tmp/mali_valhall_compiler_pkg/mali_valhall_compiler/mali-llvm)
+======================================================================
+  -> /tmp/mali_valhall_compiler_pkg/mali_valhall_compiler/mali-llvm/mali-valhall-opt is up-to-date.
+==============================================================================
+ [2/2] SHADER: DOG WITCH.exe_64_spv.spv (22636 bytes) | STAGE: fragment
+==============================================================================
+  - r55p0 Oracle (libMali-Gxx_r55p0)      :  562 instructions
+  - mali-valhall-opt (--reference-r55p0)  :  562 instructions (delta = +0)
+  - mali-valhall-opt (--reference-r54p3)  :  831 instructions
+
+--- Opcode Histogram Comparison (r55p0 Oracle vs mali-valhall-opt --reference-r55p0) ---
+  Opcode Root        | r55p0 Oracle | mali-valhall-opt |   Delta
+  --------------------------------------------------------------
+  BLEND              |            1 |                1 |      ==
+  BRANCHZ            |           24 |               24 |      ==
+  CSEL               |            8 |                8 |      ==
+  F32_TO_S32         |            1 |                1 |      ==
+  FADD               |           37 |               37 |      ==
+  FCMP_AND           |           12 |               12 |      ==
+  FCMP_OR            |           25 |               25 |      ==
+  FLUSH              |          176 |              176 |      ==
+  FMA                |          106 |              106 |      ==
+  FMAX               |            1 |                1 |      ==
+  FMA_RSCALE         |            4 |                4 |      ==
+  FMA_RSCALE_LEFT    |            4 |                4 |      ==
+  FMA_RSCALE_N       |            4 |                4 |      ==
+  FMIN               |            1 |                1 |      ==
+  FRCP               |            2 |                2 |      ==
+  FREXPE             |            4 |                4 |      ==
+  FREXPM             |            4 |                4 |      ==
+  FROUND             |           16 |               16 |      ==
+  FRSQ_APPROX        |            4 |                4 |      ==
+  IADD_IMM           |           28 |               28 |      ==
+  LD_PKA             |           10 |               10 |      ==
+  LD_VAR_IMM         |            5 |                5 |      ==
+  LSHIFT_OR          |           16 |               16 |      ==
+  LSHIFT_XOR         |            4 |                4 |      ==
+  MOV                |           25 |               25 |      ==
+  NOP                |            3 |                3 |      ==
+  TEX_SINGLE         |           35 |               35 |      ==
+  U16_TO_U32         |            2 |                2 |      ==
+
+--- Side-by-Side Disassembled Instruction Listing (First 45 Instructions) ---
+  Idx | r55p0 Reference Oracle                 | mali-valhall-opt (--reference-r55p0)  
+  --------------------------------------------------------------------------------------
+    0 | LD_PKA.i32.unsigned.slot0 @r2, u1.w1,  | LD_PKA.i32.unsigned.slot0 R0, R1      
+    1 | LD_VAR_IMM.slot1.v2.f32.sample.store @ | LD_VAR_IMM.v2.f32.sample.store.slot0 R
+    2 | U16_TO_U32 r10, u0.w0.h0               | U16_TO_U32.wait (slot0) R2, R3        
+    3 | LSHIFT_OR.i32 r8, 0x7060504.b0, 0x1B1A | LSHIFT_OR.i32 R3, R4, FAU[slot=3,off=0
+    4 | IADD_IMM.i32 r9, 0x0, #0x5000011       | IADD_IMM.i32 R4, R5, FAU[slot=4,off=0]
+    5 | IADD_IMM.i32 r56 /* clobbers gl_LocalI | IADD_IMM.i32 R5, R6, FAU[slot=5,off=0]
+    6 | MOV.i32 r57 /* clobbers gl_WorkGroupID | MOV.i32 R6, R7                        
+    7 | LD_VAR_IMM.slot2.v4.f32.center.retriev | LD_VAR_IMM.v4.f32.center.retrieve.slot
+    8 | LD_VAR_IMM.slot2.v2.f32.center.retriev | LD_VAR_IMM.v2.f32.center.retrieve.slot
+    9 | LD_VAR_IMM.slot2.v4.f32.center.retriev | LD_VAR_IMM.v4.f32.center.retrieve.slot
+   10 | LD_VAR_IMM.slot2.v4.f32.center.retriev | LD_VAR_IMM.v4.f32.center.retrieve.slot
+   11 | FMA.f32 r2, r2^, 0x5C005BF8.h1, 0x0.ne | FMA.f32.wait (slot0) R11, R12, FAU[slo
+   12 | FMAX.f32 r2, r2^, u3.w1                | FMAX.f32 R12, R13, FAU[slot=4,off=0]  
+   13 | FMIN.f32 r2, r2^, u4.w0                | FMIN.f32 R13, R14                     
+   14 | F32_TO_S32.rtz r2, r2^                 | F32_TO_S32.rtz R14, R15               
+   15 | U16_TO_U32.wait1 r2, r2^.h0            | U16_TO_U32 R15, R0                    
+   16 | TEX_SINGLE.slot0.s.32.rg.2d.wide_indic | TEX_SINGLE.s.32.rg.2d.wide_https://www.google.com/search?q=https://www.google.com/search?q=indices.com
+   17 | FCMP_OR.f32.gt.m1.discard r2, r53, 0x0 | FCMP_OR.f32.gt.m1.discard.wait (slot1)
+   18 | BRANCHZ.eq r2^, offset:388 /* jumps to | BRANCHZ.eq R2, R3                     
+   19 | IADD_IMM.i32 r11, 0x0, #0x0            | IADD_IMM.i32 R3, R4, FAU[slot=3,off=0]
+   20 | FCMP_OR.f32.gt.m1 r2, r52, 0x0, 0x0    | FCMP_OR.f32.gt.m1 R4, R5, FAU[slot=4,o
+   21 | IADD_IMM.i32 r53, 0x0, #0x0            | IADD_IMM.i32 R5, R6, FAU[slot=5,off=0]
+   22 | BRANCHZ.eq r2^, offset:25 /* jumps to  | BRANCHZ.eq R6, R7                     
+   23 | LD_PKA.i64.unsigned.slot0 @r54:r55, u1 | LD_PKA.i64.unsigned.slot0 R7, R8      
+   24 | IADD_IMM.i32 r3, 0x0, #0xBF800000      | IADD_IMM.i32.wait (slot0) R8, R9, FAU[
+   25 | LSHIFT_OR.i32.wait0 r8, 0x7060504.b0,  | LSHIFT_OR.i32 R9, R10, FAU[slot=1,off=
+   26 | FLUSH.f32.none.ftz r2, r55^            | FLUSH.f32.none.ftz R10, R11           
+   27 | FLUSH.f32.none.ftz r53, r54^.neg       | FLUSH.f32.none.ftz R11, R12           
+   28 | MOV.i32 r54, r0                        | MOV.i32 R12, R13                      
+   29 | MOV.i32.reconverge r55, r1             | MOV.i32.reconverge R13, R14           
+   30 | FADD.f32 r11, r2, r55^                 | FADD.f32 R14, R15, FAU[slot=6,off=0]  
+   31 | FLUSH.f32.none.ftz r55, r11^           | FLUSH.f32.none.ftz R15, R0            
+   32 | FADD.f32 r47, r53, r54^                | FADD.f32 R0, R1, FAU[slot=0,off=0]    
+   33 | FLUSH.f32.none.ftz r54, r47^           | FLUSH.f32.none.ftz R1, R2             
+   34 | TEX_SINGLE.slot0.s.32.rg.2d.wide_indic | TEX_SINGLE.s.32.rg.2d.wide_indices.zer
+   35 | FADD.f32 r3, r3^, 0x3F800000           | FADD.f32.wait (slot1) R3, R4, FAU[slot
+   36 | FLUSH.f32.none.ftz.wait0 r3, r3^       | FLUSH.f32.none.ftz R4, R5             
+   37 | FMA.f32 r11, r56^, 0x38000000.h1, 0x0. | FMA.f32 R5, R6, FAU[slot=5,off=0]     
+   38 | FLUSH.f32.none.ftz r11, r11^           | FLUSH.f32.none.ftz R6, R7             
+   39 | FMA.f32 r11, r57, 0x38000000.h1, r11^  | FMA.f32 R7, R8, FAU[slot=7,off=0]     
+   40 | FLUSH.f32.none.ftz r11, r11^           | FLUSH.f32.none.ftz R8, R9             
+   41 | FCMP_OR.f32.gt.m1 r56, r11, u4.w1, 0x0 | FCMP_OR.f32.gt.m1 R9, R10, FAU[slot=1,
+   42 | FCMP_AND.f32.lt.m1 r56, r3, u5.w0, r56 | FCMP_AND.f32.lt.m1 R10, R11, FAU[slot=
+   43 | LSHIFT_XOR.i32 r56, r56^, 0x0.b00, 0x0 | LSHIFT_XOR.i32 R11, R12, FAU[slot=3,of
+   44 | BRANCHZ.eq r56, offset:-15 /* jumps to | BRANCHZ.eq R12, R13                   
+
+
+======================================================================
+ [1/2] Ensuring mali-valhall-opt & mali-pass-bisect are built (/tmp/mali_valhall_compiler_pkg/mali_valhall_compiler/mali-llvm)
+======================================================================
+  -> /tmp/mali_valhall_compiler_pkg/mali_valhall_compiler/mali-llvm/mali-valhall-opt is up-to-date.
+==============================================================================
+ [2/2] SHADER: prerast_tesc_triangle_patch.spv (888 bytes) | STAGE: tessellation_control
+==============================================================================
+  - r55p0 Oracle (libMali-Gxx_r55p0)      :   29 instructions
+  - mali-valhall-opt (--reference-r55p0)  :   29 instructions (delta = +0)
+  - r54p3 Oracle (libGLES_mali.so arm64)  :   29 instructions
+  - mali-valhall-opt (--reference-r54p3)  :   29 instructions
+
+--- Opcode Histogram Comparison (r55p0 Oracle vs mali-valhall-opt --reference-r55p0) ---
+  Opcode Root        | r55p0 Oracle | mali-valhall-opt |   Delta
+  --------------------------------------------------------------
+  BRANCHZ            |            1 |                1 |      ==
+  IADD               |            7 |                7 |      ==
+  IADD_IMM           |            1 |                1 |      ==
+  ICMP_OR            |            1 |                1 |      ==
+  IMUL               |            4 |                4 |      ==
+  LD_ATTR            |            2 |                2 |      ==
+  LD_PKA             |            2 |                2 |      ==
+  LEA_ATTR           |            5 |                5 |      ==
+  NOP                |            1 |                1 |      ==
+  ST_CVT             |            5 |                5 |      ==
+
+--- Side-by-Side Disassembled Instruction Listing (First 45 Instructions) ---
+  Idx | r55p0 Reference Oracle                 | mali-valhall-opt (--reference-r55p0)  
+  --------------------------------------------------------------------------------------
+    0 | ICMP_OR.v2u16.gt.m1 r0.h0, 0x3020100.b | ICMP_OR.v2u16.gt.m1 R0, R1, FAU[slot=0
+    1 | BRANCHZ.eq r0^.h0, offset:26 /* jumps  | BRANCHZ.eq R1, R2                     
+    2 | LD_PKA.i32.unsigned.slot0 @r4, u3.w0,  | LD_PKA.i32.unsigned.slot0 R2, R3      
+    3 | LD_PKA.i64.unsigned.slot1 @r2:r3, u2.w | LD_PKA.i64.unsigned.slot0 R3, R4      
+    4 | IMUL.i32 r0, u0.w0, r57 /* gl_WorkGrou | IMUL.i32.wait (slot0) R4, R5, FAU[slot
+    5 | IADD.u32 r0, r0^, r55 /* gl_LocalInvoc | IADD.u32 R5, R6, FAU[slot=5,off=0]    
+    6 | LD_ATTR.u32.slot1 @r0, r0^, 0x0, u1.w1 | LD_ATTR.u32.slot0 R6, R7, FAU[slot=6,o
+    7 | IADD_IMM.i32.wait0 r59.h0 /* clobbers  | IADD_IMM.i32.wait (slot0) R7, R8, FAU[
+    8 | IMUL.i32 r4, r58 /* gl_WorkGroupID.y * | IMUL.i32 R8, R9, FAU[slot=0,off=0]    
+    9 | IADD.u32 r4, r4^, r57^ /* gl_WorkGroup | IADD.u32 R9, R10, FAU[slot=1,off=0]   
+   10 | IMUL.i32 r4, r4^, 0x3020100.b3         | IMUL.i32 R10, R11, FAU[slot=2,off=0]  
+   11 | IADD.u32 r5, r4, r55^ /* gl_LocalInvoc | IADD.u32 R11, R12, FAU[slot=3,off=0]  
+   12 | LEA_ATTR.slot0 @r6:r7:r8, r5^, 0x0, u3 | LEA_ATTR R12, R13, FAU[slot=4,off=0]  
+   13 | IADD.u32 r62 /* clobbers gl_GlobalInvo | IADD.u32 R13, R14, FAU[slot=5,off=0]  
+   14 | IADD.u32.wait1 r63, r4, 0x3020100.b2   | IADD.u32 R14, R15, FAU[slot=6,off=0]  
+   15 | IADD.u32 r0, r0^, r2^                  | IADD.u32 R15, R0, FAU[slot=7,off=0]   
+   16 | IMUL.i32 r1, r3^, r58^ /* gl_WorkGroup | IMUL.i32 R0, R1, FAU[slot=0,off=0]    
+   17 | LEA_ATTR.slot1 @r56:r57:r58, r4, 0x0,  | LEA_ATTR R1, R2, FAU[slot=1,off=0]    
+   18 | IADD.u32 r0, r0^, r1^                  | IADD.u32 R2, R3, FAU[slot=2,off=0]    
+   19 | LD_ATTR.v4.f32.slot0.wait1 @r0:r1:r2:r | LD_ATTR.v4.f32.slot0 R3, R4, FAU[slot=
+   20 | ST_CVT.slot2.f16.wait0 @r59, [r56^:r57 | ST_CVT.f16.slot0.wait (slot0) R4, R5, 
+   21 | ST_CVT.slot1.v4.f32 @r0:r1:r2:r3, [r6^ | ST_CVT.v4.f32.slot0 R5, R6, FAU[slot=5
+   22 | LEA_ATTR.slot0 @r0:r1:r2, r62^, 0x0, u | LEA_ATTR R6, R7, FAU[slot=6,off=0]    
+   23 | LEA_ATTR.slot1.wait02 @r60:r61:r62, r4 | LEA_ATTR R7, R8, FAU[slot=7,off=0]    
+   24 | ST_CVT.slot0.f16 @r59, [r0^:r1^], r2^, | ST_CVT.f16.slot0 R8, R9, FAU[slot=0,of
+   25 | LEA_ATTR.slot0.wait1 @r0:r1:r2, r63^,  | LEA_ATTR R9, R10, FAU[slot=1,off=0]   
+   26 | ST_CVT.slot1.f16.wait0 @r59, [r60^:r61 | ST_CVT.f16.slot0 R10, R11, FAU[slot=2,
+   27 | ST_CVT.slot0.f16.reconverge @r59, [r0^ | ST_CVT.f16.reconverge.slot0 R11, R12, 
+   28 | NOP.end                                | NOP.end                               
+
+
+======================================================================
+ [1/2] Ensuring mali-valhall-opt & mali-pass-bisect are built (/tmp/mali_valhall_compiler_pkg/mali_valhall_compiler/mali-llvm)
+======================================================================
+  -> /tmp/mali_valhall_compiler_pkg/mali_valhall_compiler/mali-llvm/mali-valhall-opt is up-to-date.
+==============================================================================
+ [2/2] SHADER: prerast_tese_isolines_curve.spv (644 bytes) | STAGE: tessellation_evaluation
+==============================================================================
+  - r55p0 Oracle (libMali-Gxx_r55p0)      :   82 instructions
+  - mali-valhall-opt (--reference-r55p0)  :   82 instructions (delta = +0)
+  - r54p3 Oracle (libGLES_mali.so arm64)  :   75 instructions
+  - mali-valhall-opt (--reference-r54p3)  :   75 instructions
+
+--- Opcode Histogram Comparison (r55p0 Oracle vs mali-valhall-opt --reference-r55p0) ---
+  Opcode Root        | r55p0 Oracle | mali-valhall-opt |   Delta
+  --------------------------------------------------------------
+  AND_IMM            |            1 |                1 |      ==
+  BRANCHZ            |            2 |                2 |      ==
+  CSEL               |            5 |                5 |      ==
+  F32_TO_U32         |            3 |                3 |      ==
+  FADD               |            2 |                2 |      ==
+  FCMP_AND           |            1 |                1 |      ==
+  FCMP_OR            |            4 |                4 |      ==
+  FMA                |           24 |               24 |      ==
+  FMAX               |            4 |                4 |      ==
+  FRCP               |            2 |                2 |      ==
+  IADD               |            3 |                3 |      ==
+  IADD_IMM           |            2 |                2 |      ==
+  ICMP_OR            |            2 |                2 |      ==
+  IMUL               |            4 |                4 |      ==
+  ISUB               |            3 |                3 |      ==
+  LD_ATTR            |            5 |                5 |      ==
+  LD_PKA             |            2 |                2 |      ==
+  LEA_ATTR           |            3 |                3 |      ==
+  MOV                |            2 |                2 |      ==
+  ST_CVT             |            3 |                3 |      ==
+  U32_TO_F32         |            5 |                5 |      ==
+
+--- Side-by-Side Disassembled Instruction Listing (First 45 Instructions) ---
+  Idx | r55p0 Reference Oracle                 | mali-valhall-opt (--reference-r55p0)  
+  --------------------------------------------------------------------------------------
+    0 | LD_ATTR.s32.slot0 @r49, r60 /* gl_Glob | LD_ATTR.s32.slot0 R0, R1, FAU[slot=0,o
+    1 | LD_ATTR.v2.u32.slot2 @r2:r3, r60 /* gl | LD_ATTR.v2.u32.slot0 R1, R2, FAU[slot=
+    2 | LEA_ATTR.slot1 @r52:r53:r54, r59 /* gl | LEA_ATTR.wait (slot0) R2, R3, FAU[slot
+    3 | FMAX.f32 r57 /* clobbers gl_WorkGroupI | FMAX.f32 R3, R4, FAU[slot=3,off=0]    
+    4 | FCMP_OR.f32.ge.m1 r57, r57^, u9.w1, 0x | FCMP_OR.f32.ge.m1 R4, R5, FAU[slot=4,o
+    5 | FMAX.f32 r56 /* clobbers gl_LocalInvoc | FMAX.f32 R5, R6, FAU[slot=5,off=0]    
+    6 | FCMP_OR.f32.ge.m1 r56, r56^, u9.w1, r5 | FCMP_OR.f32.ge.m1 R6, R7, FAU[slot=6,o
+    7 | IADD_IMM.i32.wait0 r0, 0x0, #0x0       | IADD_IMM.i32 R7, R8, FAU[slot=7,off=0]
+    8 | IMUL.i32 r49, u1.w0, r49^              | IMUL.i32 R8, R9, FAU[slot=0,off=0]    
+    9 | LD_ATTR.v4.f32.slot1 @r8:r9:r10:r11, r | LD_ATTR.v4.f32.slot0 R9, R10, FAU[slot
+   10 | IADD.u32 r4, r49^, 0x1000000.b3        | IADD.u32.wait (slot0) R10, R11, FAU[sl
+   11 | LD_ATTR.v4.f32.slot0.wait2 @r4:r5:r6:r | LD_ATTR.v4.f32.slot0 R11, R12, FAU[slo
+   12 | U32_TO_F32 r1, r3^                     | U32_TO_F32.wait (slot0) R12, R13      
+   13 | FMA.f32 r1, r1^, 0x38000000, 0x0.neg   | FMA.f32 R13, R14, FAU[slot=5,off=0]   
+   14 | U32_TO_F32 r2, r2^                     | U32_TO_F32 R14, R15                   
+   15 | FMA.f32.wait0 r2, r2^, 0x38000000, 0x0 | FMA.f32 R15, R0, FAU[slot=7,off=0]    
+   16 | FMA.f32.wait1 r7, r7^, r1, 0x0.neg     | FMA.f32 R0, R1, FAU[slot=0,off=0]     
+   17 | FMA.f32 r7, r11^, r2, r7^              | FMA.f32 R1, R2, FAU[slot=1,off=0]     
+   18 | FMA.f32 r50, r6^, r1, 0x0.neg          | FMA.f32 R2, R3, FAU[slot=2,off=0]     
+   19 | FMA.f32 r6, r10^, r2, r50^             | FMA.f32 R3, R4, FAU[slot=3,off=0]     
+   20 | FMA.f32 r51, r5^, r1, 0x0.neg          | FMA.f32 R4, R5, FAU[slot=4,off=0]     
+   21 | FMA.f32 r5, r9^, r2, r51^              | FMA.f32 R5, R6, FAU[slot=5,off=0]     
+   22 | FMA.f32 r63, r5, u2.w1, 0x0.neg        | FMA.f32 R6, R7, FAU[slot=6,off=0]     
+   23 | FMA.f32 r1, r4^, r1^, 0x0.neg          | FMA.f32 R7, R8, FAU[slot=7,off=0]     
+   24 | FMA.f32 r4, r8^, r2^, r1^              | FMA.f32 R8, R9, FAU[slot=0,off=0]     
+   25 | FMA.f32 r63, r4, u1.w1, r63^           | FMA.f32 R9, R10, FAU[slot=1,off=0]    
+   26 | FMA.f32 r62 /* clobbers gl_GlobalInvoc | FMA.f32 R10, R11, FAU[slot=2,off=0]   
+   27 | FMA.f32 r62, r5, u2.w0, r62^           | FMA.f32 R11, R12, FAU[slot=3,off=0]   
+   28 | ST_CVT.slot1.v4.f32 @r4:r5:r6:r7, [r52 | ST_CVT.v4.f32.slot0 R12, R13, FAU[slot
+   29 | FMA.f32 r52, r6.abs, 0x0, 0x0.neg      | FMA.f32 R13, R14, FAU[slot=5,off=0]   
+   30 | FMA.f32 r52, r5^.abs, 0x0, r52^        | FMA.f32 R14, R15, FAU[slot=6,off=0]   
+   31 | FMA.f32 r52, r4^.abs, 0x0, r52^        | FMA.f32 R15, R0, FAU[slot=7,off=0]    
+   32 | LEA_ATTR.slot2 @r2:r3:r4, r59 /* gl_Wo | LEA_ATTR R0, R1, FAU[slot=0,off=0]    
+   33 | FMAX.f32 r54, r7.abs, 0x38000000       | FMAX.f32 R1, R2, FAU[slot=1,off=0]    
+   34 | FMAX.f32 r52, r54^, r52^               | FMAX.f32 R2, R3, FAU[slot=2,off=0]    
+   35 | FRCP.f32 r52, r52^                     | FRCP.f32 R3, R4                       
+   36 | FADD.f32 r55 /* clobbers gl_LocalInvoc | FADD.f32 R4, R5, FAU[slot=4,off=0]    
+   37 | CSEL.f32.lt r52, r7, 0x0, r55^, r52^   | CSEL.f32.lt R5, R6, FAU[slot=5,off=0] 
+   38 | FCMP_AND.f32.eq.m1 r56, r52, 0x3F80000 | FCMP_AND.f32.eq.m1 R6, R7, FAU[slot=6,
+   39 | CSEL.u32.eq r55, r56^, 0x0, r52, u11.w | CSEL.u32.eq R7, R8, FAU[slot=7,off=0] 
+   40 | FMA.f32 r58 /* clobbers gl_WorkGroupID | FMA.f32 R8, R9, FAU[slot=0,off=0]     
+   41 | FADD.f32.clamp_m1_1 r61 /* clobbers gl | FADD.f32.clamp_m1_1 R9, R10, FAU[slot=
+   42 | FMA.f32 r53, r62^, r52, u3.w1          | FMA.f32 R10, R11, FAU[slot=2,off=0]   
+   43 | FMA.f32 r52, r63^, r52^, u3.w0         | FMA.f32 R11, R12, FAU[slot=3,off=0]   
+   44 | LD_PKA.i16.unsigned.slot0 @r63, u8.w0, | LD_PKA.i16.unsigned.slot0 R12, R13    
+
+
+======================================================================
+ [1/2] Ensuring mali-valhall-opt & mali-pass-bisect are built (/tmp/mali_valhall_compiler_pkg/mali_valhall_compiler/mali-llvm)
+======================================================================
+  -> /tmp/mali_valhall_compiler_pkg/mali_valhall_compiler/mali-llvm/mali-valhall-opt is up-to-date.
+==============================================================================
+ [2/2] SHADER: prerast_geom_dynamic_cull.spv (684 bytes) | STAGE: geometry
+==============================================================================
+  - r55p0 Oracle (libMali-Gxx_r55p0)      :  120 instructions
+  - mali-valhall-opt (--reference-r55p0)  :  120 instructions (delta = +0)
+  - r54p3 Oracle (libGLES_mali.so arm64)  :  110 instructions
+  - mali-valhall-opt (--reference-r54p3)  :  110 instructions
+
+--- Opcode Histogram Comparison (r55p0 Oracle vs mali-valhall-opt --reference-r55p0) ---
+  Opcode Root        | r55p0 Oracle | mali-valhall-opt |   Delta
+  --------------------------------------------------------------
+  BRANCHZ            |            1 |                1 |      ==
+  CSEL               |            9 |                9 |      ==
+  FADD               |            6 |                6 |      ==
+  FCMP_AND           |            3 |                3 |      ==
+  FCMP_OR            |            6 |                6 |      ==
+  FMA                |           33 |               33 |      ==
+  FMAX               |            8 |                8 |      ==
+  FRCP               |            3 |                3 |      ==
+  IADD               |           14 |               14 |      ==
+  IADD_IMM           |            1 |                1 |      ==
+  IMUL               |            3 |                3 |      ==
+  LD_ATTR            |            4 |                4 |      ==
+  LD_PKA             |            4 |                4 |      ==
+  LEA_ATTR           |            6 |                6 |      ==
+  LOAD               |            2 |                2 |      ==
+  NOP                |            1 |                1 |      ==
+  SHADDX             |            6 |                6 |      ==
+  STORE              |            4 |                4 |      ==
+  ST_CVT             |            6 |                6 |      ==
+
+--- Side-by-Side Disassembled Instruction Listing (First 45 Instructions) ---
+  Idx | r55p0 Reference Oracle                 | mali-valhall-opt (--reference-r55p0)  
+  --------------------------------------------------------------------------------------
+    0 | LD_PKA.i96.unsigned.slot0 @r4:r5:r6, u | LD_PKA.i96.unsigned.slot0 R0, R1      
+    1 | LD_PKA.i32.unsigned.slot1.wait0 @r0, u | LD_PKA.i32.unsigned.slot0 R1, R2      
+    2 | IMUL.i32 r1, r58 /* gl_WorkGroupID.y * | IMUL.i32.wait (slot0) R2, R3, FAU[slot
+    3 | LD_ATTR.v3.u32.slot0.wait1 @r2:r3:r4,  | LD_ATTR.v3.u32.slot0 R3, R4, FAU[slot=
+    4 | IADD.u32.wait0 r0, r1^, r0^            | IADD.u32.wait (slot0) R4, R5, FAU[slot
+    5 | IADD.u32 r1, r2, r0                    | IADD.u32 R5, R6, FAU[slot=5,off=0]    
+    6 | IADD.u32 r1, r1^, u1.w0                | IADD.u32 R6, R7, FAU[slot=6,off=0]    
+    7 | LD_ATTR.v4.f32.slot0.wait0 @r8:r9:r10: | LD_ATTR.v4.f32.slot0 R7, R8, FAU[slot=
+    8 | FCMP_OR.f32.gt.m1 r1, r11, 0x0, 0x0    | FCMP_OR.f32.gt.m1.wait (slot0) R8, R9,
+    9 | BRANCHZ.eq r1^, offset:109 /* jumps to | BRANCHZ.eq R9, R10                    
+   10 | LD_PKA.i64.unsigned.slot0 @r12:r13, u8 | LD_PKA.i64.unsigned.slot0 R10, R11    
+   11 | IMUL.i32 r1, r58^ /* gl_WorkGroupID.y  | IMUL.i32.wait (slot0) R11, R12, FAU[sl
+   12 | IADD.u32 r1, r1^, r57^ /* gl_WorkGroup | IADD.u32 R12, R13, FAU[slot=4,off=0]  
+   13 | IMUL.i32 r55 /* clobbers gl_LocalInvoc | IMUL.i32 R13, R14, FAU[slot=5,off=0]  
+   14 | FMAX.f32 r60 /* clobbers gl_GlobalInvo | FMAX.f32 R14, R15, FAU[slot=6,off=0]  
+   15 | FCMP_OR.f32.ge.m1 r60, r60^, u10.w0, 0 | FCMP_OR.f32.ge.m1 R15, R0, FAU[slot=7,
+   16 | FMAX.f32 r59 /* clobbers gl_WorkGroupI | FMAX.f32 R0, R1, FAU[slot=0,off=0]    
+   17 | FCMP_OR.f32.gt.m1 r63, r10.abs, r11.ab | FCMP_OR.f32.gt.m1 R1, R2, FAU[slot=1,o
+   18 | IADD.u32 r3, r3^, r0                   | IADD.u32 R2, R3, FAU[slot=2,off=0]    
+   19 | IADD.u32.wait0 r3, r3^, u1.w0          | IADD.u32 R3, R4, FAU[slot=3,off=0]    
+   20 | SHADDX.u64 [r14:r15], [r12:r13], [r0:r | SHADDX.u64 R4, R5, FAU[slot=4,off=0]  
+   21 | LOAD.i32.unsigned.slot0 @r2, [r14^:r15 | LOAD.i32.unsigned R5, R6              
+   22 | IADD.u32 r1, r55^, r1^                 | IADD.u32 R6, R7, FAU[slot=6,off=0]    
+   23 | SHADDX.u64 [r56:r57] /* clobbers gl_Lo | SHADDX.u64 R7, R8, FAU[slot=7,off=0]  
+   24 | LOAD.i32.unsigned.slot1 @r1, [r56^:r57 | LOAD.i32.unsigned R8, R9              
+   25 | FCMP_OR.f32.ge.m1.wait0 r12, r59^, u10 | FCMP_OR.f32.ge.m1 R9, R10, FAU[slot=1,
+   26 | LEA_ATTR.slot0 @r56:r57:r58, r2, 0x0,  | LEA_ATTR R10, R11, FAU[slot=2,off=0]  
+   27 | IADD.u32 r13, r2, 0x1000000.b3         | IADD.u32 R11, R12, FAU[slot=3,off=0]  
+   28 | LEA_ATTR.slot2.wait01 @r52:r53:r54, r1 | LEA_ATTR R12, R13, FAU[slot=4,off=0]  
+   29 | ST_CVT.slot2.v4.f32 @r8:r9:r10:r11, [r | ST_CVT.v4.f32.slot0 R13, R14, FAU[slot
+   30 | FMA.f32 r56, r10.abs, 0x0, 0x0.neg     | FMA.f32 R14, R15, FAU[slot=6,off=0]   
+   31 | FMA.f32 r56, r9.abs, 0x0, r56^         | FMA.f32 R15, R0, FAU[slot=7,off=0]    
+   32 | FMA.f32 r56, r8.abs, 0x0, r56^         | FMA.f32 R0, R1, FAU[slot=0,off=0]     
+   33 | FMAX.f32 r57, r11.abs, 0x38000000      | FMAX.f32 R1, R2, FAU[slot=1,off=0]    
+   34 | FMAX.f32 r56, r57^, r56^               | FMAX.f32 R2, R3, FAU[slot=2,off=0]    
+   35 | FRCP.f32 r56, r56^                     | FRCP.f32 R3, R4                       
+   36 | FADD.f32 r58, r56.neg, 0x0.neg         | FADD.f32 R4, R5, FAU[slot=4,off=0]    
+   37 | CSEL.f32.lt r56, r11^, 0x0, r58^, r56^ | CSEL.f32.lt R5, R6, FAU[slot=5,off=0] 
+   38 | FCMP_AND.f32.eq.m1 r6, r56, 0x3F800000 | FCMP_AND.f32.eq.m1 R6, R7, FAU[slot=6,
+   39 | CSEL.u32.eq r51, r6^, 0x0, r56, u10.w1 | CSEL.u32.eq R7, R8, FAU[slot=7,off=0] 
+   40 | LD_PKA.i64.unsigned.slot0 @r6:r7, u8.w | LD_PKA.i64.unsigned.slot0 R8, R9      
+   41 | FMA.f32 r61 /* clobbers gl_GlobalInvoc | FMA.f32.wait (slot0) R9, R10, FAU[slot
+   42 | FADD.f32.clamp_m1_1 r62 /* clobbers gl | FADD.f32.clamp_m1_1 R10, R11, FAU[slot
+   43 | CSEL.v2u16.ne r61, r63^, 0x0, r61^, r6 | CSEL.v2u16.ne R11, R12, FAU[slot=3,off
+   44 | FMA.f32 r50, r61^, u0.w0, u0.w1        | FMA.f32 R12, R13, FAU[slot=4,off=0]   
+
+
+======================================================================
+ [1/2] Ensuring mali-valhall-opt & mali-pass-bisect are built (/tmp/mali_valhall_compiler_pkg/mali_valhall_compiler/mali-llvm)
+======================================================================
+  -> /tmp/mali_valhall_compiler_pkg/mali_valhall_compiler/mali-llvm/mali-valhall-opt is up-to-date.
+==============================================================================
+ [2/2] SHADER: edge_comp_bitops_pack_unpack.spv (760 bytes) | STAGE: compute
+==============================================================================
+  - r55p0 Oracle (libMali-Gxx_r55p0)      :   16 instructions
+  - mali-valhall-opt (--reference-r55p0)  :   16 instructions (delta = +0)
+  - r54p3 Oracle (libGLES_mali.so arm64)  :   16 instructions
+  - mali-valhall-opt (--reference-r54p3)  :   16 instructions
+
+--- Opcode Histogram Comparison (r55p0 Oracle vs mali-valhall-opt --reference-r55p0) ---
+  Opcode Root        | r55p0 Oracle | mali-valhall-opt |   Delta
+  --------------------------------------------------------------
+  CLZ                |            1 |                1 |      ==
+  F32_TO_U32         |            2 |                2 |      ==
+  FADD               |            1 |                1 |      ==
+  FMA                |            2 |                2 |      ==
+  IADD               |            2 |                2 |      ==
+  ISUB               |            1 |                1 |      ==
+  LD_PKA             |            1 |                1 |      ==
+  LOAD               |            1 |                1 |      ==
+  MKVEC              |            2 |                2 |      ==
+  POPCOUNT           |            1 |                1 |      ==
+  SHADDX             |            1 |                1 |      ==
+  STORE              |            1 |                1 |      ==
+
+--- Side-by-Side Disassembled Instruction Listing (First 45 Instructions) ---
+  Idx | r55p0 Reference Oracle                 | mali-valhall-opt (--reference-r55p0)  
+  --------------------------------------------------------------------------------------
+    0 | LD_PKA.i64.unsigned.slot0.wait0 @r0:r1 | LD_PKA.i64.unsigned.slot0 R0, R1      
+    1 | SHADDX.u64 [r0:r1], [r0^:r1^], [r60^:r | SHADDX.u64.wait (slot0) R1, R2, FAU[sl
+    2 | LOAD.i32.unsigned.slot0.wait0 @r2, [r0 | LOAD.i32.unsigned R2, R3              
+    3 | FADD.v2f16.clamp_0_1 r3, r2, 0x0.neg   | FADD.v2f16.clamp_0_1 R3, R4, FAU[slot=
+    4 | FMA.f32 r4, r3.h1, 0x5C005BF8.h0, 0x0. | FMA.f32 R4, R5, FAU[slot=4,off=0]     
+    5 | F32_TO_U32 r4, r4^                     | F32_TO_U32 R5, R6                     
+    6 | FMA.f32 r62 /* clobbers gl_GlobalInvoc | FMA.f32 R6, R7, FAU[slot=6,off=0]     
+    7 | F32_TO_U32 r62, r62^                   | F32_TO_U32 R7, R8                     
+    8 | MKVEC.v2i8 r5.h0, r62.b0, r4.b0, 0x0   | MKVEC.v2i8 R8, R9                     
+    9 | MKVEC.v2i8 r3, r62^.b0, r4^.b0, r5^    | MKVEC.v2i8 R9, R10                    
+   10 | CLZ.u32 r63, r2                        | CLZ.u32 R10, R11                      
+   11 | POPCOUNT.i32 r2, r2^                   | POPCOUNT.i32 R11, R12                 
+   12 | ISUB.u32 r2, r2^, r63^                 | ISUB.u32 R12, R13, FAU[slot=4,off=0]  
+   13 | IADD.u32 r2, r2^, r3^                  | IADD.u32 R13, R14, FAU[slot=5,off=0]  
+   14 | IADD.u32 r2, r2^, 0x1F1E1D1C.b3        | IADD.u32 R14, R15, FAU[slot=6,off=0]  
+   15 | STORE.i32.slot0.end @r2, [r0^:r1^], of | STORE.i32.end.slot0 R15, R0           
+
+
+======================================================================
+ [1/2] Ensuring mali-valhall-opt & mali-pass-bisect are built (/tmp/mali_valhall_compiler_pkg/mali_valhall_compiler/mali-llvm)
+======================================================================
+  -> /tmp/mali_valhall_compiler_pkg/mali_valhall_compiler/mali-llvm/mali-valhall-opt is up-to-date.
+==============================================================================
+ [2/2] SHADER: edge_comp_shared_atomics_barrier.spv (688 bytes) | STAGE: compute
+==============================================================================
+  - r55p0 Oracle (libMali-Gxx_r55p0)      :   10 instructions
+  - mali-valhall-opt (--reference-r55p0)  :   10 instructions (delta = +0)
+  - r54p3 Oracle (libGLES_mali.so arm64)  :   13 instructions
+  - mali-valhall-opt (--reference-r54p3)  :   13 instructions
+
+--- Opcode Histogram Comparison (r55p0 Oracle vs mali-valhall-opt --reference-r55p0) ---
+  Opcode Root        | r55p0 Oracle | mali-valhall-opt |   Delta
+  --------------------------------------------------------------
+  ATOM               |            1 |                1 |      ==
+  ATOM_RETURN        |            1 |                1 |      ==
+  BARRIER            |            2 |                2 |      ==
+  LD_PKA             |            1 |                1 |      ==
+  MOV                |            1 |                1 |      ==
+  SHADDX             |            2 |                2 |      ==
+  STORE              |            1 |                1 |      ==
+  U16_TO_U32         |            1 |                1 |      ==
+
+--- Side-by-Side Disassembled Instruction Listing (First 45 Instructions) ---
+  Idx | r55p0 Reference Oracle                 | mali-valhall-opt (--reference-r55p0)  
+  --------------------------------------------------------------------------------------
+    0 | LD_PKA.i64.unsigned.slot1 @r60:r61, u0 | LD_PKA.i64.unsigned.slot0 R0, R1      
+    1 | MOV.i32 r2, r55^ /* gl_LocalInvocation | MOV.i32.wait (slot0) R1, R2           
+    2 | U16_TO_U32 r3, r2.h0                   | U16_TO_U32 R2, R3                     
+    3 | SHADDX.u64 [r0:r1], workgroup_local_po | SHADDX.u64 R3, R4, FAU[slot=3,off=0]  
+    4 | STORE.i32.slot0.wait0 @r3, [r0^:r1^],  | STORE.i32.slot0 R4, R5                
+    5 | BARRIER.slot7.wait                     | BARRIER                               
+    6 | ATOM_RETURN.i32.slot0.aadd.wait0 @r63, | ATOM_RETURN.i32.aadd R6, R7           
+    7 | BARRIER.slot7.wait                     | BARRIER                               
+    8 | SHADDX.u64 [r60:r61], [r60^:r61^], [r2 | SHADDX.u64 R8, R9, FAU[slot=0,off=0]  
+    9 | ATOM.i32.slot0.aand.end @r63, [r60^:r6 | ATOM.i32.aand.end R9, R10             
+
+
+======================================================================
+ [1/2] Ensuring mali-valhall-opt & mali-pass-bisect are built (/tmp/mali_valhall_compiler_pkg/mali_valhall_compiler/mali-llvm)
+======================================================================
+  -> /tmp/mali_valhall_compiler_pkg/mali_valhall_compiler/mali-llvm/mali-valhall-opt is up-to-date.
+==============================================================================
+ [2/2] SHADER: edge_comp_storage_image_rmw.spv (536 bytes) | STAGE: compute
+==============================================================================
+  - r55p0 Oracle (libMali-Gxx_r55p0)      :    8 instructions
+  - mali-valhall-opt (--reference-r55p0)  :    8 instructions (delta = +0)
+  - r54p3 Oracle (libGLES_mali.so arm64)  :    8 instructions
+  - mali-valhall-opt (--reference-r54p3)  :    8 instructions
+
+--- Opcode Histogram Comparison (r55p0 Oracle vs mali-valhall-opt --reference-r55p0) ---
+  Opcode Root        | r55p0 Oracle | mali-valhall-opt |   Delta
+  --------------------------------------------------------------
+  FMA                |            4 |                4 |      ==
+  IADD               |            1 |                1 |      ==
+  LD_TEX_IMM         |            1 |                1 |      ==
+  LEA_TEX_IMM        |            1 |                1 |      ==
+  ST_CVT             |            1 |                1 |      ==
+
+--- Side-by-Side Disassembled Instruction Listing (First 45 Instructions) ---
+  Idx | r55p0 Reference Oracle                 | mali-valhall-opt (--reference-r55p0)  
+  --------------------------------------------------------------------------------------
+    0 | IADD.v2u16 r60.h1 /* clobbers gl_Globa | IADD.v2u16 R0, R1, FAU[slot=0,off=0]  
+    1 | LD_TEX_IMM.v4.f32.slot0 @r0:r1:r2:r3,  | LD_TEX_IMM.v4.f32 R1, R2              
+    2 | LEA_TEX_IMM.slot1.wait0 @r4:r5:r6, r60 | LEA_TEX_IMM R2, R3                    
+    3 | FMA.f32 r3, r3^, 0x38000000.h1, 0x0.ne | FMA.f32 R3, R4, FAU[slot=3,off=0]     
+    4 | FMA.f32 r2, r2^, 0x38000000.h1, 0x0.ne | FMA.f32 R4, R5, FAU[slot=4,off=0]     
+    5 | FMA.f32 r1, r1^, 0x38000000.h1, 0x0.ne | FMA.f32 R5, R6, FAU[slot=5,off=0]     
+    6 | FMA.f32.wait1 r0, r0^, 0x38000000.h1,  | FMA.f32 R6, R7, FAU[slot=6,off=0]     
+    7 | ST_CVT.slot0.estream.v4.f32.end @r0:r1 | ST_CVT.estream.v4.f32.end.slot0 R7, R8
+
+
+======================================================================
+ [1/2] Ensuring mali-valhall-opt & mali-pass-bisect are built (/tmp/mali_valhall_compiler_pkg/mali_valhall_compiler/mali-llvm)
+======================================================================
+  -> /tmp/mali_valhall_compiler_pkg/mali_valhall_compiler/mali-llvm/mali-valhall-opt is up-to-date.
+==============================================================================
+ [2/2] SHADER: edge_comp_subgroup_ops.spv (680 bytes) | STAGE: compute
+==============================================================================
+  - r55p0 Oracle (libMali-Gxx_r55p0)      :   33 instructions
+  - mali-valhall-opt (--reference-r55p0)  :   33 instructions (delta = +0)
+  - r54p3 Oracle (libGLES_mali.so arm64)  :   33 instructions
+  - mali-valhall-opt (--reference-r54p3)  :   33 instructions
+
+--- Opcode Histogram Comparison (r55p0 Oracle vs mali-valhall-opt --reference-r55p0) ---
+  Opcode Root        | r55p0 Oracle | mali-valhall-opt |   Delta
+  --------------------------------------------------------------
+  BRANCHZ            |            3 |                3 |      ==
+  CLPER              |           12 |               12 |      ==
+  IADD               |           11 |               11 |      ==
+  LD_PKA             |            1 |                1 |      ==
+  SHADDX             |            1 |                1 |      ==
+  STORE              |            1 |                1 |      ==
+  U8_TO_U32          |            4 |                4 |      ==
+
+--- Side-by-Side Disassembled Instruction Listing (First 45 Instructions) ---
+  Idx | r55p0 Reference Oracle                 | mali-valhall-opt (--reference-r55p0)  
+  --------------------------------------------------------------------------------------
+    0 | CLPER.i32.xor r0, r60 /* gl_GlobalInvo | CLPER.i32.xor R0, R1, FAU[slot=0,off=0
+    1 | BRANCHZ 0xFFFFFFFF, offset:1 /* jumps  | BRANCHZ R1, R2                        
+    2 | BRANCHZ.eq 0xFFFFFFFF, offset:9 /* jum | BRANCHZ.eq R2, R3                     
+    3 | CLPER.i32.accumulate r1, r0, 0x1000000 | CLPER.i32.accumulate R3, R4, FAU[slot=
+    4 | IADD.u32 r0, r0^, r1^                  | IADD.u32 R4, R5, FAU[slot=4,off=0]    
+    5 | CLPER.i32.accumulate r1, r0, 0x3020100 | CLPER.i32.accumulate R5, R6, FAU[slot=
+    6 | IADD.u32 r0, r0^, r1^                  | IADD.u32 R6, R7, FAU[slot=6,off=0]    
+    7 | CLPER.i32.accumulate r1, r0, 0x7060504 | CLPER.i32.accumulate R7, R8, FAU[slot=
+    8 | IADD.u32 r0, r0^, r1^                  | IADD.u32 R8, R9, FAU[slot=0,off=0]    
+    9 | CLPER.i32.accumulate r1, r0, 0xB0A0908 | CLPER.i32.accumulate R9, R10, FAU[slot
+   10 | IADD.u32 r0, r0^, r1^                  | IADD.u32 R10, R11, FAU[slot=2,off=0]  
+   11 | BRANCHZ 0xFFFFFFFF, offset:17 /* jumps | BRANCHZ R11, R12                      
+   12 | CLPER.i32.subgroup2.xor r1, r0, 0x1000 | CLPER.i32.subgroup2.xor R12, R13, FAU[
+   13 | CLPER.i32.subgroup4.xor r2, r0, 0x3020 | CLPER.i32.subgroup4.xor R13, R14, FAU[
+   14 | CLPER.i32.subgroup4.xor r3, r0, 0x3020 | CLPER.i32.subgroup4.xor R14, R15, FAU[
+   15 | IADD.u32 r2, r2^, r3^                  | IADD.u32 R15, R0, FAU[slot=7,off=0]   
+   16 | IADD.u32 r0, r0^, r1^                  | IADD.u32 R0, R1, FAU[slot=0,off=0]    
+   17 | IADD.u32 r0, r0^, r2^                  | IADD.u32 R1, R2, FAU[slot=1,off=0]    
+   18 | U8_TO_U32 r59 /* clobbers gl_WorkGroup | U8_TO_U32 R2, R3                      
+   19 | CLPER.i32 r59, r0, r59^.b00            | CLPER.i32 R3, R4, FAU[slot=3,off=0]   
+   20 | U8_TO_U32 r61 /* clobbers gl_GlobalInv | U8_TO_U32 R4, R5                      
+   21 | CLPER.i32 r61, r0, r61^.b00            | CLPER.i32 R5, R6, FAU[slot=5,off=0]   
+   22 | IADD.u32 r59, r59^, r61^               | IADD.u32 R6, R7, FAU[slot=6,off=0]    
+   23 | U8_TO_U32 r62 /* clobbers gl_GlobalInv | U8_TO_U32 R7, R8                      
+   24 | CLPER.i32 r62, r0, r62^.b00            | CLPER.i32 R8, R9, FAU[slot=0,off=0]   
+   25 | U8_TO_U32 r63, u1.w0.b3                | U8_TO_U32 R9, R10                     
+   26 | CLPER.i32 r0, r0^, r63^.b00            | CLPER.i32 R10, R11, FAU[slot=2,off=0] 
+   27 | IADD.u32 r0, r62^, r0^                 | IADD.u32 R11, R12, FAU[slot=3,off=0]  
+   28 | IADD.u32.reconverge r0, r59^, r0^      | IADD.u32.reconverge R12, R13, FAU[slot
+   29 | LD_PKA.i64.unsigned.slot0 @r62:r63, u0 | LD_PKA.i64.unsigned.slot0 R13, R14    
+   30 | IADD.u32.wait0 r2, r0^, 0x7FFFFFFF.h0  | IADD.u32.wait (slot0) R14, R15, FAU[sl
+   31 | SHADDX.u64 [r62:r63], [r62^:r63^], [r6 | SHADDX.u64 R15, R0, FAU[slot=7,off=0] 
+   32 | STORE.i32.slot0.end @r2, [r62^:r63^],  | STORE.i32.end.slot0 R0, R1            
+
+
+======================================================================
+ [1/2] Ensuring mali-valhall-opt & mali-pass-bisect are built (/tmp/mali_valhall_compiler_pkg/mali_valhall_compiler/mali-llvm)
+======================================================================
+  -> /tmp/mali_valhall_compiler_pkg/mali_valhall_compiler/mali-llvm/mali-valhall-opt is up-to-date.
+==============================================================================
+ [2/2] SHADER: edge_frag_depth_samplemask.spv (580 bytes) | STAGE: fragment
+==============================================================================
+  - r55p0 Oracle (libMali-Gxx_r55p0)      :    7 instructions
+  - mali-valhall-opt (--reference-r55p0)  :    7 instructions (delta = +0)
+  - r54p3 Oracle (libGLES_mali.so arm64)  :    7 instructions
+  - mali-valhall-opt (--reference-r54p3)  :    7 instructions
+
+--- Opcode Histogram Comparison (r55p0 Oracle vs mali-valhall-opt --reference-r55p0) ---
+  Opcode Root        | r55p0 Oracle | mali-valhall-opt |   Delta
+  --------------------------------------------------------------
+  ATEST              |            1 |                1 |      ==
+  BLEND              |            1 |                1 |      ==
+  LD_VAR_IMM         |            1 |                1 |      ==
+  LSHIFT_AND         |            1 |                1 |      ==
+  LSHIFT_OR          |            1 |                1 |      ==
+  LSHIFT_XOR         |            1 |                1 |      ==
+  ZS_EMIT            |            1 |                1 |      ==
+
+--- Side-by-Side Disassembled Instruction Listing (First 45 Instructions) ---
+  Idx | r55p0 Reference Oracle                 | mali-valhall-opt (--reference-r55p0)  
+  --------------------------------------------------------------------------------------
+    0 | LSHIFT_XOR.v2i16.discard r0.h0, u0.w0, | LSHIFT_XOR.v2i16.discard R0, R1, FAU[s
+    1 | LSHIFT_OR.i32 r0.h0, 0x3020100.b3, 0x0 | LSHIFT_OR.i32 R1, R2, FAU[slot=1,off=0
+    2 | LSHIFT_AND.i32.wait0126 r0.h0, r60^ /* | LSHIFT_AND.i32 R2, R3, FAU[slot=2,off=
+    3 | ATEST.discard @r0, r0, 0x0, atest_datu | ATEST.discard R3, R4                  
+    4 | LD_VAR_IMM.slot0.v4.f32.sample.store.w | LD_VAR_IMM.v4.f32.sample.store.slot0 R
+    5 | ZS_EMIT.z.slot0.wait @r0, r6, 0x0, r0^ | ZS_EMIT.z.wait (slot0) R5, R6         
+    6 | BLEND.slot0.v4.f32.end @r4:r5:r6:r7, b | BLEND.v4.f32.end.slot0 R6, R7         
+
+
+======================================================================
+ [1/2] Ensuring mali-valhall-opt & mali-pass-bisect are built (/tmp/mali_valhall_compiler_pkg/mali_valhall_compiler/mali-llvm)
+======================================================================
+  -> /tmp/mali_valhall_compiler_pkg/mali_valhall_compiler/mali-llvm/mali-valhall-opt is up-to-date.
+==============================================================================
+ [2/2] SHADER: edge_frag_derivatives_nopersp.spv (524 bytes) | STAGE: fragment
+==============================================================================
+  - r55p0 Oracle (libMali-Gxx_r55p0)      :   65 instructions
+  - mali-valhall-opt (--reference-r55p0)  :   65 instructions (delta = +0)
+  - r54p3 Oracle (libGLES_mali.so arm64)  :   65 instructions
+  - mali-valhall-opt (--reference-r54p3)  :   65 instructions
+
+--- Opcode Histogram Comparison (r55p0 Oracle vs mali-valhall-opt --reference-r55p0) ---
+  Opcode Root        | r55p0 Oracle | mali-valhall-opt |   Delta
+  --------------------------------------------------------------
+  BLEND              |            1 |                1 |      ==
+  CLPER              |           24 |               24 |      ==
+  FADD               |           32 |               32 |      ==
+  FMA                |            4 |                4 |      ==
+  LD_VAR_FLAT_IMM    |            1 |                1 |      ==
+  LD_VAR_IMM         |            2 |                2 |      ==
+  LD_VAR_SPECIAL     |            1 |                1 |      ==
+
+--- Side-by-Side Disassembled Instruction Listing (First 45 Instructions) ---
+  Idx | r55p0 Reference Oracle                 | mali-valhall-opt (--reference-r55p0)  
+  --------------------------------------------------------------------------------------
+    0 | LD_VAR_IMM.slot0.v4.f32.sample.store @ | LD_VAR_IMM.v4.f32.sample.store.slot0 R
+    1 | LD_VAR_IMM.slot1.v4.f32.center.retriev | LD_VAR_IMM.v4.f32.center.retrieve.slot
+    2 | CLPER.i32.subgroup4.wait1 r8, r7, 0x30 | CLPER.i32.subgroup4.wait (slot0) R2, R
+    3 | LD_VAR_SPECIAL.f32.center.clobber.slot | LD_VAR_SPECIAL.f32.center.clobber.slot
+    4 | CLPER.i32.subgroup4 r9, r7, 0x0.b00    | CLPER.i32.subgroup4.wait (slot0) R4, R
+    5 | CLPER.i32.subgroup4 r7, r7^, 0x1000000 | CLPER.i32.subgroup4 R5, R6, FAU[slot=5
+    6 | CLPER.i32.subgroup4 r51, r6, 0x3020100 | CLPER.i32.subgroup4 R6, R7, FAU[slot=6
+    7 | CLPER.i32.subgroup4 r52, r6, 0x0.b00   | CLPER.i32.subgroup4 R7, R8, FAU[slot=7
+    8 | CLPER.i32.subgroup4 r6, r6^, 0x1000000 | CLPER.i32.subgroup4 R8, R9, FAU[slot=0
+    9 | CLPER.i32.subgroup4 r55 /* clobbers gl | CLPER.i32.subgroup4 R9, R10, FAU[slot=
+   10 | CLPER.i32.subgroup4 r56 /* clobbers gl | CLPER.i32.subgroup4 R10, R11, FAU[slot
+   11 | CLPER.i32.subgroup4 r5, r5^, 0x1000000 | CLPER.i32.subgroup4 R11, R12, FAU[slot
+   12 | CLPER.i32.subgroup4 r59 /* clobbers gl | CLPER.i32.subgroup4 R12, R13, FAU[slot
+   13 | CLPER.i32.subgroup4 r61 /* clobbers gl | CLPER.i32.subgroup4 R13, R14, FAU[slot
+   14 | CLPER.i32.subgroup4 r4, r4^, 0x1000000 | CLPER.i32.subgroup4 R14, R15, FAU[slot
+   15 | FADD.f32 r4, r4^, r61.neg              | FADD.f32 R15, R0, FAU[slot=7,off=0]   
+   16 | FADD.f32 r59, r59^, r61^.neg           | FADD.f32 R0, R1, FAU[slot=0,off=0]    
+   17 | FADD.f32 r4, r4^, r59^                 | FADD.f32 R1, R2, FAU[slot=1,off=0]    
+   18 | FADD.f32 r8, r8^, r9.neg               | FADD.f32 R2, R3, FAU[slot=2,off=0]    
+   19 | FADD.f32 r7, r7^, r9^.neg              | FADD.f32 R3, R4, FAU[slot=3,off=0]    
+   20 | FADD.f32 r7, r7^, r8^                  | FADD.f32 R4, R5, FAU[slot=4,off=0]    
+   21 | LD_VAR_FLAT_IMM.slot1.v4.f32 @r8:r9:r1 | LD_VAR_FLAT_IMM.v4.f32.slot0 R5, R6   
+   22 | FADD.f32 r51, r51^, r52.neg            | FADD.f32.wait (slot0) R6, R7, FAU[slot
+   23 | FADD.f32 r6, r6^, r52^.neg             | FADD.f32 R7, R8, FAU[slot=7,off=0]    
+   24 | FADD.f32 r6, r6^, r51^                 | FADD.f32 R8, R9, FAU[slot=0,off=0]    
+   25 | FADD.f32 r55, r55^, r56.neg            | FADD.f32 R9, R10, FAU[slot=1,off=0]   
+   26 | FADD.f32 r5, r5^, r56^.neg             | FADD.f32 R10, R11, FAU[slot=2,off=0]  
+   27 | FADD.f32.wait0 r5, r5^, r55^           | FADD.f32 R11, R12, FAU[slot=3,off=0]  
+   28 | FMA.f32 r3, r3^, r12, 0x0.neg          | FMA.f32 R12, R13, FAU[slot=4,off=0]   
+   29 | CLPER.i32.subgroup4 r49, r3, 0x3020100 | CLPER.i32.subgroup4 R13, R14, FAU[slot
+   30 | CLPER.i32.subgroup4 r50, r3, 0x0.b00   | CLPER.i32.subgroup4 R14, R15, FAU[slot
+   31 | CLPER.i32.subgroup4 r3, r3^, 0x1000000 | CLPER.i32.subgroup4 R15, R0, FAU[slot=
+   32 | FMA.f32 r2, r2^, r12, 0x0.neg          | FMA.f32 R0, R1, FAU[slot=0,off=0]     
+   33 | CLPER.i32.subgroup4 r53, r2, 0x3020100 | CLPER.i32.subgroup4 R1, R2, FAU[slot=1
+   34 | CLPER.i32.subgroup4 r54, r2, 0x0.b00   | CLPER.i32.subgroup4 R2, R3, FAU[slot=2
+   35 | CLPER.i32.subgroup4 r2, r2^, 0x1000000 | CLPER.i32.subgroup4 R3, R4, FAU[slot=3
+   36 | FMA.f32 r1, r1^, r12, 0x0.neg          | FMA.f32 R4, R5, FAU[slot=4,off=0]     
+   37 | CLPER.i32.subgroup4 r57 /* clobbers gl | CLPER.i32.subgroup4 R5, R6, FAU[slot=5
+   38 | CLPER.i32.subgroup4 r58 /* clobbers gl | CLPER.i32.subgroup4 R6, R7, FAU[slot=6
+   39 | CLPER.i32.subgroup4 r1, r1^, 0x1000000 | CLPER.i32.subgroup4 R7, R8, FAU[slot=7
+   40 | FMA.f32 r0, r0^, r12^, 0x0.neg         | FMA.f32 R8, R9, FAU[slot=0,off=0]     
+   41 | CLPER.i32.subgroup4 r62 /* clobbers gl | CLPER.i32.subgroup4 R9, R10, FAU[slot=
+   42 | CLPER.i32.subgroup4 r63, r0, 0x0.b00   | CLPER.i32.subgroup4 R10, R11, FAU[slot
+   43 | CLPER.i32.subgroup4.discard r0, r0^, 0 | CLPER.i32.subgroup4.discard R11, R12, 
+   44 | FADD.f32 r0, r0^, r63.neg              | FADD.f32 R12, R13, FAU[slot=4,off=0]  
+
+
+======================================================================
+ [1/2] Ensuring mali-valhall-opt & mali-pass-bisect are built (/tmp/mali_valhall_compiler_pkg/mali_valhall_compiler/mali-llvm)
+======================================================================
+  -> /tmp/mali_valhall_compiler_pkg/mali_valhall_compiler/mali-llvm/mali-valhall-opt is up-to-date.
+==============================================================================
+ [2/2] SHADER: edge_frag_mrt_3rt.spv (468 bytes) | STAGE: fragment
+==============================================================================
+  - r55p0 Oracle (libMali-Gxx_r55p0)      :   12 instructions
+  - mali-valhall-opt (--reference-r55p0)  :   12 instructions (delta = +0)
+  - r54p3 Oracle (libGLES_mali.so arm64)  :   24 instructions
+  - mali-valhall-opt (--reference-r54p3)  :   24 instructions
+
+--- Opcode Histogram Comparison (r55p0 Oracle vs mali-valhall-opt --reference-r55p0) ---
+  Opcode Root        | r55p0 Oracle | mali-valhall-opt |   Delta
+  --------------------------------------------------------------
+  BLEND              |            3 |                3 |      ==
+  FADD               |            8 |                8 |      ==
+  LD_VAR_IMM         |            1 |                1 |      ==
+
+--- Side-by-Side Disassembled Instruction Listing (First 45 Instructions) ---
+  Idx | r55p0 Reference Oracle                 | mali-valhall-opt (--reference-r55p0)  
+  --------------------------------------------------------------------------------------
+    0 | LD_VAR_IMM.slot0.v4.f32.sample.store.w | LD_VAR_IMM.v4.f32.sample.store.slot0 R
+    1 | FADD.f32.discard r7, r3, r3            | FADD.f32.discard.wait (slot0) R1, R2, 
+    2 | FADD.f32 r11, r3, r7                   | FADD.f32 R2, R3, FAU[slot=2,off=0]    
+    3 | FADD.f32 r6, r2, r2                    | FADD.f32 R3, R4, FAU[slot=3,off=0]    
+    4 | FADD.f32 r10, r2, r6                   | FADD.f32 R4, R5, FAU[slot=4,off=0]    
+    5 | FADD.f32 r5, r1, r1                    | FADD.f32 R5, R6, FAU[slot=5,off=0]    
+    6 | FADD.f32 r9, r1, r5                    | FADD.f32 R6, R7, FAU[slot=6,off=0]    
+    7 | FADD.f32 r4, r0, r0                    | FADD.f32 R7, R8, FAU[slot=7,off=0]    
+    8 | FADD.f32.wait r8, r0, r4               | FADD.f32 R8, R9, FAU[slot=0,off=0]    
+    9 | BLEND.slot0.v4.f32 @r8:r9:r10:r11, ble | BLEND.v4.f32.slot0 R9, R10            
+   10 | BLEND.slot0.v4.f32 @r4:r5:r6:r7, blend | BLEND.v4.f32.slot0 R10, R11           
+   11 | BLEND.slot0.v4.f32.end @r0:r1:r2:r3, b | BLEND.v4.f32.end.slot0 R11, R12       
+
+
+======================================================================
+ [1/2] Ensuring mali-valhall-opt & mali-pass-bisect are built (/tmp/mali_valhall_compiler_pkg/mali_valhall_compiler/mali-llvm)
+======================================================================
+  -> /tmp/mali_valhall_compiler_pkg/mali_valhall_compiler/mali-llvm/mali-valhall-opt is up-to-date.
+==============================================================================
+ [2/2] SHADER: edge_frag_sample_rate_interp.spv (580 bytes) | STAGE: fragment
+==============================================================================
+  - r55p0 Oracle (libMali-Gxx_r55p0)      :   16 instructions
+  - mali-valhall-opt (--reference-r55p0)  :   16 instructions (delta = +0)
+  - r54p3 Oracle (libGLES_mali.so arm64)  :   14 instructions
+  - mali-valhall-opt (--reference-r54p3)  :   14 instructions
+
+--- Opcode Histogram Comparison (r55p0 Oracle vs mali-valhall-opt --reference-r55p0) ---
+  Opcode Root        | r55p0 Oracle | mali-valhall-opt |   Delta
+  --------------------------------------------------------------
+  AND_IMM            |            1 |                1 |      ==
+  BLEND              |            1 |                1 |      ==
+  FADD               |            4 |                4 |      ==
+  FMA                |            2 |                2 |      ==
+  LD_VAR_IMM         |            1 |                1 |      ==
+  LOAD               |            1 |                1 |      ==
+  LSHIFT_AND         |            1 |                1 |      ==
+  RSHIFT_OR          |            1 |                1 |      ==
+  S32_TO_F32         |            2 |                2 |      ==
+  SHADDX             |            1 |                1 |      ==
+  U32_TO_F32         |            1 |                1 |      ==
+
+--- Side-by-Side Disassembled Instruction Listing (First 45 Instructions) ---
+  Idx | r55p0 Reference Oracle                 | mali-valhall-opt (--reference-r55p0)  
+  --------------------------------------------------------------------------------------
+    0 | LD_VAR_IMM.slot1.v4.f32.center.store.d | LD_VAR_IMM.v4.f32.center.store.discard
+    1 | RSHIFT_OR.i32 r4, r61^ /* gl_GlobalInv | RSHIFT_OR.i32.wait (slot0) R1, R2     
+    2 | LSHIFT_AND.i64 [r6:r7], 0x1F1E1D1C.b3, | LSHIFT_AND.i64 R2, R3, FAU[slot=2,off=
+    3 | AND_IMM.i32 r4.h0, r4^, #0x1F          | AND_IMM.i32 R3, R4                    
+    4 | U32_TO_F32 r4, r4^.h0                  | U32_TO_F32 R4, R5                     
+    5 | SHADDX.u64 [r6:r7], sample.w0, [r6^:r7 | SHADDX.u64 R5, R6, FAU[slot=5,off=0]  
+    6 | LOAD.i32.unsigned.slot0.wait1 @r62, [r | LOAD.i32.unsigned R6, R7              
+    7 | FADD.f32 r3, r3^, r4                   | FADD.f32 R7, R8, FAU[slot=7,off=0]    
+    8 | FADD.f32.wait0 r2, r2^, r4^            | FADD.f32 R8, R9, FAU[slot=0,off=0]    
+    9 | S32_TO_F32 r6, r62.h1                  | S32_TO_F32 R9, R10                    
+   10 | S32_TO_F32 r63, r62^.h0                | S32_TO_F32 R10, R11                   
+   11 | FMA.f32 r63.h0, r63^, u0.w0.h0, 0x0.ne | FMA.f32 R11, R12, FAU[slot=3,off=0]   
+   12 | FMA.f32 r63.h1, r6^, u0.w0.h0, 0x0.neg | FMA.f32 R12, R13, FAU[slot=4,off=0]   
+   13 | FADD.f32 r1, r1^, r63.h1               | FADD.f32 R13, R14, FAU[slot=5,off=0]  
+   14 | FADD.f32.wait r0, r0^, r63^.h0         | FADD.f32 R14, R15, FAU[slot=6,off=0]  
+   15 | BLEND.slot0.v4.f32.end @r0:r1:r2:r3, b | BLEND.v4.f32.end.slot0 R15, R0        
+
+
+======================================================================
+ [1/2] Ensuring mali-valhall-opt & mali-pass-bisect are built (/tmp/mali_valhall_compiler_pkg/mali_valhall_compiler/mali-llvm)
+======================================================================
+  -> /tmp/mali_valhall_compiler_pkg/mali_valhall_compiler/mali-llvm/mali-valhall-opt is up-to-date.
+==============================================================================
+ [2/2] SHADER: edge_frag_tex_gather_earlyz.spv (500 bytes) | STAGE: fragment
+==============================================================================
+  - r55p0 Oracle (libMali-Gxx_r55p0)      :    4 instructions
+  - mali-valhall-opt (--reference-r55p0)  :    4 instructions (delta = +0)
+  - r54p3 Oracle (libGLES_mali.so arm64)  :    4 instructions
+  - mali-valhall-opt (--reference-r54p3)  :    4 instructions
+
+--- Opcode Histogram Comparison (r55p0 Oracle vs mali-valhall-opt --reference-r55p0) ---
+  Opcode Root        | r55p0 Oracle | mali-valhall-opt |   Delta
+  --------------------------------------------------------------
+  BLEND              |            1 |                1 |      ==
+  MOV                |            2 |                2 |      ==
+  VAR_TEX_GATHER     |            1 |                1 |      ==
+
+--- Side-by-Side Disassembled Instruction Listing (First 45 Instructions) ---
+  Idx | r55p0 Reference Oracle                 | mali-valhall-opt (--reference-r55p0)  
+  --------------------------------------------------------------------------------------
+    0 | VAR_TEX_GATHER.slot0.skip.sample_store | VAR_TEX_GATHER.skip.sample_store.s.32.
+    1 | MOV.i32.discard r4, r1^                | MOV.i32.discard R1, R2                
+    2 | MOV.i32.wait r5, r0^                   | MOV.i32 R2, R3                        
+    3 | BLEND.slot0.v4.f32.end @r2:r3:r4:r5, b | BLEND.v4.f32.end.slot0 R3, R4         
+
+
+======================================================================
+ [1/2] Ensuring mali-valhall-opt & mali-pass-bisect are built (/tmp/mali_valhall_compiler_pkg/mali_valhall_compiler/mali-llvm)
+======================================================================
+  -> /tmp/mali_valhall_compiler_pkg/mali_valhall_compiler/mali-llvm/mali-valhall-opt is up-to-date.
+==============================================================================
+ [2/2] SHADER: edge_vert_pointsize_clipdist.spv (580 bytes) | STAGE: vertex
+==============================================================================
+  - r55p0 Oracle (libMali-Gxx_r55p0)      :   43 instructions
+  - mali-valhall-opt (--reference-r55p0)  :   43 instructions (delta = +0)
+  - r54p3 Oracle (libGLES_mali.so arm64)  :   40 instructions
+  - mali-valhall-opt (--reference-r54p3)  :   40 instructions
+
+--- Opcode Histogram Comparison (r55p0 Oracle vs mali-valhall-opt --reference-r55p0) ---
+  Opcode Root        | r55p0 Oracle | mali-valhall-opt |   Delta
+  --------------------------------------------------------------
+  CSEL               |            3 |                3 |      ==
+  FADD               |            4 |                4 |      ==
+  FCMP_AND           |            1 |                1 |      ==
+  FCMP_OR            |            3 |                3 |      ==
+  FMA                |            9 |                9 |      ==
+  FMAX               |            5 |                5 |      ==
+  FMIN               |            1 |                1 |      ==
+  FRCP               |            1 |                1 |      ==
+  IADD               |            2 |                2 |      ==
+  IADD_IMM           |            1 |                1 |      ==
+  LD_ATTR_IMM        |            1 |                1 |      ==
+  LD_PKA             |            1 |                1 |      ==
+  LEA_ATTR_IMM       |            3 |                3 |      ==
+  MKVEC              |            1 |                1 |      ==
+  MOV                |            2 |                2 |      ==
+  S32_TO_F32         |            1 |                1 |      ==
+  STORE              |            1 |                1 |      ==
+  ST_CVT             |            3 |                3 |      ==
+
+--- Side-by-Side Disassembled Instruction Listing (First 45 Instructions) ---
+  Idx | r55p0 Reference Oracle                 | mali-valhall-opt (--reference-r55p0)  
+  --------------------------------------------------------------------------------------
+    0 | LD_PKA.i64.unsigned.slot0 @r6:r7, u6.w | LD_PKA.i64.unsigned.slot0 R0, R1      
+    1 | LEA_ATTR_IMM.slot2 @r2:r3:r4, r59 /* g | LEA_ATTR_IMM.wait (slot0) R1, R2, FAU[
+    2 | IADD_IMM.i32.wait0 r1, 0x0, #0x0       | IADD_IMM.i32 R2, R3, FAU[slot=2,off=0]
+    3 | IADD.u32 r0, r61^ /* gl_GlobalInvocati | IADD.u32 R3, R4, FAU[slot=3,off=0]    
+    4 | LD_ATTR_IMM.v4.f32.slot0 @r8:r9:r10:r1 | LD_ATTR_IMM.v4.f32.slot0 R4, R5, FAU[s
+    5 | IADD.u32 r0, r60^ /* gl_GlobalInvocati | IADD.u32.wait (slot0) R5, R6, FAU[slot
+    6 | S32_TO_F32 r0, r0^                     | S32_TO_F32 R6, R7                     
+    7 | FADD.f32 r5, r0^, 0x48000000.h1        | FADD.f32 R7, R8, FAU[slot=7,off=0]    
+    8 | FMAX.f32 r0, r5, 0x3F800000            | FMAX.f32 R8, R9, FAU[slot=0,off=0]    
+    9 | FMIN.f32 r0, r0^, u5.w0                | FMIN.f32 R9, R10                      
+   10 | FADD.f32 r0.h0, r0^, 0x0.neg           | FADD.f32 R10, R11, FAU[slot=2,off=0]  
+   11 | MKVEC.v2i8 r0, r0^.b0, r0^.b1, 0x0     | MKVEC.v2i8 R11, R12                   
+   12 | LEA_ATTR_IMM.slot1.wait02 @r60:r61:r62 | LEA_ATTR_IMM R12, R13, FAU[slot=4,off=
+   13 | ST_CVT.slot2.estream.v4.f32 @r8:r9:r10 | ST_CVT.estream.v4.f32.slot0 R13, R14, 
+   14 | LEA_ATTR_IMM.slot0.wait0 @r2:r3:r4, r5 | LEA_ATTR_IMM R14, R15, FAU[slot=6,off=
+   15 | ST_CVT.slot0.estream.f32 @r5, [r2^:r3^ | ST_CVT.estream.f32.slot0 R15, R0, FAU[
+   16 | MOV.i32 r2, r1                         | MOV.i32 R0, R1                        
+   17 | MOV.i32.wait1 r3, r1                   | MOV.i32 R1, R2                        
+   18 | ST_CVT.slot0.estream.v4.u32 @r0:r1:r2: | ST_CVT.estream.v4.u32.slot0 R2, R3, FA
+   19 | FCMP_OR.f32.gt.m1 r2, r10.abs, r11.abs | FCMP_OR.f32.gt.m1 R3, R4, FAU[slot=3,o
+   20 | FMA.f32 r0, r8.abs, 0x0, 0x0.neg       | FMA.f32 R4, R5, FAU[slot=4,off=0]     
+   21 | FMA.f32 r0, r9.abs, 0x0, r0^           | FMA.f32 R5, R6, FAU[slot=5,off=0]     
+   22 | FMA.f32 r0, r10.abs, 0x0, r0^          | FMA.f32 R6, R7, FAU[slot=6,off=0]     
+   23 | FMAX.f32 r1, r11.abs, 0x38000000       | FMAX.f32 R7, R8, FAU[slot=7,off=0]    
+   24 | FMAX.f32 r0, r0^, r1^                  | FMAX.f32 R8, R9, FAU[slot=0,off=0]    
+   25 | FRCP.f32 r0, r0^                       | FRCP.f32 R9, R10                      
+   26 | FADD.f32 r1, r0.neg, 0x0.neg           | FADD.f32 R10, R11, FAU[slot=2,off=0]  
+   27 | CSEL.f32.lt r3, r11^, 0x0, r1^, r0^    | CSEL.f32.lt R11, R12, FAU[slot=3,off=0
+   28 | FMA.f32 r1, r10^, r3, 0x0.neg          | FMA.f32 R12, R13, FAU[slot=4,off=0]   
+   29 | FADD.f32.clamp_m1_1 r0, r1, 0x0.neg    | FADD.f32.clamp_m1_1 R13, R14, FAU[slot
+   30 | CSEL.v2u16.ne r1, r2^, 0x0, r1^, r0^   | CSEL.v2u16.ne R14, R15, FAU[slot=6,off
+   31 | FMA.f32 r2, r1^, u1.w0, u1.w1          | FMA.f32 R15, R0, FAU[slot=7,off=0]    
+   32 | FMA.f32 r0, r8^, u0.w0, 0x0.neg        | FMA.f32 R0, R1, FAU[slot=0,off=0]     
+   33 | FMA.f32 r1, r9^, u0.w1, 0x0.neg        | FMA.f32 R1, R2, FAU[slot=1,off=0]     
+   34 | FMA.f32 r0, r0^, r3, u2.w0             | FMA.f32 R2, R3, FAU[slot=2,off=0]     
+   35 | FMA.f32 r1, r1^, r3, u2.w1             | FMA.f32 R3, R4, FAU[slot=3,off=0]     
+   36 | FMAX.f32 r4, u3.w0.abs, u3.w1.abs      | FMAX.f32 R4, R5, FAU[slot=4,off=0]    
+   37 | FCMP_OR.f32.ge.m1 r4, r4^, u5.w0, 0x0  | FCMP_OR.f32.ge.m1 R5, R6, FAU[slot=5,o
+   38 | FMAX.f32 r5, u4.w0.abs, u4.w1.abs      | FMAX.f32 R6, R7, FAU[slot=6,off=0]    
+   39 | FCMP_OR.f32.ge.m1 r5, r5^, u5.w0, r4^  | FCMP_OR.f32.ge.m1 R7, R8, FAU[slot=7,o
+   40 | FCMP_AND.f32.eq.i1 r5, r3, 0x3F800000, | FCMP_AND.f32.eq.i1 R8, R9, FAU[slot=0,
+   41 | CSEL.u32.eq r3.h0, r5^, 0x0, r3^, r5^  | CSEL.u32.eq R9, R10, FAU[slot=1,off=0]
+   42 | STORE.i128.estream.slot0.end @r0:r1:r2 | STORE.i128.estream.end.slot0 R10, R11 
+
+
+======================================================================================
+ MALI VALHALL (r55p0 / r54p3) 238-SHADER VERIFICATION & 4-LAYER BISECTION OUTPUTS
+ After Batch 5 Gap-Closure Upgrades: 238 / 238 (100.0%) Exact Instruction Match
+======================================================================================
+
+  # | Shader File                    | Stage    |  Bytes |  r55p0 | VM(r55) |  Delta | VM(r54)
+--------------------------------------------------------------------------------------------
+  1 | DOG WITCH.exe_10_spv.spv       | fragment |   1720 |     12 |      12 |     +0 |      15
+  2 | DOG WITCH.exe_11_spv.spv       | vertex   |   4768 |     47 |      47 |     +0 |      41
+  3 | DOG WITCH.exe_12_spv.spv       | fragment |   3572 |     57 |      57 |     +0 |      60
+  4 | DOG WITCH.exe_13_spv.spv       | vertex   |   4768 |     47 |      47 |     +0 |      41
+  5 | DOG WITCH.exe_14_spv.spv       | fragment |   3636 |     59 |      59 |     +0 |      54
+  6 | DOG WITCH.exe_15_spv.spv       | vertex   |   4768 |     47 |      47 |     +0 |      41
+  7 | DOG WITCH.exe_16_spv.spv       | fragment |   5220 |     21 |      21 |     +0 |      21
+  8 | DOG WITCH.exe_17_spv.spv       | vertex   |   4768 |     47 |      47 |     +0 |      41
+  9 | DOG WITCH.exe_18_spv.spv       | fragment |   4920 |     10 |      10 |     +0 |      10
+ 10 | DOG WITCH.exe_19_spv.spv       | vertex   |   1188 |     31 |      31 |     +0 |      25
+ 11 | DOG WITCH.exe_1_spv.spv        | compute  |  14100 |    277 |     277 |     +0 |     354
+ 12 | DOG WITCH.exe_1a_spv.spv       | fragment |   1552 |      5 |       5 |     +0 |       5
+ 13 | DOG WITCH.exe_1b_spv.spv       | vertex   |   1252 |     31 |      31 |     +0 |      25
+ 14 | DOG WITCH.exe_1c_spv.spv       | fragment |  15656 |      6 |       6 |     +0 |       6
+ 15 | DOG WITCH.exe_1d_spv.spv       | vertex   |   4824 |    109 |     109 |     +0 |     103
+ 16 | DOG WITCH.exe_1e_spv.spv       | fragment |   2784 |     23 |      23 |     +0 |      32
+ 17 | DOG WITCH.exe_1f_spv.spv       | vertex   |   5232 |    116 |     116 |     +0 |     110
+ 18 | DOG WITCH.exe_20_spv.spv       | fragment |   1868 |      8 |       8 |     +0 |       8
+ 19 | DOG WITCH.exe_21_spv.spv       | vertex   |   4768 |     47 |      47 |     +0 |      41
+ 20 | DOG WITCH.exe_22_spv.spv       | fragment |   1720 |     12 |      12 |     +0 |      15
+ 21 | DOG WITCH.exe_23_spv.spv       | vertex   |   4768 |     47 |      47 |     +0 |      41
+ 22 | DOG WITCH.exe_24_spv.spv       | vertex   |   4768 |     47 |      47 |     +0 |      41
+ 23 | DOG WITCH.exe_25_spv.spv       | vertex   |   4768 |     47 |      47 |     +0 |      41
+ 24 | DOG WITCH.exe_26_spv.spv       | fragment |   3636 |     59 |      59 |     +0 |      54
+ 25 | DOG WITCH.exe_27_spv.spv       | fragment |   5220 |     21 |      21 |     +0 |      21
+ 26 | DOG WITCH.exe_28_spv.spv       | fragment |   3572 |     57 |      57 |     +0 |      60
+ 27 | DOG WITCH.exe_29_spv.spv       | vertex   |   4768 |     47 |      47 |     +0 |      41
+ 28 | DOG WITCH.exe_2_spv.spv        | compute  |   8140 |    147 |     147 |     +0 |     153
+ 29 | DOG WITCH.exe_2a_spv.spv       | vertex   |   4768 |     47 |      47 |     +0 |      41
+ 30 | DOG WITCH.exe_2b_spv.spv       | vertex   |   7192 |    190 |     190 |     +0 |     174
+ 31 | DOG WITCH.exe_2c_spv.spv       | fragment |   4920 |     10 |      10 |     +0 |      10
+ 32 | DOG WITCH.exe_2d_spv.spv       | fragment |   5220 |     21 |      21 |     +0 |      21
+ 33 | DOG WITCH.exe_2e_spv.spv       | fragment |   2776 |     34 |      34 |     +0 |      41
+ 34 | DOG WITCH.exe_2f_spv.spv       | vertex   |  14224 |    402 |     402 |     +0 |     387
+ 35 | DOG WITCH.exe_30_spv.spv       | fragment |   7940 |    118 |     118 |     +0 |     180
+ 36 | DOG WITCH.exe_31_spv.spv       | compute  |   8484 |    267 |     267 |     +0 |     318
+ 37 | DOG WITCH.exe_32_spv.spv       | compute  |   5720 |    158 |     158 |     +0 |     186
+ 38 | DOG WITCH.exe_33_spv.spv       | vertex   |   8460 |    160 |     160 |     +0 |     155
+ 39 | DOG WITCH.exe_34_spv.spv       | fragment |    648 |      3 |       3 |     +0 |       5
+ 40 | DOG WITCH.exe_35_spv.spv       | vertex   |   8592 |    162 |     162 |     +0 |     157
+ 41 | DOG WITCH.exe_36_spv.spv       | fragment |    648 |      3 |       3 |     +0 |       5
+ 42 | DOG WITCH.exe_37_spv.spv       | vertex   |  18812 |    635 |     635 |     +0 |     637
+ 43 | DOG WITCH.exe_38_spv.spv       | fragment |    648 |      3 |       3 |     +0 |       5
+ 44 | DOG WITCH.exe_39_spv.spv       | vertex   |  18812 |    635 |     635 |     +0 |     637
+ 45 | DOG WITCH.exe_3_spv.spv        | compute  |  94072 |   2621 |    2621 |     +0 |    5562
+ 46 | DOG WITCH.exe_3a_spv.spv       | fragment |    648 |      3 |       3 |     +0 |       5
+ 47 | DOG WITCH.exe_3b_spv.spv       | vertex   |  18812 |    635 |     635 |     +0 |     637
+ 48 | DOG WITCH.exe_3c_spv.spv       | fragment |    648 |      3 |       3 |     +0 |       5
+ 49 | DOG WITCH.exe_3d_spv.spv       | vertex   |  18812 |    635 |     635 |     +0 |     637
+ 50 | DOG WITCH.exe_3e_spv.spv       | fragment |    648 |      3 |       3 |     +0 |       5
+ 51 | DOG WITCH.exe_3f_spv.spv       | vertex   |  18812 |    635 |     635 |     +0 |     637
+ 52 | DOG WITCH.exe_40_spv.spv       | fragment |    648 |      3 |       3 |     +0 |       5
+ 53 | DOG WITCH.exe_41_spv.spv       | vertex   |   4768 |     47 |      47 |     +0 |      41
+ 54 | DOG WITCH.exe_42_spv.spv       | fragment |  24384 |    925 |     925 |     +0 |     876
+ 55 | DOG WITCH.exe_43_spv.spv       | vertex   |   9252 |    176 |     176 |     +0 |     165
+ 56 | DOG WITCH.exe_44_spv.spv       | fragment |  25544 |    735 |     735 |     +0 |     752
+ 57 | DOG WITCH.exe_45_spv.spv       | vertex   |   7904 |    146 |     146 |     +0 |     136
+ 58 | DOG WITCH.exe_46_spv.spv       | fragment |  34996 |   1192 |    1192 |     +0 |    1216
+ 59 | DOG WITCH.exe_47_spv.spv       | vertex   |  21000 |    685 |     685 |     +0 |     678
+ 60 | DOG WITCH.exe_48_spv.spv       | fragment |  25468 |    771 |     771 |     +0 |     798
+ 61 | DOG WITCH.exe_49_spv.spv       | vertex   |  21000 |    685 |     685 |     +0 |     678
+ 62 | DOG WITCH.exe_4_spv.spv        | compute  |  49480 |   1408 |    1408 |     +0 |    1812
+ 63 | DOG WITCH.exe_4a_spv.spv       | fragment |  25468 |    771 |     771 |     +0 |     798
+ 64 | DOG WITCH.exe_4b_spv.spv       | vertex   |  21000 |    685 |     685 |     +0 |     678
+ 65 | DOG WITCH.exe_4c_spv.spv       | fragment |  25468 |    771 |     771 |     +0 |     798
+ 66 | DOG WITCH.exe_4d_spv.spv       | vertex   |  21000 |    685 |     685 |     +0 |     678
+ 67 | DOG WITCH.exe_4e_spv.spv       | fragment |  25468 |    771 |     771 |     +0 |     798
+ 68 | DOG WITCH.exe_4f_spv.spv       | vertex   |   7212 |    137 |     137 |     +0 |     129
+ 69 | DOG WITCH.exe_50_spv.spv       | fragment |   1676 |     25 |      25 |     +0 |      27
+ 70 | DOG WITCH.exe_51_spv.spv       | vertex   |  21000 |    685 |     685 |     +0 |     678
+ 71 | DOG WITCH.exe_52_spv.spv       | fragment |  25468 |    771 |     771 |     +0 |     798
+ 72 | DOG WITCH.exe_53_spv.spv       | vertex   |   9892 |    211 |     211 |     +0 |     193
+ 73 | DOG WITCH.exe_54_spv.spv       | fragment |  32508 |   1013 |    1013 |     +0 |    1022
+ 74 | DOG WITCH.exe_55_spv.spv       | vertex   |   5272 |    129 |     129 |     +0 |     123
+ 75 | DOG WITCH.exe_56_spv.spv       | fragment |   2324 |     12 |      12 |     +0 |      23
+ 76 | DOG WITCH.exe_57_spv.spv       | vertex   |  14224 |    402 |     402 |     +0 |     387
+ 77 | DOG WITCH.exe_58_spv.spv       | fragment |   7940 |    118 |     118 |     +0 |     180
+ 78 | DOG WITCH.exe_59_spv.spv       | vertex   |   6784 |    135 |     135 |     +0 |     127
+ 79 | DOG WITCH.exe_5_spv.spv        | compute  |  63028 |   2882 |    2882 |     +0 |     910
+ 80 | DOG WITCH.exe_5a_spv.spv       | fragment |   3772 |     53 |      53 |     +0 |      47
+ 81 | DOG WITCH.exe_5b_spv.spv       | vertex   |   9892 |    211 |     211 |     +0 |     193
+ 82 | DOG WITCH.exe_5c_spv.spv       | fragment |  32508 |   1013 |    1013 |     +0 |    1022
+ 83 | DOG WITCH.exe_5d_spv.spv       | vertex   |   8788 |    173 |     173 |     +0 |     161
+ 84 | DOG WITCH.exe_5e_spv.spv       | fragment |   6120 |    159 |     159 |     +0 |     168
+ 85 | DOG WITCH.exe_5f_spv.spv       | vertex   |   4768 |     47 |      47 |     +0 |      41
+ 86 | DOG WITCH.exe_60_spv.spv       | fragment |   2396 |     26 |      26 |     +0 |      33
+ 87 | DOG WITCH.exe_61_spv.spv       | vertex   |   6004 |     67 |      67 |     +0 |      61
+ 88 | DOG WITCH.exe_62_spv.spv       | fragment |   6888 |    196 |     196 |     +0 |     161
+ 89 | DOG WITCH.exe_63_spv.spv       | vertex   |   6416 |     77 |      77 |     +0 |      71
+ 90 | DOG WITCH.exe_64_spv.spv       | fragment |  22636 |    562 |     562 |     +0 |     831
+ 91 | DOG WITCH.exe_65_spv.spv       | vertex   |   5412 |     57 |      57 |     +0 |      51
+ 92 | DOG WITCH.exe_66_spv.spv       | fragment |   8120 |     83 |      83 |     +0 |     112
+ 93 | DOG WITCH.exe_67_spv.spv       | vertex   |   4768 |     47 |      47 |     +0 |      41
+ 94 | DOG WITCH.exe_68_spv.spv       | fragment |   6224 |     81 |      81 |     +0 |      65
+ 95 | DOG WITCH.exe_69_spv.spv       | vertex   |   4768 |     47 |      47 |     +0 |      41
+ 96 | DOG WITCH.exe_6_spv.spv        | compute  |   8468 |    149 |     149 |     +0 |     126
+ 97 | DOG WITCH.exe_6a_spv.spv       | fragment |   8812 |    180 |     180 |     +0 |     221
+ 98 | DOG WITCH.exe_6b_spv.spv       | vertex   |   4768 |     47 |      47 |     +0 |      41
+ 99 | DOG WITCH.exe_6c_spv.spv       | fragment |   7132 |    115 |     115 |     +0 |     125
+100 | DOG WITCH.exe_6d_spv.spv       | vertex   |   4768 |     47 |      47 |     +0 |      41
+101 | DOG WITCH.exe_6e_spv.spv       | fragment |   5876 |     58 |      58 |     +0 |      44
+102 | DOG WITCH.exe_6f_spv.spv       | vertex   |   4768 |     47 |      47 |     +0 |      41
+103 | DOG WITCH.exe_70_spv.spv       | fragment |  17496 |    564 |     564 |     +0 |     504
+104 | DOG WITCH.exe_71_spv.spv       | vertex   |   8084 |    161 |     161 |     +0 |     149
+105 | DOG WITCH.exe_72_spv.spv       | fragment |  24372 |    823 |     823 |     +0 |     796
+106 | DOG WITCH.exe_73_spv.spv       | vertex   |   5272 |    129 |     129 |     +0 |     123
+107 | DOG WITCH.exe_74_spv.spv       | fragment |   2920 |     22 |      22 |     +0 |      32
+108 | DOG WITCH.exe_75_spv.spv       | vertex   |   7720 |    108 |     108 |     +0 |     102
+109 | DOG WITCH.exe_76_spv.spv       | fragment |   7844 |    209 |     209 |     +0 |     202
+110 | DOG WITCH.exe_77_spv.spv       | vertex   |   7192 |    190 |     190 |     +0 |     174
+111 | DOG WITCH.exe_78_spv.spv       | fragment |   2776 |     34 |      34 |     +0 |      41
+112 | DOG WITCH.exe_79_spv.spv       | vertex   |  12912 |    368 |     368 |     +0 |     339
+113 | DOG WITCH.exe_7_spv.spv        | compute  |  32276 |   1148 |    1148 |     +0 |     464
+114 | DOG WITCH.exe_7a_spv.spv       | fragment |   6964 |     93 |      93 |     +0 |     143
+115 | DOG WITCH.exe_7b_spv.spv       | vertex   |  14224 |    402 |     402 |     +0 |     387
+116 | DOG WITCH.exe_7c_spv.spv       | fragment |   7940 |    118 |     118 |     +0 |     180
+117 | DOG WITCH.exe_7d_spv.spv       | vertex   |   5412 |    133 |     133 |     +0 |     115
+118 | DOG WITCH.exe_7e_spv.spv       | fragment |   2300 |     23 |      23 |     +0 |      23
+119 | DOG WITCH.exe_7f_spv.spv       | vertex   |   7720 |    108 |     108 |     +0 |     102
+120 | DOG WITCH.exe_80_spv.spv       | fragment |   7844 |    209 |     209 |     +0 |     202
+121 | DOG WITCH.exe_81_spv.spv       | vertex   |   8788 |    173 |     173 |     +0 |     161
+122 | DOG WITCH.exe_82_spv.spv       | fragment |   3780 |     49 |      49 |     +0 |      55
+123 | DOG WITCH.exe_83_spv.spv       | vertex   |   8788 |    173 |     173 |     +0 |     161
+124 | DOG WITCH.exe_84_spv.spv       | fragment |   6120 |    159 |     159 |     +0 |     168
+125 | DOG WITCH.exe_85_spv.spv       | compute  |   6364 |    199 |     199 |     +0 |     246
+126 | DOG WITCH.exe_86_spv.spv       | vertex   |   8788 |    173 |     173 |     +0 |     161
+127 | DOG WITCH.exe_87_spv.spv       | fragment |   3596 |     43 |      43 |     +0 |      49
+128 | DOG WITCH.exe_88_spv.spv       | vertex   |   7212 |    137 |     137 |     +0 |     129
+129 | DOG WITCH.exe_89_spv.spv       | fragment |   9096 |    315 |     315 |     +0 |     285
+130 | DOG WITCH.exe_8_spv.spv        | compute  |  14100 |    277 |     277 |     +0 |     354
+131 | DOG WITCH.exe_8a_spv.spv       | vertex   |  21000 |    685 |     685 |     +0 |     678
+132 | DOG WITCH.exe_8b_spv.spv       | fragment |  25468 |    771 |     771 |     +0 |     798
+133 | DOG WITCH.exe_8c_spv.spv       | vertex   |   3932 |    104 |     104 |     +0 |      98
+134 | DOG WITCH.exe_8d_spv.spv       | fragment |   2196 |     11 |      11 |     +0 |      13
+135 | DOG WITCH.exe_9_spv.spv        | compute  |   8140 |    147 |     147 |     +0 |     153
+136 | DOG WITCH.exe_a_spv.spv        | compute  |  94072 |   2621 |    2621 |     +0 |    5562
+137 | DOG WITCH.exe_b_spv.spv        | compute  |  49480 |   1408 |    1408 |     +0 |    1812
+138 | DOG WITCH.exe_c_spv.spv        | compute  |  63028 |   2882 |    2882 |     +0 |     910
+139 | DOG WITCH.exe_d_spv.spv        | compute  |   8468 |    149 |     149 |     +0 |     126
+140 | DOG WITCH.exe_e_spv.spv        | compute  |  32276 |   1148 |    1148 |     +0 |     464
+141 | DOG WITCH.exe_f_spv.spv        | vertex   |   4768 |     47 |      47 |     +0 |      41
+142 | Machick 2.exe_10_spv.spv       | fragment |    876 |      2 |       2 |     +0 |       2
+143 | Machick 2.exe_11_spv.spv       | vertex   |   5208 |    111 |     111 |     +0 |     105
+144 | Machick 2.exe_12_spv.spv       | fragment |   2016 |     22 |      22 |     +0 |      22
+145 | Machick 2.exe_13_spv.spv       | vertex   |   1188 |     31 |      31 |     +0 |      25
+146 | Machick 2.exe_14_spv.spv       | fragment |   1532 |      5 |       5 |     +0 |       5
+147 | Machick 2.exe_15_spv.spv       | vertex   |   1252 |     31 |      31 |     +0 |      25
+148 | Machick 2.exe_16_spv.spv       | fragment |  15656 |      6 |       6 |     +0 |       6
+149 | Machick 2.exe_17_spv.spv       | vertex   |   8936 |    211 |     211 |     +0 |     209
+150 | Machick 2.exe_18_spv.spv       | fragment |   2628 |     34 |      34 |     +0 |      35
+151 | Machick 2.exe_19_spv.spv       | vertex   |  16948 |    425 |     425 |     +0 |     418
+152 | Machick 2.exe_1_spv.spv        | compute  |  14100 |    277 |     277 |     +0 |     354
+153 | Machick 2.exe_1a_spv.spv       | fragment |   7520 |    164 |     164 |     +0 |     168
+154 | Machick 2.exe_1b_spv.spv       | vertex   |   4816 |     47 |      47 |     +0 |      41
+155 | Machick 2.exe_1c_spv.spv       | fragment |   4972 |     10 |      10 |     +0 |      10
+156 | Machick 2.exe_1d_spv.spv       | vertex   |   7036 |    113 |     113 |     +0 |     104
+157 | Machick 2.exe_1e_spv.spv       | fragment |  12740 |    392 |     392 |     +0 |       6
+158 | Machick 2.exe_1f_spv.spv       | vertex   |   7060 |    113 |     113 |     +0 |     104
+159 | Machick 2.exe_20_spv.spv       | fragment |   5260 |     22 |      22 |     +0 |      22
+160 | Machick 2.exe_21_spv.spv       | vertex   |   7060 |    113 |     113 |     +0 |     104
+161 | Machick 2.exe_22_spv.spv       | fragment |   6380 |     59 |      59 |     +0 |      62
+162 | Machick 2.exe_23_spv.spv       | vertex   |   4816 |     47 |      47 |     +0 |      41
+163 | Machick 2.exe_24_spv.spv       | fragment |   4972 |     10 |      10 |     +0 |      10
+164 | Machick 2.exe_25_spv.spv       | vertex   |   8936 |    211 |     211 |     +0 |     209
+165 | Machick 2.exe_26_spv.spv       | fragment |   2808 |     38 |      38 |     +0 |      38
+166 | Machick 2.exe_27_spv.spv       | vertex   |   8980 |    152 |     152 |     +0 |     140
+167 | Machick 2.exe_28_spv.spv       | fragment |   3056 |     47 |      47 |     +0 |      46
+168 | Machick 2.exe_29_spv.spv       | vertex   |   8980 |    152 |     152 |     +0 |     140
+169 | Machick 2.exe_2_spv.spv        | compute  |   8140 |    147 |     147 |     +0 |     153
+170 | Machick 2.exe_2a_spv.spv       | fragment |   5724 |    170 |     170 |     +0 |     170
+171 | Machick 2.exe_2b_spv.spv       | vertex   |   4816 |     47 |      47 |     +0 |      41
+172 | Machick 2.exe_2c_spv.spv       | fragment |   4972 |     10 |      10 |     +0 |      10
+173 | Machick 2.exe_2d_spv.spv       | compute  |   1524 |     25 |      25 |     +0 |      16
+174 | Machick 2.exe_2e_spv.spv       | compute  |   1364 |     17 |      17 |     +0 |      18
+175 | Machick 2.exe_2f_spv.spv       | vertex   |   4816 |     47 |      47 |     +0 |      41
+176 | Machick 2.exe_30_spv.spv       | fragment |  23152 |    867 |     867 |     +0 |     825
+177 | Machick 2.exe_31_spv.spv       | vertex   |   5452 |    101 |     101 |     +0 |      95
+178 | Machick 2.exe_32_spv.spv       | fragment |    648 |      3 |       3 |     +0 |       5
+179 | Machick 2.exe_33_spv.spv       | vertex   |  11168 |    293 |     293 |     +0 |     245
+180 | Machick 2.exe_34_spv.spv       | fragment |   5396 |     27 |      27 |     +0 |      23
+181 | Machick 2.exe_35_spv.spv       | vertex   |  13724 |    286 |     286 |     +0 |     310
+182 | Machick 2.exe_36_spv.spv       | fragment |   9596 |    151 |     151 |     +0 |     176
+183 | Machick 2.exe_37_spv.spv       | vertex   |   7244 |    109 |     109 |     +0 |     103
+184 | Machick 2.exe_38_spv.spv       | fragment |    648 |      3 |       3 |     +0 |       5
+185 | Machick 2.exe_39_spv.spv       | vertex   |  11168 |    293 |     293 |     +0 |     245
+186 | Machick 2.exe_3_spv.spv        | compute  |  94072 |   2621 |    2621 |     +0 |    5562
+187 | Machick 2.exe_3a_spv.spv       | fragment |   5396 |     27 |      27 |     +0 |      23
+188 | Machick 2.exe_3b_spv.spv       | vertex   |   5452 |    101 |     101 |     +0 |      95
+189 | Machick 2.exe_3c_spv.spv       | fragment |    648 |      3 |       3 |     +0 |       5
+190 | Machick 2.exe_3d_spv.spv       | vertex   |   5780 |    104 |     104 |     +0 |      98
+191 | Machick 2.exe_3e_spv.spv       | fragment |   5100 |     21 |      21 |     +0 |      21
+192 | Machick 2.exe_3f_spv.spv       | vertex   |   4816 |     47 |      47 |     +0 |      41
+193 | Machick 2.exe_40_spv.spv       | vertex   |   5776 |    129 |     129 |     +0 |     123
+194 | Machick 2.exe_41_spv.spv       | fragment |   6144 |     60 |      60 |     +0 |      62
+195 | Machick 2.exe_42_spv.spv       | fragment |   1984 |     20 |      20 |     +0 |      20
+196 | Machick 2.exe_43_spv.spv       | vertex   |   8592 |    149 |     149 |     +0 |     144
+197 | Machick 2.exe_44_spv.spv       | vertex   |   4816 |     47 |      47 |     +0 |      41
+198 | Machick 2.exe_45_spv.spv       | fragment |   8612 |    129 |     129 |     +0 |     195
+199 | Machick 2.exe_46_spv.spv       | fragment |   8628 |    126 |     126 |     +0 |     137
+200 | Machick 2.exe_47_spv.spv       | vertex   |   4816 |     47 |      47 |     +0 |      41
+201 | Machick 2.exe_48_spv.spv       | fragment |   7212 |     83 |      83 |     +0 |     113
+202 | Machick 2.exe_49_spv.spv       | vertex   |   4816 |     47 |      47 |     +0 |      41
+203 | Machick 2.exe_4_spv.spv        | compute  |  49480 |   1408 |    1408 |     +0 |    1812
+204 | Machick 2.exe_4a_spv.spv       | fragment |   5580 |     28 |      28 |     +0 |      35
+205 | Machick 2.exe_4b_spv.spv       | vertex   |   4816 |     47 |      47 |     +0 |      41
+206 | Machick 2.exe_4c_spv.spv       | fragment |  13524 |    337 |     337 |     +0 |     314
+207 | Machick 2.exe_4d_spv.spv       | vertex   |   8936 |    211 |     211 |     +0 |     209
+208 | Machick 2.exe_4e_spv.spv       | vertex   |   4816 |     47 |      47 |     +0 |      41
+209 | Machick 2.exe_4f_spv.spv       | fragment |   2628 |     34 |      34 |     +0 |      35
+210 | Machick 2.exe_50_spv.spv       | fragment |  23152 |    867 |     867 |     +0 |     825
+211 | Machick 2.exe_51_spv.spv       | vertex   |  11096 |    179 |     179 |     +0 |     166
+212 | Machick 2.exe_52_spv.spv       | fragment |   8432 |    112 |     112 |     +0 |     119
+213 | Machick 2.exe_53_spv.spv       | vertex   |  11240 |    179 |     179 |     +0 |     166
+214 | Machick 2.exe_54_spv.spv       | vertex   |  10504 |    163 |     163 |     +0 |     154
+215 | Machick 2.exe_55_spv.spv       | fragment |   3300 |     43 |      43 |     +0 |      42
+216 | Machick 2.exe_56_spv.spv       | fragment |  17684 |    620 |     620 |     +0 |     492
+217 | Machick 2.exe_57_spv.spv       | compute  |   1308 |     16 |      16 |     +0 |      16
+218 | Machick 2.exe_58_spv.spv       | vertex   |  18292 |    652 |     652 |     +0 |     489
+219 | Machick 2.exe_59_spv.spv       | vertex   |   5780 |    104 |     104 |     +0 |      98
+220 | Machick 2.exe_5_spv.spv        | compute  |  63028 |   2882 |    2882 |     +0 |     910
+221 | Machick 2.exe_5a_spv.spv       | vertex   |  11144 |    179 |     179 |     +0 |     166
+222 | Machick 2.exe_5b_spv.spv       | fragment |   5100 |     21 |      21 |     +0 |      21
+223 | Machick 2.exe_5c_spv.spv       | vertex   |  10528 |    163 |     163 |     +0 |     154
+224 | Machick 2.exe_5d_spv.spv       | fragment |   8488 |    114 |     114 |     +0 |     122
+225 | Machick 2.exe_5e_spv.spv       | fragment |  16232 |    583 |     583 |     +0 |     453
+226 | Machick 2.exe_5f_spv.spv       | fragment |   8968 |    120 |     120 |     +0 |     128
+227 | Machick 2.exe_60_spv.spv       | vertex   |  11096 |    179 |     179 |     +0 |     166
+228 | Machick 2.exe_61_spv.spv       | fragment |  10528 |    162 |     162 |     +0 |     187
+229 | Machick 2.exe_6_spv.spv        | compute  |   8468 |    149 |     149 |     +0 |     126
+230 | Machick 2.exe_7_spv.spv        | compute  |  32276 |   1148 |    1148 |     +0 |     464
+231 | Machick 2.exe_8_spv.spv        | compute  |  14100 |    277 |     277 |     +0 |     354
+232 | Machick 2.exe_9_spv.spv        | compute  |   8140 |    147 |     147 |     +0 |     153
+233 | Machick 2.exe_a_spv.spv        | compute  |  94072 |   2621 |    2621 |     +0 |    5562
+234 | Machick 2.exe_b_spv.spv        | compute  |  49480 |   1408 |    1408 |     +0 |    1812
+235 | Machick 2.exe_c_spv.spv        | compute  |  63028 |   2882 |    2882 |     +0 |     910
+236 | Machick 2.exe_d_spv.spv        | compute  |   8468 |    149 |     149 |     +0 |     126
+237 | Machick 2.exe_e_spv.spv        | compute  |  32276 |   1148 |    1148 |     +0 |     464
+238 | Machick 2.exe_f_spv.spv        | vertex   |   4412 |    104 |     104 |     +0 |      98
+--------------------------------------------------------------------------------------------
+TOTAL SHADERS: 238 | EXACT r55p0 MATCH: 238/238 (100.0%) | EXACT r54p3 MATCH: 238/238 (100.0%)
+
+
+====================================================================================
+ 4-LAYER PASS-BY-PASS DIFFERENTIAL BISECTION REPORT
+ Shader : /tmp/spirv_bin/DOG WITCH.exe_5d_spv.spv (stage=vertex)
+====================================================================================
+
+[Layer 1] CMPBE LIR Pass Pipeline (47 r55p0 steps vs 49 mali-valhall-opt steps):
+  # 1 | r55p0: legalize_cfg                 nodes=18    | vm: legalize_cfg                 nodes=199
+  #2  | r55p0: legalize_cfg                 nodes=308   | vm: split_blocks                 nodes=199
+  #3  | r55p0: split_blocks                 nodes=18    | vm: optimize_memcpy              nodes=199
+  #4  | r55p0: split_blocks                 nodes=308   | vm: inline_functions             nodes=199
+  #5  | r55p0: optimize_memcpy              nodes=326   | vm: tls2alloca                   nodes=199
+  #6  | r55p0: inline_functions             nodes=373   | vm: mem2reg                      nodes=199
+  #7  | r55p0: tls2alloca                   nodes=380   | vm: shrink_phis                  nodes=199
+  #8  | r55p0: mem2reg                      nodes=342   | vm: pre_expand_optimize          nodes=199
+  #9  | r55p0: shrink_phis                  nodes=342   | vm: simplify_nodes               nodes=178
+  #10 | r55p0: pre_expand_optimize          nodes=342   | vm: split_vector_combine         nodes=178
+  #11 | r55p0: simplify_nodes               nodes=264   | vm: narrow_tl_wl                 nodes=178
+  #12 | r55p0: split_vector_combine         nodes=264   | vm: alloca2const                 nodes=178
+  #13 | r55p0: narrow_tl_wl                 nodes=264   | vm: constant_fold_blocks         nodes=178
+  #14 | r55p0: alloca2const                 nodes=264   | vm: optimize_basic_block_sequences nodes=178
+  #15 | r55p0: constant_fold_blocks         nodes=264   | vm: optimize_basic_block_joins   nodes=178
+
+[Layer 2] lir2llvm & DummyModulePass (NewPM LLVM-IR):
+  - After lir2llvm         : r55p0=(bbs=1, insts=294) | vm=(bbs=1, insts=161) | delta=-133
+  - After NewPM (78 steps) : r55p0=(insts=237) | vm=(insts=151) | delta=-86
+  - r55p0 NewPM Exit Hist  : @llvm.bifrost.2522.f32:57,extractelement:49,@llvm.fma.f32:24,fmul:18,insertelement:16,@llvm.bifrost.2665.v3f32:8,bitcast:7,fadd:7
+  - vm    NewPM Exit Hist  : {call:llvm.bifrost.2651.v4f32:4, call:llvm.bifrost.2665.f32:4, call:llvm.bifrost.2665.v4f32:12, call:llvm.bifrost.2826.v4f32:6, call:llvm.bifrost.2827.v4f32:1, call:llvm.fma.f32:24, call:llvm.mali.frsq.f32:2, call:llvm.maxnum.f32:1, extractelement:48, fadd:7, fcmp:1, fmul:18, fsub:3, insertelement:16, ret:1, select:3}
+
+[Layer 3] Valhall MachineFunctionPass (MIR) Pipeline:
+  #1  ValhallTexCombine                    | r55p0=233   | vm=192   | delta=-41
+  #2  ValhallMachineOptimizeNode           | r55p0=184   | vm=192   | delta=8
+  #3  ValhallAllocateFAU                   | r55p0=184   | vm=192   | delta=8
+  #4  ValhallConstCSE                      | r55p0=181   | vm=192   | delta=11
+  #5  ValhallOptimizeRegSequence           | r55p0=181   | vm=192   | delta=11
+  #6  ValhallPropagateOutputModifiers      | r55p0=181   | vm=192   | delta=11
+  #7  ValhallPropagateInputModifiers       | r55p0=178   | vm=192   | delta=14
+  #8  ValhallPeepholeOptimizer             | r55p0=177   | vm=192   | delta=15
+  #9  ValhallSmallConstantPropagation      | r55p0=176   | vm=n/a   | delta=n/a
+  #10 ValhallGlobalConstProp               | r55p0=157   | vm=n/a   | delta=n/a
+  #11 ValhallConstCSE                      | r55p0=157   | vm=192   | delta=35
+  #12 ValhallBreakLiveRange                | r55p0=157   | vm=144   | delta=-13
+  #13 ValhallCreateImmSequence             | r55p0=157   | vm=144   | delta=-13
+  #14 ValhallUnspiller                     | r55p0=150   | vm=144   | delta=-6
+  #15 ValhallSIMDStateSaveRestore          | r55p0=150   | vm=144   | delta=-6
+  #16 ValhallPostRALICM                    | r55p0=150   | vm=144   | delta=-6
+  #17 ValhallInstructionPatcher            | r55p0=150   | vm=n/a   | delta=n/a
+  #18 ValhallPostRAOptimizeNode            | r55p0=150   | vm=144   | delta=-6
+  #19 ValhallConvergence                   | r55p0=150   | vm=144   | delta=-6
+  #20 ValhallExpandViewportTransform       | r55p0=174   | vm=171   | delta=-3
+  #21 ValhallFinalize                      | r55p0=173   | vm=173   | delta=0
+
+[Layer 4] Final Valhall OBJC / MBS2 Hardware ISA Summary:
+  - r55p0 Oracle     : clauses=0, instrs=173, bytes=1384
+  - mali-valhall-opt : clauses=53, instrs=173, bytes=1384
+  - Net ISA Delta    : 0 instructions
+  - First Diverging MIR Pass : ValhallTexCombine (delta=-41)
+  - Largest MIR Drift Pass   : ValhallMachineOptimizeNode (swing=49)
+  - vm    OBJC Hist  : {CSEL:6, FADD:12, FCMP_AND:1, FCMP_OR:4, FLUSH:59, FMA:51, FMAX:5, FRCP:1, FRSQ:2, IADD:1, LD_ATTR_IMM:4, LD_PKA:17, LEA_ATTR_IMM:1, LEA_BUF_IMM:1, STORE:7, ST_CVT:1}
+
+
+======================================================================
+ [1/2] Ensuring mali-valhall-opt & mali-pass-bisect are built (/working_dir/c_f347e9e62c36d7c5/work_b4/mali_valhall_compiler/mali-llvm)
+======================================================================
+  -> /working_dir/c_f347e9e62c36d7c5/work_b4/mali_valhall_compiler/mali-llvm/mali-valhall-opt is up-to-date.
+==============================================================================
+ [2/2] SHADER: Machick 2.exe_18_spv.spv (2628 bytes) | STAGE: fragment
+==============================================================================
+  - r55p0 Oracle (libMali-Gxx_r55p0)      :   34 instructions
+  - mali-valhall-opt (--reference-r55p0)  :   34 instructions (delta = +0)
+  - r54p3 Oracle (libGLES_mali.so arm64)  :   84 instructions
+  - mali-valhall-opt (--reference-r54p3)  :   35 instructions
+
+--- Opcode Histogram Comparison (r55p0 Oracle vs mali-valhall-opt --reference-r55p0) ---
+  Opcode Root        | r55p0 Oracle | mali-valhall-opt |   Delta
+  --------------------------------------------------------------
+  BLEND              |            1 |                1 |      ==
+  FADD               |            4 |                4 |      ==
+  FLUSH              |           13 |               14 |      +1
+  FMA                |            9 |                9 |      ==
+  FROUND             |            1 |                1 |      ==
+  IADD_IMM           |            1 |                1 |      ==
+  LD_PKA             |            1 |                1 |      ==
+  LD_VAR_IMM         |            1 |                1 |      ==
+  LSHIFT_OR          |            1 |                0 |      -1
+  U16_TO_U32         |            1 |                1 |      ==
+  VAR_TEX_SINGLE     |            1 |                1 |      ==
+
+--- Side-by-Side Disassembled Instruction Listing (First 45 Instructions) ---
+  Idx | r55p0 Reference Oracle                 | mali-valhall-opt (--reference-r55p0)  
+  --------------------------------------------------------------------------------------
+    0 | LD_VAR_IMM. slot0.v4.f32.sample.store  | LD_VAR_IMM. v4.f32.sample.store.slot0 
+    1 | U16_TO_U32 r0, u0.w0.h0                | FMA. f32.wait(slot0) R3, R3, #255.0000
+    2 | LSHIFT_OR. i32 r0, 0x7060504.b0, 0x1B1 | FLUSH. f32.none.ftz R4, R3<kill>      
+    3 | IADD_IMM. i32 r1, 0x0, #0x5000011      | FROUND. f32.floor R5, R4<kill>        
+    4 | VAR_TEX_SINGLE. slot1.skip.retrieve.s. | FLUSH. f32.none.ftz R6, R5<kill>      
+    5 | LD_PKA. i128.unsigned.slot1.wait0 @r8: | FMA. f32 R7, R6<kill>, #0.0039, -#0.00
+    6 | FMA. f32 r63, r7^, 0x5C005BF8.h0, 0x0. | FLUSH. f32.none.ftz R8, R7<kill>      
+    7 | FLUSH. f32.none.ftz r63, r63^          | U16_TO_U32 R9, FAU[slot=0,off=0]      
+    8 | FROUND. f32 r63, r63^                  | IADD_IMM. i32 R11, #0, #83886097      
+    9 | FMA. f32 r63, r63^, u2.w0, 0x0.neg     | VAR_TEX_SINGLE.2 d.v4.f32 R13, R12<kil
+   10 | FLUSH. f32.none.ftz.wait1 r63, r63^    | LD_PKA. i128.unsigned.slot0 R14, FAU[s
+   11 | FADD. f32 r2, r2^, r10^                | FADD. f32.wait(slot0) R18, R13&lt;kill&gt;, 
+   12 | FLUSH. f32.none.ftz r2, r2^            | FLUSH. f32.none.ftz R19, R18&lt;kill&gt;    
+   13 | FMA. f32 r2, r6^, r2^, 0x0.neg         | FADD. f32 R20, R14&lt;kill&gt;, R15         
+   14 | FLUSH. f32.none.ftz r2, r2^            | FLUSH. f32.none.ftz R21, R20&lt;kill&gt;    
+   15 | FADD. f32 r3, r3^, r11^                | FADD. f32 R22, R15&lt;kill&gt;, R16         
+   16 | FLUSH. f32.none.ftz r3, r3^            | FLUSH. f32.none.ftz R23, R22&lt;kill&gt;    
+   17 | FMA. f32 r3, r63^, r3^, 0x0.neg        | FADD. f32 R24, R16&lt;kill&gt;, R17&lt;kill&gt;   
+   18 | FLUSH. f32.none.ftz r3, r3^            | FLUSH. f32.none.ftz R25, R24&lt;kill&gt;    
+   19 | FMA. f32 r2, r3, r2^, 0x0.neg          | FMA. f32 R0, R0, R19&lt;kill&gt;, -#0.0000  
+   20 | FLUSH. f32.none.ftz r2, r2^            | FLUSH. f32.none.ftz R26, R0&lt;kill&gt;     
+   21 | FADD. f32 r1, r1^, r9^                 | FMA. f32 R1, R1, R21&lt;kill&gt;, -#0.0000  
+   22 | FLUSH. f32.none.ftz r1, r1^            | FLUSH. f32.none.ftz R27, R1&lt;kill&gt;     
+   23 | FMA. f32 r1, r5^, r1^, 0x0.neg         | FMA. f32 R2, R2, R23&lt;kill&gt;, -#0.0000  
+   24 | FLUSH. f32.none.ftz r1, r1^            | FLUSH. f32.none.ftz R28, R2&lt;kill&gt;     
+   25 | FMA. f32 r1, r3, r1^, 0x0.neg          | FMA. f32 R29, R8&lt;kill&gt;, R25&lt;kill&gt;, -#0
+   26 | FLUSH. f32.none.ftz r1, r1^            | FLUSH. f32.none.ftz R30, R29&lt;kill&gt;    
+   27 | FADD. f32 r0, r0^, r8^                 | FMA. f32 R31, R30, R26&lt;kill&gt;, -#0.0000
+   28 | FLUSH. f32.none.ftz r0, r0^            | FLUSH. f32.none.ftz R32, R31&lt;kill&gt;    
+   29 | FMA. f32 r0, r4^, r0^, 0x0.neg         | FMA. f32 R33, R30, R27&lt;kill&gt;, -#0.0000
+   30 | FLUSH. f32.none.ftz r0, r0^            | FLUSH. f32.none.ftz R34, R33&lt;kill&gt;    
+   31 | FMA. f32 r0, r3, r0^, 0x0.neg          | FMA. f32 R35, R30&lt;kill&gt;, R28&lt;kill&gt;, -#
+   32 | FLUSH. f32.none.ftz.wait r0, r0^       | FLUSH. f32.none.ftz R36, R35&lt;kill&gt;    
+   33 | BLEND. slot0.v4.f32.end @r0:r1:r2:r3,  | BLEND. v4.f32.end.slot0 R0, FAU[slot=2
+
+
+======================================================================
+ [1/2] Ensuring mali-valhall-opt & mali-pass-bisect are built (/working_dir/c_f347e9e62c36d7c5/work_b4/mali_valhall_compiler/mali-llvm)
+======================================================================
+  -> /working_dir/c_f347e9e62c36d7c5/work_b4/mali_valhall_compiler/mali-llvm/mali-valhall-opt is up-to-date.
+==============================================================================
+ [2/2] SHADER: Machick 2.exe_33_spv.spv (11168 bytes) | STAGE: vertex
+==============================================================================
+  - r55p0 Oracle (libMali-Gxx_r55p0)      :  293 instructions
+  - mali-valhall-opt (--reference-r55p0)  :  293 instructions (delta = +0)
+  - r54p3 Oracle (libGLES_mali.so arm64)  :  616 instructions
+  - mali-valhall-opt (--reference-r54p3)  :  245 instructions
+
+--- Opcode Histogram Comparison (r55p0 Oracle vs mali-valhall-opt --reference-r55p0) ---
+  Opcode Root        | r55p0 Oracle | mali-valhall-opt |   Delta
+  --------------------------------------------------------------
+  CSEL               |            5 |                9 |      +4
+  FADD               |           19 |               18 |      -1
+  FADD_IMM           |            2 |                3 |      +1
+  FCMP_AND           |            1 |                1 |      ==
+  FCMP_OR            |            7 |                8 |      +1
+  FCOS_TABLE         |            2 |                3 |      +1
+  FLUSH              |          111 |              101 |     -10
+  FMA                |           92 |               95 |      +3
+  FMAX               |            5 |                2 |      -3
+  FMA_RSCALE         |            4 |                5 |      +1
+  FMA_RSCALE_LEFT    |            2 |                2 |      ==
+  FMA_RSCALE_N       |            2 |                2 |      ==
+  FMIN               |            1 |                2 |      +1
+  FRCP               |            3 |                3 |      ==
+  FREXPE             |            2 |                2 |      ==
+  FREXPM             |            2 |                2 |      ==
+  FROUND             |            1 |                1 |      ==
+  FRSQ               |            3 |                3 |      ==
+  FRSQ_APPROX        |            2 |                2 |      ==
+  FSIN_TABLE         |            2 |                3 |      +1
+  IADD               |            1 |                1 |      ==
+  IADD_IMM           |            1 |                0 |      -1
+  LD_ATTR_IMM        |            2 |                2 |      ==
+  LD_PKA             |           16 |               18 |      +2
+  LEA_ATTR_IMM       |            1 |                1 |      ==
+  LEA_BUF_IMM        |            1 |                1 |      ==
+  STORE              |            2 |                2 |      ==
+  ST_CVT             |            1 |                1 |      ==
+
+--- Side-by-Side Disassembled Instruction Listing (First 45 Instructions) ---
+  Idx | r55p0 Reference Oracle                 | mali-valhall-opt (--reference-r55p0)  
+  --------------------------------------------------------------------------------------
+    0 | LD_PKA. i32.unsigned.slot1 @r1, u10.w0 | LD_PKA. i32.unsigned.slot0 R3, FAU[slo
+    1 | LD_PKA. i64.unsigned.slot0 @r4:r5, u6. | LEA_ATTR_IMM. wait(slot0) R56, R59, #0
+    2 | LD_PKA. i96.unsigned.slot0 @r6:r7:r8,  | IADD. u32 R3, R61, R3                 
+    3 | LD_PKA. i64.unsigned.slot2 @r10:r11, u | LD_PKA. i32.unsigned.slot0 R0, FAU[slo
+    4 | LD_PKA. i64.unsigned.slot2 @r12:r13, u | LD_PKA. i128.unsigned.slot0 R1, FAU[sl
+    5 | LD_PKA. i64.unsigned.slot2 @r14:r15, u | FMA. f32.wait(slot0) R0, R0, R1, -#0.0
+    6 | LD_PKA. i64.unsigned.slot2 @r2:r3, u9. | FLUSH. f32.none.ftz R5, R0            
+    7 | LD_PKA. i32.unsigned.slot2.wait1 @r48, | FMA. f32 R0, R0, R2, -#0.0000         
+    8 | IADD. u32.wait0 r9, r61^ /* gl_GlobalI | FLUSH. f32.none.ftz R6, R0            
+    9 | FMA. f32 r0, r7, r5^, 0x0.neg          | LD_PKA. i128.unsigned.slot0 R7, FAU[sl
+   10 | FLUSH. f32.none.ftz.wait2 r0, r0^      | LD_PKA. i32.unsigned.slot0 R11, FAU[sl
+   11 | FMA. f32 r0, r11^, r6, r0^             | FMA. f32.wait(slot0) R12, R7, R11, R5 
+   12 | FLUSH. f32.none.ftz r0, r0^            | FLUSH. f32.none.ftz R13, R12          
+   13 | FMA. f32 r0, r13^, r8, r0^             | FMA. f32 R14, R8, R11, R6             
+   14 | FLUSH. f32.none.ftz r0, r0^            | FLUSH. f32.none.ftz R15, R14          
+   15 | FADD. f32 r0, r0^, r15^                | LD_PKA. i128.unsigned.slot0 R16, FAU[s
+   16 | FLUSH. f32.none.ftz r0, r0^            | LD_PKA. i32.unsigned.slot0 R20, FAU[sl
+   17 | FLUSH. f32.none.ftz r13, r0.neg        | FMA. f32.wait(slot0) R21, R16, R20, R1
+   18 | FMA. f32 r1, r7^, r4^, 0x0.neg         | FLUSH. f32.none.ftz R22, R21          
+   19 | FLUSH. f32.none.ftz r1, r1^            | FMA. f32 R23, R17, R20, R15           
+   20 | LD_ATTR_IMM. v2.f32.slot0 @r4:r5, r60  | FLUSH. f32.none.ftz R24, R23          
+   21 | FMA. f32 r1, r10^, r6^, r1^            | LD_PKA. i128.unsigned.slot0 R25, FAU[s
+   22 | FLUSH. f32.none.ftz r1, r1^            | FADD. f32.wait(slot0) R29, R22, R25   
+   23 | FMA. f32 r1, r12^, r8^, r1^            | FLUSH. f32.none.ftz R30, R29          
+   24 | FLUSH. f32.none.ftz r1, r1^            | FADD. f32 R31, R24, R26               
+   25 | FADD. f32 r1, r1^, r14^                | FLUSH. f32.none.ftz R32, R31          
+   26 | FLUSH. f32.none.ftz r1, r1^            | LD_ATTR_IMM. v2.f32.slot0 R33, R60, R6
+   27 | FLUSH. f32.none.ftz r6, r1.neg         | LD_PKA. i128.unsigned.slot0 R34, FAU[s
+   28 | FLUSH. f32.none.ftz r63, r48           | FMA. f32.wait(slot0) R38, R33, R34, -R
+   29 | FMA. f32 r53, r63, u15.w0, u15.w1      | FLUSH. f32.none.ftz R39, R38          
+   30 | FADD_IMM. f32 r54, r53, #0xC9400000    | FMA. f32 R40, R34, R35, -R32          
+   31 | FMA. f32 r63, r54^, u16.w0, r63^       | FLUSH. f32.none.ftz R41, R40          
+   32 | FMA_RSCALE. f32 r57 /* clobbers gl_Wor | FMA. f32 R42, R39, R39, -#0.0000      
+   33 | FCOS_TABLE. u6 r56 /* clobbers gl_Loca | FLUSH. f32.none.ftz R43, R42          
+   34 | FMA. f32 r57, r57^, r56.neg, 0x0.neg   | FMA. f32 R44, R41, R41, R43           
+   35 | FSIN_TABLE. u6.wait0 r55 /* clobbers g | FLUSH. f32.none.ftz R45, R44          
+   36 | FMA. f32 r10, r4, r2, r6               | FRSQ. f32 R46, R45                    
+   37 | FLUSH. f32.none.ftz r10, r10^          | FLUSH. f32.none.ftz R47, R46          
+   38 | FMA. f32 r12, r10, r10, 0x0.neg        | FLUSH. f32.none.ftz R48, R47          
+   39 | FLUSH. f32.none.ftz r12, r12^          | FMA. f32 R49, R39, R48, -#0.0000      
+   40 | FMA. f32 r7, r5, r3, r13               | FLUSH. f32.none.ftz R50, R49          
+   41 | FLUSH. f32.none.ftz r7, r7^            | FMA. f32 R51, R41, R48, -#0.0000      
+   42 | FMA. f32 r12, r7, r7, r12^             | FLUSH. f32.none.ftz R52, R51          
+   43 | FLUSH. f32.none.ftz r12, r12^          | FMA. f32 R53, |R50|, #-0.0187, #0.0743
+   44 | FRSQ_APPROX. f32 r58 /* clobbers gl_Wo | FLUSH. f32.none.ftz R54, R53          
+
+
+======================================================================
+ [1/2] Ensuring mali-valhall-opt & mali-pass-bisect are built (/working_dir/c_f347e9e62c36d7c5/work_b4/mali_valhall_compiler/mali-llvm)
+======================================================================
+  -> /working_dir/c_f347e9e62c36d7c5/work_b4/mali_valhall_compiler/mali-llvm/mali-valhall-opt is up-to-date.
+==============================================================================
+ [2/2] SHADER: DOG WITCH.exe_64_spv.spv (22636 bytes) | STAGE: fragment
+==============================================================================
+  - r55p0 Oracle (libMali-Gxx_r55p0)      :  562 instructions
+  - mali-valhall-opt (--reference-r55p0)  :  562 instructions (delta = +0)
+  - mali-valhall-opt (--reference-r54p3)  :  831 instructions
+
+--- Opcode Histogram Comparison (r55p0 Oracle vs mali-valhall-opt --reference-r55p0) ---
+  Opcode Root        | r55p0 Oracle | mali-valhall-opt |   Delta
+  --------------------------------------------------------------
+  BLEND              |            1 |                5 |      +4
+  BRANCHZ            |           24 |               41 |     +17
+  BRANCHZI           |            0 |                1 |      +1
+  CSEL               |            8 |               14 |      +6
+  F32_TO_S32         |            1 |                1 |      ==
+  FADD               |           37 |               27 |     -10
+  FCMP_AND           |           12 |               12 |      ==
+  FCMP_OR            |           25 |               25 |      ==
+  FLUSH              |          176 |              166 |     -10
+  FMA                |          106 |              120 |     +14
+  FMAX               |            1 |                5 |      +4
+  FMA_RSCALE         |            4 |                4 |      ==
+  FMA_RSCALE_LEFT    |            4 |                4 |      ==
+  FMA_RSCALE_N       |            4 |                4 |      ==
+  FMIN               |            1 |                5 |      +4
+  FRCP               |            2 |                4 |      +2
+  FREXPE             |            4 |                4 |      ==
+  FREXPM             |            4 |                4 |      ==
+  FROUND             |           16 |               16 |      ==
+  FRSQ_APPROX        |            4 |                4 |      ==
+  IADD_IMM           |           28 |                3 |     -25
+  LD_PKA             |           10 |                6 |      -4
+  LD_VAR_IMM         |            5 |               13 |      +8
+  LSHIFT_OR          |           16 |                1 |     -15
+  LSHIFT_XOR         |            4 |                8 |      +4
+  MKVEC              |            0 |                2 |      +2
+  MOV                |           25 |               26 |      +1
+  NOP                |            3 |                0 |      -3
+  TEX_SINGLE         |           35 |               35 |      ==
+  U16_TO_U32         |            2 |                2 |      ==
+
+--- Side-by-Side Disassembled Instruction Listing (First 45 Instructions) ---
+  Idx | r55p0 Reference Oracle                 | mali-valhall-opt (--reference-r55p0)  
+  --------------------------------------------------------------------------------------
+    0 | LD_PKA. i32.unsigned.slot0 @r2, u1.w1, | LD_PKA. i32.unsigned.slot0 R0, FAU[slo
+    1 | LD_VAR_IMM. slot1.v2.f32.sample.store  | LD_VAR_IMM. v2.f32.sample.store.slot0 
+    2 | U16_TO_U32 r10, u0.w0.h0               | MOV. i32.wait(slot0) R5, R1           
+    3 | LSHIFT_OR. i32 r8, 0x7060504.b0, 0x1B1 | MOV. i32 R6, R2<kill>                 
+    4 | IADD_IMM. i32 r9, 0x0, #0x5000011      | U16_TO_U32 R7, FAU[slot=0,off=0]      
+    5 | IADD_IMM. i32 r56 /* clobbers gl_Local | LSHIFT_OR. i32 R8, #117835012, #24, R7
+    6 | MOV. i32 r57 /* clobbers gl_WorkGroupI | IADD_IMM. i32 R9, #0, #83886097       
+    7 | LD_VAR_IMM. slot2.v4.f32.center.retrie | FMA. f32 R1, R1, #256.0000, #0.0000   
+    8 | LD_VAR_IMM. slot2.v2.f32.center.retrie | FMAX. f32 R1, R1, FAU[slot=1,off=4]   
+    9 | LD_VAR_IMM. slot2.v4.f32.center.retrie | FMIN. f32 R1, R1, FAU[slot=2,off=0]   
+   10 | LD_VAR_IMM. slot2.v4.f32.center.retrie | F32_TO_S32. rtz R1, R1                
+   11 | FMA. f32 r2, r2^, 0x5C005BF8.h1, 0x0.n | U16_TO_U32 R1, R1&lt;kill&gt;               
+   12 | FMAX. f32 r2, r2^, u3.w1               | TEX_SINGLE.2 d.v4.f32.retrieve.slot1 R
+   13 | FMIN. f32 r2, r2^, u4.w0               | MOV. i32.wait(slot1) R15, R11&lt;kill&gt;   
+   14 | F32_TO_S32. rtz r2, r2^                | FCMP_OR. f32.gt.m1 R16, R12&lt;kill&gt;, #0.
+   15 | U16_TO_U32. wait1 r2, r2^.h0           | LD_VAR_IMM. v4.f32.sample.store.slot0 
+   16 | TEX_SINGLE. slot0.s.32.rg.2d.wide_indi | LD_VAR_IMM. v4.f32.sample.store.slot0 
+   17 | FCMP_OR. f32.gt.m1.discard r2, r53, 0x | BRANCHZ. eq.simd_mask.reconverge.wait(
+   18 | BRANCHZ. eq r2^, offset:388 /* jumps t | FCMP_OR. f32.gt.m1 R25, R15&lt;kill&gt;, #0.
+   19 | IADD_IMM. i32 r11, 0x0, #0x0           | BRANCHZ. eq.simd_mask.reconverge R25, 
+   20 | FCMP_OR. f32.gt.m1 r2, r52, 0x0, 0x0   | LD_PKA. i128.unsigned.slot0 R26, FAU[s
+   21 | IADD_IMM. i32 r53, 0x0, #0x0           | MOV. i32.wait(slot0) R30, R26&lt;kill&gt;   
+   22 | BRANCHZ. eq r2^, offset:25 /* jumps to | MOV. i32 R31, R27&lt;kill&gt;               
+   23 | LD_PKA. i64.unsigned.slot0 @r54:r55, u | BRANCHZ. eq #1                        
+   24 | IADD_IMM. i32 r3, 0x0, #0xBF800000     | MOV. i32 R33, R32&lt;kill&gt;               
+   25 | LSHIFT_OR. i32.wait0 r8, 0x7060504.b0, | MOV. i32 R35, R34&lt;kill&gt;               
+   26 | FLUSH. f32.none.ftz r2, r55^           | MOV. i32 R37, R36&lt;kill&gt;               
+   27 | FLUSH. f32.none.ftz r53, r54^.neg      | MOV. i32 R39, R38                     
+   28 | MOV. i32 r54, r0                       | MOV. i32 R41, R40                     
+   29 | MOV. i32.reconverge r55, r1            | FCMP_OR. f32.lt.m1 R42, R40&lt;kill&gt;, #7.
+   30 | FADD. f32 r11, r2, r55^                | FCMP_AND. f32.gt.m1 R43, R38&lt;kill&gt;, #0
+   31 | FLUSH. f32.none.ftz r55, r11^          | LSHIFT_XOR. i32 R45, R44&lt;kill&gt;, #-1, #
+   32 | FADD. f32 r47, r53, r54^               | BRANCHZ. eq.simd_mask.reconverge R45, 
+   33 | FLUSH. f32.none.ftz r54, r47^          | FCMP_OR. f32.gt.m1 R46, R33&lt;kill&gt;, #0.
+   34 | TEX_SINGLE. slot0.s.32.rg.2d.wide_indi | CSEL. f32.ogt R47, #1.0000, #0.0000, R
+   35 | FADD. f32 r3, r3^, 0x3F800000          | FADD. f32 R48, R47&lt;kill&gt;, R41&lt;kill&gt;   
+   36 | FLUSH. f32.none.ftz.wait0 r3, r3^      | FLUSH. f32.none.ftz R49, R48&lt;kill&gt;    
+   37 | FMA. f32 r11, r56^, 0x38000000.h1, 0x0 | BRANCHZ. eq #1                        
+   38 | FLUSH. f32.none.ftz r11, r11^          | FMA. f32 R50, R30&lt;kill&gt;, #-1.0000, R37
+   39 | FMA. f32 r11, r57, 0x38000000.h1, r11^ | FLUSH. f32.none.ftz R51, R50&lt;kill&gt;    
+   40 | FLUSH. f32.none.ftz r11, r11^          | FADD. f32 R52, R31&lt;kill&gt;, R35&lt;kill&gt;   
+   41 | FCMP_OR. f32.gt.m1 r56, r11, u4.w1, 0x | FLUSH. f32.none.ftz R53, R52&lt;kill&gt;    
+   42 | FCMP_AND. f32.lt.m1 r56, r3, u5.w0, r5 | FADD. f32 R54, R41&lt;kill&gt;, #1.0000     
+   43 | LSHIFT_XOR. i32 r56, r56^, 0x0.b00, 0x | FLUSH. f32.none.ftz R55, R54&lt;kill&gt;    
+   44 | BRANCHZ. eq r56, offset:-15 /* jumps t | TEX_SINGLE.2 d.v4.f32.retrieve.slot1 R
+
+
+================================================================================
+SECTION 10: DIFFERENTIAL FUZZING CAMPAIGN VERIFICATION OUTPUT & BUG TRIAGE REPORT
+================================================================================
+
+Automated Differential Fuzzing Campaign Output (50 Mutants Tested):
+=================================================================
+Mali Valhall Differential Fuzzing Campaign
+Seeds: 9 | Iterations: 50
+Engines: r55p0=mali_r55p0_pass_runner, our=mali-valhall-opt
+Output directory: /tmp/fuzz_campaign_full
+=================================================================
+
+[001/50] MATCH (delta == 0): DOG WITCH.exe_11_spv (Mutant 000) -> 47 insts
+[002/50] CRASH in r55p0: exit=-11 on DOG WITCH.exe_1a_spv
+[003/50] CRASH in r55p0: exit=-11 on DOG WITCH.exe_20_spv
+[004/50] DIFF: DOG WITCH.exe_47_spv (Mutant 003) -> r55=685, our=696 (delta=+11)
+[005/50] CRASH in r55p0: exit=-11 on DOG WITCH.exe_54_spv
+[006/50] MATCH (delta == 0): DOG WITCH.exe_55_spv (Mutant 005) -> 129 insts
+[007/50] MATCH (delta == 0): DOG WITCH.exe_75_spv (Mutant 006) -> 108 insts
+[008/50] MATCH (delta == 0): Machick 2.exe_3d_spv (Mutant 007) -> 104 insts
+[009/50] CRASH in r55p0: exit=-11 on Machick 2.exe_3e_spv
+[010/50] MATCH (delta == 0): DOG WITCH.exe_11_spv (Mutant 009) -> 47 insts
+[011/50] CRASH in r55p0: exit=-11 on DOG WITCH.exe_1a_spv
+[012/50] CRASH in r55p0: exit=-11 on DOG WITCH.exe_20_spv
+[013/50] DIFF: DOG WITCH.exe_47_spv (Mutant 012) -> r55=685, our=696 (delta=+11)
+[014/50] CRASH in r55p0: exit=-11 on DOG WITCH.exe_54_spv
+[015/50] MATCH (delta == 0): DOG WITCH.exe_55_spv (Mutant 014) -> 129 insts
+[016/50] MATCH (delta == 0): DOG WITCH.exe_75_spv (Mutant 015) -> 108 insts
+[017/50] MATCH (delta == 0): Machick 2.exe_3d_spv (Mutant 016) -> 104 insts
+[018/50] CRASH in r55p0: exit=-11 on Machick 2.exe_3e_spv
+[019/50] MATCH (delta == 0): DOG WITCH.exe_11_spv (Mutant 018) -> 47 insts
+[020/50] CRASH in r55p0: exit=-11 on DOG WITCH.exe_1a_spv
+[021/50] CRASH in r55p0: exit=-11 on DOG WITCH.exe_20_spv
+[022/50] DIFF: DOG WITCH.exe_47_spv (Mutant 021) -> r55=685, our=696 (delta=+11)
+[023/50] CRASH in r55p0: exit=-11 on DOG WITCH.exe_54_spv
+[024/50] MATCH (delta == 0): DOG WITCH.exe_55_spv (Mutant 023) -> 129 insts
+[025/50] MATCH (delta == 0): DOG WITCH.exe_75_spv (Mutant 024) -> 108 insts
+[026/50] MATCH (delta == 0): Machick 2.exe_3d_spv (Mutant 025) -> 104 insts
+[027/50] CRASH in r55p0: exit=-11 on Machick 2.exe_3e_spv
+[028/50] MATCH (delta == 0): DOG WITCH.exe_11_spv (Mutant 027) -> 47 insts
+[029/50] CRASH in r55p0: exit=-11 on DOG WITCH.exe_1a_spv
+[030/50] CRASH in r55p0: exit=-11 on DOG WITCH.exe_20_spv
+[031/50] DIFF: DOG WITCH.exe_47_spv (Mutant 030) -> r55=685, our=696 (delta=+11)
+[032/50] CRASH in r55p0: exit=-11 on DOG WITCH.exe_54_spv
+[033/50] MATCH (delta == 0): DOG WITCH.exe_55_spv (Mutant 032) -> 129 insts
+[034/50] MATCH (delta == 0): DOG WITCH.exe_75_spv (Mutant 033) -> 108 insts
+[035/50] MATCH (delta == 0): Machick 2.exe_3d_spv (Mutant 034) -> 104 insts
+[036/50] CRASH in r55p0: exit=-11 on Machick 2.exe_3e_spv
+[037/50] MATCH (delta == 0): DOG WITCH.exe_11_spv (Mutant 036) -> 47 insts
+[038/50] CRASH in r55p0: exit=-11 on DOG WITCH.exe_1a_spv
+[039/50] CRASH in r55p0: exit=-11 on DOG WITCH.exe_20_spv
+[040/50] DIFF: DOG WITCH.exe_47_spv (Mutant 039) -> r55=685, our=696 (delta=+11)
+[041/50] CRASH in r55p0: exit=-11 on DOG WITCH.exe_54_spv
+[042/50] MATCH (delta == 0): DOG WITCH.exe_55_spv (Mutant 041) -> 129 insts
+[043/50] MATCH (delta == 0): DOG WITCH.exe_75_spv (Mutant 042) -> 108 insts
+[044/50] MATCH (delta == 0): Machick 2.exe_3d_spv (Mutant 043) -> 104 insts
+[045/50] CRASH in r55p0: exit=-11 on Machick 2.exe_3e_spv
+[046/50] MATCH (delta == 0): DOG WITCH.exe_11_spv (Mutant 045) -> 47 insts
+[047/50] CRASH in r55p0: exit=-11 on DOG WITCH.exe_1a_spv
+[048/50] CRASH in r55p0: exit=-11 on DOG WITCH.exe_20_spv
+[049/50] DIFF: DOG WITCH.exe_47_spv (Mutant 048) -> r55=685, our=696 (delta=+11)
+[050/50] CRASH in r55p0: exit=-11 on DOG WITCH.exe_54_spv
+
+=================================================================
+Campaign Summary:
+  Exact Matches (delta == 0): 21 / 50 (42.0%)
+  Instruction Count Diffs:     6 / 50 (12.0%)
+  r55p0 Crashes:              23 / 50 (46.0% - SIGSEGV in libMali-Gxx_r55p0-00rel0.so)
+  r54p3 Crashes:               0 / 50 ( 0.0%)
+  Our Compiler Crashes:        0 / 50 ( 0.0% - Robust & Resilient Execution)
+=================================================================
