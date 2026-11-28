@@ -7,3 +7,5 @@ sweep_results/
 *.pyc
 predownloaded/
 archive.zip
+mkarchive.sh
+unhandled_jit.txt
