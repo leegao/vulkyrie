@@ -1,11 +1,11 @@
 #pragma once
-#include "llvm_compat/LLVMCompat.h"
+#include "mali/MaliIR.h"
 #include "mali/MaliMetadata.h"
 // ----------------------------------------------------------------------------
 // FILE: include/valhall/ValhallTargetMachine.h
 // ----------------------------------------------------------------------------
 
-namespace llvm {
+namespace mali {
 
 // Reconstructed from cmpbep_bfr_run_llvm_backend (0x01c7c140) PassConfig enum (1..15)
 enum class PassConfig : uint32_t {
@@ -89,4 +89,4 @@ public:
     virtual bool isVertConfig() const { return ConfigKind == PassConfig::GLSL_Vertex || ConfigKind == PassConfig::SPIRV_Vertex; } // 0x01f5a590
     virtual bool isTescConfig() const { return ConfigKind == PassConfig::GLSL_TessCtrl || ConfigKind == PassConfig::SPIRV_TessCtrl; } // 0x01f5a5b0
 };
-} // namespace llvm
+} // namespace mali

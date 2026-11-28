@@ -1,11 +1,11 @@
 #pragma once
-#include "llvm_compat/LLVMCompat.h"
+#include "mali/MaliPassFramework.h"
 #include "mali/MaliMetadata.h"
 // ----------------------------------------------------------------------------
 // FILE: include/mali/StaticPassManager.h
 // ----------------------------------------------------------------------------
 
-namespace llvm {
+namespace mali {
 namespace Mali {
 
 // ============================================================================
@@ -137,4 +137,4 @@ public:
 };
 
 } // namespace Mali
-} // namespace llvm
+} // namespace mali

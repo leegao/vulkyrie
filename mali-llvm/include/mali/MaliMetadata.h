@@ -1,10 +1,10 @@
 #pragma once
-#include "llvm_compat/LLVMCompat.h"
+#include "mali/MaliIR.h"
 // ----------------------------------------------------------------------------
 // FILE: include/mali/MaliMetadata.h
 // ----------------------------------------------------------------------------
 
-namespace llvm {
+namespace mali {
 namespace Mali {
 
 enum class SubgroupSize : uint32_t {
@@ -34,7 +34,7 @@ public:
     static uint32_t getSubtargetIndex(StringRef CPU, const Triple& TT) {
         auto [Prefix, Suffix] = CPU.split('.');
         (void)Suffix;
-        if (TT.getArch() == Triple::bifrost) {
+        if (isBifrostTriple(TT)) {
             static constexpr const char* BifrostArchs[6] = {
                 "tDVx", "tGOx", "tHEx", "tMIx", "tNOx", "tSIx"
             };
@@ -145,4 +145,4 @@ public:
 };
 
 } // namespace Mali
-} // namespace llvm
+} // namespace mali

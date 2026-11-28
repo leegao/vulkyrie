@@ -1,12 +1,12 @@
 #pragma once
-#include "llvm_compat/LLVMCompat.h"
+#include "mali/MaliPassFramework.h"
 #include "valhall/ValhallTargetMachine.h"
 #include "mali/StaticPassManager.h"
 // ----------------------------------------------------------------------------
 // FILE: include/valhall/ValhallMachinePasses.h
 // ----------------------------------------------------------------------------
 
-namespace llvm {
+namespace mali {
 namespace Valhall {
 
 // ============================================================================
@@ -451,4 +451,4 @@ Pass* createValhallStaticInstrCount();               // 0x01f4e550
 
 // Factory createPassByArgument helper for all 131 StaticPassManager passes
 std::unique_ptr<Pass> createStaticPipelinePassByArg(const std::string& Arg);
-} // namespace llvm
+} // namespace mali

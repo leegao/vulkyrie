@@ -1,13 +1,13 @@
 #include <iostream>
 #include <algorithm>
-#include "llvm_compat/LLVMCompat.h"
+#include "mali/MaliPassFramework.h"
 #include "mali/MaliMetadata.h"
 #include "mali/StaticPassManager.h"
 // ----------------------------------------------------------------------------
 // FILE: src/StaticPassManager.cpp
 // ----------------------------------------------------------------------------
 
-namespace llvm {
+namespace mali {
 namespace Mali {
 
 Pass* MaliAnalysisResolver::getAnalysisIfAvailable(PassID ID, bool) const {
@@ -237,4 +237,4 @@ bool StaticPassManager::run(Module& M) {
 }
 
 } // namespace Mali
-} // namespace llvm
+} // namespace mali

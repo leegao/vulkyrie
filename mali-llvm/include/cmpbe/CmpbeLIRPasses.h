@@ -1,5 +1,5 @@
 #pragma once
-#include "llvm_compat/LLVMCompat.h"
+#include "mali/MaliIR.h"
 #include "mali/StaticPassManager.h"
 #include "valhall/ValhallTargetMachine.h"
 // ----------------------------------------------------------------------------
@@ -675,8 +675,8 @@ struct cmpbe_shader_context {
     cmpbe_lir_module lir;
 
     // Generated & optimized LLVM IR Module + snapshots
-    std::unique_ptr<llvm::LLVMContext> llvm_ctx;
-    std::unique_ptr<llvm::Module> llvm_module;
+    std::unique_ptr<mali::LLVMContext> llvm_ctx;
+    std::unique_ptr<mali::Module> llvm_module;
     std::string ir_after_lir2llvm;
     std::string ir_after_mali_scalarizer;
     std::string ir_after_newpm;

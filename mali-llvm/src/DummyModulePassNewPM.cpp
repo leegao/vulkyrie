@@ -7,7 +7,7 @@
 #include <unordered_set>
 #include <memory>
 #include <iostream>
-#include "llvm_compat/LLVMCompat.h"
+#include "mali/MaliPassFramework.h"
 #include "mali/MaliMetadata.h"
 #include "mali/StaticPassManager.h"
 #include "mali/MaliNewPMPasses.h"
@@ -16,7 +16,7 @@
 // FILE: src/DummyModulePassNewPM.cpp
 // ----------------------------------------------------------------------------
 
-namespace llvm {
+namespace mali {
 
 // ============================================================================
 // Standard LLVM 15 NewPM Pass Implementations (Real IR Transformations)
@@ -2114,4 +2114,4 @@ Pass* createDummyModulePass() {
 }
 
 } // namespace Mali
-} // namespace llvm
+} // namespace mali

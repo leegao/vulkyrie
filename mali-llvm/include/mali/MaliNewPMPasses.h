@@ -1,11 +1,11 @@
 #pragma once
-#include "llvm_compat/LLVMCompat.h"
+#include "mali/MaliPassFramework.h"
 #include "mali/StaticPassManager.h"
 // ----------------------------------------------------------------------------
 // FILE: include/mali/MaliNewPMPasses.h
 // ----------------------------------------------------------------------------
 
-namespace llvm {
+namespace mali {
 
 // ============================================================================
 // Standard LLVM 15 NewPM Passes (with real IR transformations)
@@ -420,4 +420,4 @@ struct ValhallOptimizeFunctionCallArgs : public PassInfoMixin<ValhallOptimizeFun
 };
 
 } // namespace Valhall
-} // namespace llvm
+} // namespace mali

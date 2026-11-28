@@ -1,5 +1,5 @@
 #pragma once
-#include "llvm_compat/LLVMCompat.h"
+#include "mali/MaliPassFramework.h"
 #include "valhall/ValhallTargetMachine.h"
 #include "mali/StaticPassManager.h"
 #include "valhall/ValhallMachinePasses.h"
@@ -7,7 +7,7 @@
 // FILE: include/valhall/ValhallStaticPipelines.h
 // ----------------------------------------------------------------------------
 
-namespace llvm {
+namespace mali {
 namespace Valhall {
 
 using StaticPipelineBuilderFn = void (*)(ValhallTargetMachine&, PassConfig, Mali::StaticPassManager&);
@@ -41,4 +41,4 @@ void buildStaticPassManager(ValhallTargetMachine& TM, PassConfig PC, Mali::Stati
 const char* getSelectedGenBuilderName(StringRef CPU, const Triple& TT, PassConfig PC);
 
 } // namespace Valhall
-} // namespace llvm
+} // namespace mali

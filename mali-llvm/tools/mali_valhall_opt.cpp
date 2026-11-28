@@ -4,7 +4,7 @@
 #include <iostream>
 #include <vector>
 #include <string>
-#include "llvm_compat/LLVMCompat.h"
+#include "mali/MaliPassFramework.h"
 #include "mali/MaliMetadata.h"
 #include "mali/StaticPassManager.h"
 #include "mali/MaliLegacyPasses.h"
@@ -219,42 +219,42 @@ int main(int argc, char** argv) {
     }
 
     if (dump_all_gens) {
-        llvm::Triple TT("valhall-unknown-unknown", llvm::Triple::valhall);
+        llvm::Triple TT("valhall-unknown-unknown");
         struct GenSpec {
             const char* name;
-            llvm::Valhall::StaticPipelineBuilderFn fn;
+            mali::Valhall::StaticPipelineBuilderFn fn;
             const char* cpu;
-            llvm::PassConfig pc;
+            mali::PassConfig pc;
         };
         const GenSpec specs[20] = {
-            {"gen0",  llvm::Valhall::gen0,  "tVAx", llvm::PassConfig::SPIRV_Vertex},
-            {"gen1",  llvm::Valhall::gen1,  "tVAx", llvm::PassConfig::SPIRV_Fragment},
-            {"gen2",  llvm::Valhall::gen2,  "tVAx", llvm::PassConfig::SPIRV_Compute},
-            {"gen3",  llvm::Valhall::gen3,  "tVAx", llvm::PassConfig::SPIRV_TessCtrl},
-            {"gen4",  llvm::Valhall::gen4,  "tVAx", llvm::PassConfig::BlendShader},
-            {"gen5",  llvm::Valhall::gen5,  "tVAx", llvm::PassConfig::OpenCL_Kernel},
-            {"gen6",  llvm::Valhall::gen6,  "tTRx", llvm::PassConfig::SPIRV_Vertex},
-            {"gen7",  llvm::Valhall::gen7,  "tTRx", llvm::PassConfig::SPIRV_Fragment},
-            {"gen8",  llvm::Valhall::gen8,  "tTRx", llvm::PassConfig::SPIRV_Compute},
-            {"gen9",  llvm::Valhall::gen9,  "tTRx", llvm::PassConfig::SPIRV_TessCtrl},
-            {"gen10", llvm::Valhall::gen10, "tTRx", llvm::PassConfig::BlendShader},
-            {"gen11", llvm::Valhall::gen11, "tTRx", llvm::PassConfig::OpenCL_Kernel},
-            {"gen12", llvm::Valhall::gen12, "tTIx", llvm::PassConfig::SPIRV_Vertex},
-            {"gen13", llvm::Valhall::gen13, "tTIx", llvm::PassConfig::SPIRV_Fragment},
-            {"gen14", llvm::Valhall::gen14, "tTIx", llvm::PassConfig::SPIRV_Compute},
-            {"gen15", llvm::Valhall::gen15, "tTIx", llvm::PassConfig::SPIRV_TessCtrl},
-            {"gen16", llvm::Valhall::gen16, "tTIx", llvm::PassConfig::BlendShader},
-            {"gen17", llvm::Valhall::gen17, "tTIx", llvm::PassConfig::OpenCL_Kernel},
-            {"gen18", llvm::Valhall::gen18, "tKRx", llvm::PassConfig::OpenCL_Kernel},
-            {"gen19", llvm::Valhall::gen19, "tDRx", llvm::PassConfig::SPIRV_Fragment},
+            {"gen0",  mali::Valhall::gen0,  "tVAx", mali::PassConfig::SPIRV_Vertex},
+            {"gen1",  mali::Valhall::gen1,  "tVAx", mali::PassConfig::SPIRV_Fragment},
+            {"gen2",  mali::Valhall::gen2,  "tVAx", mali::PassConfig::SPIRV_Compute},
+            {"gen3",  mali::Valhall::gen3,  "tVAx", mali::PassConfig::SPIRV_TessCtrl},
+            {"gen4",  mali::Valhall::gen4,  "tVAx", mali::PassConfig::BlendShader},
+            {"gen5",  mali::Valhall::gen5,  "tVAx", mali::PassConfig::OpenCL_Kernel},
+            {"gen6",  mali::Valhall::gen6,  "tTRx", mali::PassConfig::SPIRV_Vertex},
+            {"gen7",  mali::Valhall::gen7,  "tTRx", mali::PassConfig::SPIRV_Fragment},
+            {"gen8",  mali::Valhall::gen8,  "tTRx", mali::PassConfig::SPIRV_Compute},
+            {"gen9",  mali::Valhall::gen9,  "tTRx", mali::PassConfig::SPIRV_TessCtrl},
+            {"gen10", mali::Valhall::gen10, "tTRx", mali::PassConfig::BlendShader},
+            {"gen11", mali::Valhall::gen11, "tTRx", mali::PassConfig::OpenCL_Kernel},
+            {"gen12", mali::Valhall::gen12, "tTIx", mali::PassConfig::SPIRV_Vertex},
+            {"gen13", mali::Valhall::gen13, "tTIx", mali::PassConfig::SPIRV_Fragment},
+            {"gen14", mali::Valhall::gen14, "tTIx", mali::PassConfig::SPIRV_Compute},
+            {"gen15", mali::Valhall::gen15, "tTIx", mali::PassConfig::SPIRV_TessCtrl},
+            {"gen16", mali::Valhall::gen16, "tTIx", mali::PassConfig::BlendShader},
+            {"gen17", mali::Valhall::gen17, "tTIx", mali::PassConfig::OpenCL_Kernel},
+            {"gen18", mali::Valhall::gen18, "tKRx", mali::PassConfig::OpenCL_Kernel},
+            {"gen19", mali::Valhall::gen19, "tDRx", mali::PassConfig::SPIRV_Fragment},
         };
         std::cout << "[2] Verifying All 20 StaticPassManager Builders (gen0 .. gen19, including tTIx/tKRx/tDRx):\n";
         for (const auto& s : specs) {
-            llvm::ValhallTargetMachine TM(TT, s.cpu);
-            llvm::Mali::StaticPassManager PM;
+            mali::ValhallTargetMachine TM(TT, s.cpu);
+            mali::Mali::StaticPassManager PM;
             s.fn(TM, s.pc, PM);
-            llvm::LLVMContext Ctx;
-            llvm::Module M("test_mod", Ctx);
+            mali::LLVMContext Ctx;
+            mali::Module M("test_mod", Ctx);
             M.createFunction("main", false);
             PM.run(M);
             std::cout << "    - " << std::left << std::setw(6) << s.name

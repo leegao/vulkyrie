@@ -3,7 +3,7 @@
 #include <string>
 #include <vector>
 #include <unordered_map>
-#include "llvm_compat/LLVMCompat.h"
+#include "mali/MaliPassFramework.h"
 #include "mali/MaliMetadata.h"
 #include "mali/StaticPassManager.h"
 #include "mali/MaliNewPMPasses.h"
@@ -11,7 +11,7 @@
 #include "valhall/ValhallTargetMachine.h"
 #include "valhall/ValhallMachinePasses.h"
 #include "valhall/ValhallStaticPipelines.h"
-namespace llvm {
+namespace mali {
 Pass* createValhallQuadDivergentTex()              { return new Valhall::ValhallQuadDivergentTex(); }
 Pass* createValhallTruncateImmediates()            { return new Valhall::ValhallTruncateImmediates(); }
 Pass* createValhallTexCombine()                    { return new Valhall::ValhallTexCombine(); }
@@ -161,13 +161,13 @@ std::unique_ptr<Pass> createStaticPipelinePassByArg(const std::string& Arg) {
     return std::make_unique<GenericLLVMMachineFunctionPass>(Arg);
 }
 
-} // namespace llvm
+} // namespace mali
 
 // ----------------------------------------------------------------------------
 // FILE: src/ValhallStaticPipelines.cpp
 // ----------------------------------------------------------------------------
 
-namespace llvm {
+namespace mali {
 namespace Valhall {
 
 namespace {
@@ -2705,4 +2705,4 @@ void buildStaticPassManager(ValhallTargetMachine& TM, PassConfig PC, Mali::Stati
 }
 
 } // namespace Valhall
-} // namespace llvm
+} // namespace mali

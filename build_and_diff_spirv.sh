@@ -49,7 +49,8 @@ if [[ "${1:-}" == "--build-only" || ! -x "${OPT_BIN}" || "${REPO_ROOT}/src/Valha
     elif [[ -f "${REPO_ROOT}/Makefile" ]]; then
         make -C "${REPO_ROOT}" -j"$(nproc 2>/dev/null || echo 4)"
     else
-        g++ -O2 -std=c++17 -Wall -Wextra -I"${REPO_ROOT}/include" -I"${REPO_ROOT}/include/llvm_compat" -I"${REPO_ROOT}/include/mali" -I"${REPO_ROOT}/include/valhall" -I"${REPO_ROOT}/include/cmpbe" "${REPO_ROOT}/src/"*.cpp "${REPO_ROOT}/tools/mali_valhall_opt.cpp" -lpthread -o "${OPT_BIN}"
+        LLVM21_DIR="${LLVM21_DIR:-${REPO_ROOT}/../third_party/prebuilts/llvm-21}"
+        g++ -O2 -std=c++17 -Wall -Wextra -I"${REPO_ROOT}/include" -I"${REPO_ROOT}/include/mali" -I"${REPO_ROOT}/include/valhall" -I"${REPO_ROOT}/include/cmpbe" -isystem "${LLVM21_DIR}/include" "${REPO_ROOT}/src/"*.cpp "${REPO_ROOT}/tools/mali_valhall_opt.cpp" -Wl,--start-group "${LLVM21_DIR}/lib/"*.a -Wl,--end-group -ldl -lpthread -lm -o "${OPT_BIN}"
     fi
     echo "  -> Built ${OPT_BIN} from source."
 else

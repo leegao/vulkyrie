@@ -9,3 +9,5 @@ predownloaded/
 archive.zip
 mkarchive.sh
 unhandled_jit.txt
+mali-llvm/mali-pass-bisect
+mali-llvm/mali-valhall-opt

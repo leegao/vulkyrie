@@ -6,9 +6,9 @@ set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
-# ----------------------------------------------------------------------------
+enable_testing()
+
 # Vulkan Headers: use system headers if installed, else third_party/vulkan/
-# ----------------------------------------------------------------------------
 find_path(VULKAN_INCLUDE_DIR NAMES vulkan/vulkan.h)
 if(VULKAN_INCLUDE_DIR)
     message(STATUS "Using system Vulkan headers: ${VULKAN_INCLUDE_DIR}")
@@ -19,12 +19,9 @@ else()
     message(FATAL_ERROR "Vulkan headers not found on host or in third_party/vulkan/include")
 endif()
 
-# ----------------------------------------------------------------------------
-# LLVM-21 Discovery:
+# LLVM-21 Discovery (unconditionally required):
 #   1. If llvm-config-21 exists on host, link directly against system static libs
-#   2. Otherwise hardcode to $REPO_ROOT/third_party/prebuilts/llvm-21
-#      (with secondary fallback to third_party/prebuilts/llvm-21)
-# ----------------------------------------------------------------------------
+#   2. Otherwise use $REPO_ROOT/third_party/prebuilts/llvm-21 (or -DLLVM21_DIR=...)
 set(REPO_ROOT "${CMAKE_CURRENT_SOURCE_DIR}")
 find_program(LLVM_CONFIG_21 NAMES llvm-config-21)
 set(LLVM21_INC_DIR "")
@@ -36,31 +33,36 @@ if(LLVM_CONFIG_21)
     if(_llvm21_libfiles)
         separate_arguments(_llvm21_liblist NATIVE_COMMAND "${_llvm21_libfiles}")
         list(APPEND LLVM21_LINK_LIBS -Wl,--start-group ${_llvm21_liblist} -Wl,--end-group)
-        message(STATUS "bionic2llvm: linking system static LLVM-21 via ${LLVM_CONFIG_21}")
+        message(STATUS "LLVM-21: linking system static libs via ${LLVM_CONFIG_21}")
     else()
         execute_process(COMMAND "${LLVM_CONFIG_21}" --libdir OUTPUT_VARIABLE _llvm21_libdir OUTPUT_STRIP_TRAILING_WHITESPACE)
         list(APPEND LLVM21_LINK_LIBS "-L${_llvm21_libdir}" -lLLVM)
-        message(STATUS "bionic2llvm: linking system LLVM-21 via ${LLVM_CONFIG_21}")
+        message(STATUS "LLVM-21: linking system shared lib via ${LLVM_CONFIG_21}")
     endif()
 else()
     if(NOT DEFINED LLVM21_DIR OR "${LLVM21_DIR}" STREQUAL "")
-        if(EXISTS "${REPO_ROOT}/third_part/prebuilts/llvm-21/include/llvm-c/Core.h")
-            set(LLVM21_DIR "${REPO_ROOT}/third_part/prebuilts/llvm-21")
-        elseif(EXISTS "${REPO_ROOT}/third_party/prebuilts/llvm-21/include/llvm-c/Core.h")
-            set(LLVM21_DIR "${REPO_ROOT}/third_party/prebuilts/llvm-21")
-        else()
-            set(LLVM21_DIR "${REPO_ROOT}/third_part/prebuilts/llvm-21")
-        endif()
+        set(LLVM21_DIR "${REPO_ROOT}/third_party/prebuilts/llvm-21")
     endif()
     set(LLVM21_INC_DIR "${LLVM21_DIR}/include")
     file(GLOB LLVM21_STATIC_LIBS "${LLVM21_DIR}/lib/*.a")
     list(SORT LLVM21_STATIC_LIBS)
-    if(LLVM21_STATIC_LIBS)
-        list(APPEND LLVM21_LINK_LIBS -Wl,--start-group ${LLVM21_STATIC_LIBS} -Wl,--end-group)
-        message(STATUS "bionic2llvm: using pinned static LLVM-21 at ${LLVM21_DIR}")
-    else()
-        message(WARNING "LLVM-21 static libs not found at ${LLVM21_DIR}; pass -DLLVM21_DIR=... to build bionic2llvm/panthor_r54p3_oracle")
+    if(NOT EXISTS "${LLVM21_INC_DIR}/llvm/IR/Module.h" OR NOT LLVM21_STATIC_LIBS)
+        message(FATAL_ERROR
+            "LLVM-21 headers/libs not found at ${LLVM21_DIR}. "
+            "Ensure third_party/prebuilts/llvm-21 is extracted or pass -DLLVM21_DIR=...")
     endif()
+    list(APPEND LLVM21_LINK_LIBS -Wl,--start-group ${LLVM21_STATIC_LIBS} -Wl,--end-group)
+    message(STATUS "LLVM-21: using pinned static prebuilt at ${LLVM21_DIR}")
+endif()
+
+find_library(LLVM21_ZLIB_LIB NAMES z libz.so.1)
+find_library(LLVM21_ZSTD_LIB NAMES zstd libzstd.so.1)
+set(LLVM21_SYS_LIBS ${CMAKE_DL_LIBS} pthread m)
+if(LLVM21_ZLIB_LIB)
+    list(APPEND LLVM21_SYS_LIBS "${LLVM21_ZLIB_LIB}")
+endif()
+if(LLVM21_ZSTD_LIB)
+    list(APPEND LLVM21_SYS_LIBS "${LLVM21_ZSTD_LIB}")
 endif()
 
 add_subdirectory(mali-llvm)

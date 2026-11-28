@@ -1,4 +1,4 @@
-#include "llvm_compat/LLVMCompat.h"
+#include "mali/MaliPassFramework.h"
 #include "mali/MaliMetadata.h"
 #include "mali/StaticPassManager.h"
 #include "valhall/ValhallTargetMachine.h"
@@ -26,7 +26,7 @@
 #include <unordered_map>
 #include <unordered_set>
 
-namespace llvm {
+namespace mali {
 namespace Valhall {
 
 char ValhallTexLoweringLegacy::ID       = 0;
@@ -3164,4 +3164,4 @@ bool ValhallAsmPrinter::runOnMachineFunction(MachineFunction& MF) {
 }
 
 } // namespace Valhall
-} // namespace llvm
+} // namespace mali

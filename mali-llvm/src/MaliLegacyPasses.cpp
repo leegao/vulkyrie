@@ -1,4 +1,4 @@
-#include "llvm_compat/LLVMCompat.h"
+#include "mali/MaliPassFramework.h"
 #include "mali/MaliMetadata.h"
 #include "mali/StaticPassManager.h"
 #include "mali/MaliLegacyPasses.h"
@@ -15,7 +15,7 @@
 #include <algorithm>
 #include <cmath>
 
-namespace llvm {
+namespace mali {
 namespace Mali {
 
 char MaliVectElemConstPropLegacy::ID                 = 0;
@@ -128,8 +128,8 @@ bool MaliFunctionOrderLegacy::runOnModule(Module& M) {
     std::stable_sort(M.Functions.begin(), M.Functions.end(),
                      [](const std::unique_ptr<Function>& A,
                         const std::unique_ptr<Function>& B) {
-                         bool AIsAux = A->getName().startswith("__aux_");
-                         bool BIsAux = B->getName().startswith("__aux_");
+                         bool AIsAux = A->getName().starts_with("__aux_");
+                         bool BIsAux = B->getName().starts_with("__aux_");
                          return (!AIsAux && BIsAux);
                      });
     return true;
@@ -456,4 +456,4 @@ bool MaliVRegLiveOverLoops::runOnMachineFunction(MachineFunction& MF) {
 }
 Pass* createMaliVRegLiveOverLoops() { return new MaliVRegLiveOverLoops(); }
 
-} // namespace llvm
+} // namespace mali

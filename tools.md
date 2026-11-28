@@ -82,10 +82,10 @@ separate project.
    - `--link-static --libfiles` → static libs wrapped in `-Wl,--start-group … --end-group`.
    - Fallback: `--libdir` + `-lLLVM`.
 2. Otherwise use the CMake cache variable **`-DLLVM21_DIR=…`** if set, else probe
-   `third_party/prebuilts/llvm-21` (the code also probes a `third_part/…` typo
-   path). Static libs are globbed from `${LLVM21_DIR}/lib/*.a`.
-   - If no static libs are found, a **warning** is emitted (bionic2llvm /
-     panthor_r54p3_oracle will not link).
+   `third_party/prebuilts/llvm-21` (or `-DLLVM21_DIR=…`). Static libs are globbed
+   from `${LLVM21_DIR}/lib/*.a`.
+   - If LLVM-21 headers or static libs are missing, configuration fails with a
+     `FATAL_ERROR`.
 
 **Subdirectories:** `add_subdirectory(mali-llvm)` and `add_subdirectory(oracles)`.
 
@@ -93,10 +93,10 @@ separate project.
 
 `project(mali-llvm LANGUAGES CXX)`, C++17.
 
-**Include directories:** `include/`, `include/llvm_compat`, `include/mali`,
-`include/valhall`, `include/cmpbe`.
+**Include directories:** `include/`, `include/mali`, `include/valhall`,
+`include/cmpbe`, plus `${LLVM21_INC_DIR}` as a `SYSTEM` include directory.
 
-**Target `mali-valhall-opt`** (the main compiler) — sources:
+**Target `mali_llvm_core`** (static library) — sources:
 
 ```
 src/CmpbeLIRPasses.cpp
@@ -105,20 +105,17 @@ src/MaliLegacyPasses.cpp
 src/StaticPassManager.cpp
 src/ValhallMachinePasses.cpp
 src/ValhallStaticPipelines.cpp
-tools/mali_valhall_opt.cpp
 ```
 
 - Compile options: `-Wall -Wextra -O2`.
-- Links: `pthread`.
+- Unconditionally links real LLVM-21 (`${LLVM21_LINK_LIBS}` + `mali_glibc_compat` + `${LLVM21_SYS_LIBS}`), using `third_party/prebuilts/llvm-21` (or host `llvm-config-21`).
+
+**Target `mali-valhall-opt`** (the main compiler) — source `tools/mali_valhall_opt.cpp`, links `mali_llvm_core`.
 
 **Target `mali-pass-bisect`** — source `tools/mali_pass_bisect.cpp`,
 compiled `-Wall -Wextra -O2`.
 
-**Option `USE_SYSTEM_LLVM` (default `OFF`):** when `ON`, runs
-`find_package(LLVM 15 REQUIRED CONFIG)`, defines `USE_SYSTEM_LLVM=1`, and links
-`${LLVM_LIBRARIES}` with `${LLVM_INCLUDE_DIRS}`. When `OFF`, the bundled
-standalone LLVM compatibility layer in `include/llvm_compat/` is used (no real
-LLVM needed).
+**Target `mali_llvm21_integration_test`** (CTest) — source `tests/llvm21_integration_test.cpp`, links `mali_llvm_core`.
 
 **Install:** both binaries → `bin/`; headers → `include/mali-llvm/`.
 
@@ -145,10 +142,11 @@ Used when neither CMake nor a Makefile is available:
 
 ```bash
 g++ -O2 -std=c++17 -Wall -Wextra \
-  -I<root>/include -I<root>/include/llvm_compat \
-  -I<root>/include/mali -I<root>/include/valhall -I<root>/include/cmpbe \
+  -I<root>/include -I<root>/include/mali -I<root>/include/valhall -I<root>/include/cmpbe \
+  -isystem <repo>/third_party/prebuilts/llvm-21/include \
   <root>/src/*.cpp <root>/tools/mali_valhall_opt.cpp \
-  -lpthread -o <root>/mali-valhall-opt
+  -Wl,--start-group <repo>/third_party/prebuilts/llvm-21/lib/*.a -Wl,--end-group \
+  -ldl -lpthread -lm -o <root>/mali-valhall-opt
 
 # Bisection tool (standalone, no LLVM needed):
 g++ -O2 -std=c++17 -Wall <root>/tools/mali_pass_bisect.cpp -o <root>/mali-pass-bisect
@@ -173,8 +171,7 @@ and `sweep_results/` are git-ignored.
 | C++17 compiler (g++/clang++) | Yes | `-Wall -Wextra -O2` |
 | `pthread` | Yes | linked by `mali-valhall-opt` |
 | Vulkan headers | Yes | system or `third_party/vulkan/include` |
-| LLVM-21 | Only for `oracles/` (`bionic2llvm`, `panthor_r54p3_oracle`) | `llvm-config-21` or `-DLLVM21_DIR=…` / `third_party/prebuilts/llvm-21` |
-| Real LLVM 15 | Optional | only if `-DUSE_SYSTEM_LLVM=ON` |
+| LLVM-21 | Yes (unconditional) | `llvm-config-21` or `-DLLVM21_DIR=…` / `third_party/prebuilts/llvm-21` |
 | Python 3 | For fuzz/diff/sweep tools | stdlib only |
 | `oracles/` submodule | For oracle-based diff/fuzz/bisect | separate git project |
 

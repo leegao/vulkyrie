@@ -6,7 +6,7 @@
 #include <sstream>
 #include <unordered_map>
 #include <unordered_set>
-#include "llvm_compat/LLVMCompat.h"
+#include "mali/MaliPassFramework.h"
 #include "mali/MaliMetadata.h"
 #include "mali/StaticPassManager.h"
 #include "mali/MaliLegacyPasses.h"
@@ -3985,8 +3985,8 @@ int cmpbep_lto_full_pipeline(cmpbe_shader_context* vert, cmpbe_shader_context* t
 // float/half/int/bool types, bitwise/bitfield ops, UBO/SSBO buffers, .rodata
 // constant tables, images, and control flow (br, condbr, phi, discard, ret).
 // ============================================================================
-static llvm::Type* resolveLLVMNodeType(llvm::LLVMContext& Ctx, const cmpbe_node& N) {
-    using namespace llvm;
+static mali::Type* resolveLLVMNodeType(mali::LLVMContext& Ctx, const cmpbe_node& N) {
+    using namespace mali;
     if (N.sub_pred == "unpack_half2x16") {
         return Type::getVectorTy(Type::getHalfTy(Ctx), 2);
     }
@@ -4004,8 +4004,8 @@ static llvm::Type* resolveLLVMNodeType(llvm::LLVMContext& Ctx, const cmpbe_node&
     return ScalarTy;
 }
 
-static void populateLLVMModuleFromLIR(const cmpbe_shader_context* ctx, llvm::Module& M) {
-    using namespace llvm;
+static void populateLLVMModuleFromLIR(const cmpbe_shader_context* ctx, mali::Module& M) {
+    using namespace mali;
     LLVMContext& Ctx = M.getContext();
     Type* F32 = Type::getFloatTy(Ctx);
     Type* F16 = Type::getHalfTy(Ctx);
@@ -4755,7 +4755,7 @@ static void populateLLVMModuleFromLIR(const cmpbe_shader_context* ctx, llvm::Mod
     }
 }
 
-static std::string printModuleGlobalsAndFunctionIR(const llvm::Module& M) {
+static std::string printModuleGlobalsAndFunctionIR(const mali::Module& M) {
     std::ostringstream oss;
     for (const auto& G : M.Globals) {
         oss << "@" << G->getName().str() << " = internal unnamed_addr addrspace("
@@ -4770,8 +4770,8 @@ static std::string printModuleGlobalsAndFunctionIR(const llvm::Module& M) {
 
 int lir2llvm(cmpbep_pass_manager_context* pm_ctx) {
     cmpbe_shader_context* ctx = pm_ctx->shader_ctx;
-    ctx->llvm_ctx = std::make_unique<llvm::LLVMContext>();
-    ctx->llvm_module = std::make_unique<llvm::Module>(ctx->shader_name, *ctx->llvm_ctx);
+    ctx->llvm_ctx = std::make_unique<mali::LLVMContext>();
+    ctx->llvm_module = std::make_unique<mali::Module>(ctx->shader_name, *ctx->llvm_ctx);
 
     populateLLVMModuleFromLIR(ctx, *ctx->llvm_module);
 
@@ -4788,13 +4788,13 @@ int lir2llvm(cmpbep_pass_manager_context* pm_ctx) {
         ctx->ir_after_lir2llvm = printModuleGlobalsAndFunctionIR(*ctx->llvm_module);
     }
 
-    // Snapshot 2: Scalarized LLVM IR immediately after llvm::Mali::MaliScalarizer (0x024ae970)
+    // Snapshot 2: Scalarized LLVM IR immediately after mali::Mali::MaliScalarizer (0x024ae970)
     {
-        llvm::LLVMContext PreviewCtx;
-        llvm::Module PreviewM(ctx->shader_name + "_scalar_preview", PreviewCtx);
+        mali::LLVMContext PreviewCtx;
+        mali::Module PreviewM(ctx->shader_name + "_scalar_preview", PreviewCtx);
         populateLLVMModuleFromLIR(ctx, PreviewM);
-        llvm::FunctionAnalysisManager FAM;
-        llvm::Mali::MaliScalarizer Scalarizer;
+        mali::FunctionAnalysisManager FAM;
+        mali::Mali::MaliScalarizer Scalarizer;
         for (auto& Fn : PreviewM.Functions) {
             Scalarizer.run(*Fn, FAM);
         }
@@ -4812,20 +4812,20 @@ int lir2llvm(cmpbep_pass_manager_context* pm_ctx) {
     return 0;
 }
 
-static llvm::PassConfig mapStageToPassConfig(const cmpbe_shader_context* ctx) {
-    if (ctx->language == ShaderLanguage::OpenCL) return llvm::PassConfig::OpenCL_Kernel;
-    if (ctx->stage == ShaderStage::Blend)        return llvm::PassConfig::BlendShader;
-    if (ctx->stage == ShaderStage::GLES1_Xf)     return llvm::PassConfig::GLES1_FastXf;
+static mali::PassConfig mapStageToPassConfig(const cmpbe_shader_context* ctx) {
+    if (ctx->language == ShaderLanguage::OpenCL) return mali::PassConfig::OpenCL_Kernel;
+    if (ctx->stage == ShaderStage::Blend)        return mali::PassConfig::BlendShader;
+    if (ctx->stage == ShaderStage::GLES1_Xf)     return mali::PassConfig::GLES1_FastXf;
 
     bool IsSPIRV = (ctx->language == ShaderLanguage::SPIRV);
     switch (ctx->stage) {
-        case ShaderStage::Vertex:      return IsSPIRV ? llvm::PassConfig::SPIRV_Vertex   : llvm::PassConfig::GLSL_Vertex;
-        case ShaderStage::Fragment:    return IsSPIRV ? llvm::PassConfig::SPIRV_Fragment : llvm::PassConfig::GLSL_Fragment;
-        case ShaderStage::Compute:     return IsSPIRV ? llvm::PassConfig::SPIRV_Compute  : llvm::PassConfig::GLSL_Compute;
-        case ShaderStage::TessControl: return IsSPIRV ? llvm::PassConfig::SPIRV_TessCtrl : llvm::PassConfig::GLSL_TessCtrl;
-        case ShaderStage::Geometry:    return IsSPIRV ? llvm::PassConfig::SPIRV_Geometry : llvm::PassConfig::GLSL_Geometry;
-        case ShaderStage::TessEval:    return IsSPIRV ? llvm::PassConfig::SPIRV_TessEval : llvm::PassConfig::GLSL_TessEval;
-        default:                       return llvm::PassConfig::SPIRV_Fragment;
+        case ShaderStage::Vertex:      return IsSPIRV ? mali::PassConfig::SPIRV_Vertex   : mali::PassConfig::GLSL_Vertex;
+        case ShaderStage::Fragment:    return IsSPIRV ? mali::PassConfig::SPIRV_Fragment : mali::PassConfig::GLSL_Fragment;
+        case ShaderStage::Compute:     return IsSPIRV ? mali::PassConfig::SPIRV_Compute  : mali::PassConfig::GLSL_Compute;
+        case ShaderStage::TessControl: return IsSPIRV ? mali::PassConfig::SPIRV_TessCtrl : mali::PassConfig::GLSL_TessCtrl;
+        case ShaderStage::Geometry:    return IsSPIRV ? mali::PassConfig::SPIRV_Geometry : mali::PassConfig::GLSL_Geometry;
+        case ShaderStage::TessEval:    return IsSPIRV ? mali::PassConfig::SPIRV_TessEval : mali::PassConfig::GLSL_TessEval;
+        default:                       return mali::PassConfig::SPIRV_Fragment;
     }
 }
 
@@ -4833,16 +4833,16 @@ static llvm::PassConfig mapStageToPassConfig(const cmpbe_shader_context* ctx) {
 int cmpbep_bfr_run_llvm_backend(cmpbe_shader_context* ctx) {
     if (!ctx || !ctx->llvm_module) return 2;
 
-    llvm::Triple TT("valhall-unknown-unknown", llvm::Triple::valhall);
+    llvm::Triple TT("valhall-unknown-unknown");
     ctx->llvm_module->setTargetTriple(TT);
     std::string Features = ctx->suppress_inf_and_nan ? "+suppress-inf-and-nan" : "";
 
-    llvm::PassConfig PC = mapStageToPassConfig(ctx);
-    llvm::ValhallTargetMachine TM(TT, ctx->cpu_name, Features);
-    llvm::Mali::StaticPassManager StaticPM;
+    mali::PassConfig PC = mapStageToPassConfig(ctx);
+    mali::ValhallTargetMachine TM(TT, ctx->cpu_name, Features);
+    mali::Mali::StaticPassManager StaticPM;
 
-    ctx->selected_gen_pipeline = llvm::Valhall::getSelectedGenBuilderName(ctx->cpu_name, TT, PC);
-    llvm::Valhall::buildStaticPassManager(TM, PC, StaticPM);
+    ctx->selected_gen_pipeline = mali::Valhall::getSelectedGenBuilderName(ctx->cpu_name, TT, PC);
+    mali::Valhall::buildStaticPassManager(TM, PC, StaticPM);
 
     StaticPM.run(*ctx->llvm_module);
     ctx->executed_backend_passes = StaticPM.getExecutedPassLog();
@@ -4852,7 +4852,7 @@ int cmpbep_bfr_run_llvm_backend(cmpbe_shader_context* ctx) {
     }
 
     if (StaticPM.getPasses().size() > 12) {
-        if (auto* DMP = dynamic_cast<llvm::Mali::DummyModulePass*>(StaticPM.getPassEntry(12).Instance.get())) {
+        if (auto* DMP = dynamic_cast<mali::Mali::DummyModulePass*>(StaticPM.getPassEntry(12).Instance.get())) {
             ctx->executed_newpm_passes = DMP->LastExecutedNewPMPasses;
         }
     }

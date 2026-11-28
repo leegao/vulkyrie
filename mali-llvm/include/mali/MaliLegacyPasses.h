@@ -1,12 +1,12 @@
 #pragma once
-#include "llvm_compat/LLVMCompat.h"
+#include "mali/MaliPassFramework.h"
 #include "mali/StaticPassManager.h"
 #include "mali/MaliMetadata.h"
 // ----------------------------------------------------------------------------
 // FILE: include/mali/MaliLegacyPasses.h
 // ----------------------------------------------------------------------------
 
-namespace llvm {
+namespace mali {
 namespace Mali {
 
 // ============================================================================
@@ -188,4 +188,4 @@ public:
     bool runOnMachineFunction(MachineFunction& MF) override;
 };
 Pass* createMaliVRegLiveOverLoops(); // 0x027e46d0
-} // namespace llvm
+} // namespace mali
