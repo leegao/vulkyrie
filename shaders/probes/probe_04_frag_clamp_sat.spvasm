@@ -1,0 +1,26 @@
+OpCapability Shader
+        %ext = OpExtInstImport "GLSL.std.450"
+               OpMemoryModel Logical GLSL450
+               OpEntryPoint Fragment %main "main" %inA %outC
+               OpExecutionMode %main OriginUpperLeft
+               OpDecorate %inA Location 0
+               OpDecorate %outC Location 0
+       %void = OpTypeVoid
+       %fn_t = OpTypeFunction %void
+        %f32 = OpTypeFloat 32
+      %v4f32 = OpTypeVector %f32 4
+         %c0 = OpConstant %f32 0.0
+         %c1 = OpConstant %f32 1.0
+        %v00 = OpConstantComposite %v4f32 %c0 %c0 %c0 %c0
+        %v11 = OpConstantComposite %v4f32 %c1 %c1 %c1 %c1
+     %ptr_in = OpTypePointer Input %v4f32
+    %ptr_out = OpTypePointer Output %v4f32
+        %inA = OpVariable %ptr_in Input
+       %outC = OpVariable %ptr_out Output
+       %main = OpFunction %void None %fn_t
+      %entry = OpLabel
+          %a = OpLoad %v4f32 %inA
+        %res = OpExtInst %v4f32 %ext FClamp %a %v00 %v11
+               OpStore %outC %res
+               OpReturn
+               OpFunctionEnd

@@ -1,0 +1,87 @@
+OpCapability Shader
+
+%ext = OpExtInstImport "GLSL.std.450"
+OpMemoryModel Logical GLSL450
+OpEntryPoint GLCompute %main "main" %gl_gid
+OpExecutionMode %main LocalSize 32 1 1
+OpDecorate %gl_gid BuiltIn GlobalInvocationId
+OpDecorate %Buf Block
+OpMemberDecorate %Buf 0 Offset 0
+OpDecorate %RArr ArrayStride 4
+OpDecorate %inbuf DescriptorSet 0
+OpDecorate %inbuf Binding 0
+OpDecorate %outbuf DescriptorSet 0
+OpDecorate %outbuf Binding 1
+%void = OpTypeVoid
+%fn_t = OpTypeFunction %void
+%bool = OpTypeBool
+%u32 = OpTypeInt 32 0
+%s32 = OpTypeInt 32 1
+%f32 = OpTypeFloat 32
+%v2f32 = OpTypeVector %f32 2
+%v4f32 = OpTypeVector %f32 4
+%v2s32 = OpTypeVector %s32 2
+%v3u32 = OpTypeVector %u32 3
+%v4u32 = OpTypeVector %u32 4
+%st_f32_s32 = OpTypeStruct %f32 %s32
+%c0 = OpConstant %u32 0
+%c1 = OpConstant %u32 1
+%c2 = OpConstant %u32 2
+%c3 = OpConstant %u32 3
+%c4 = OpConstant %u32 4
+%c5 = OpConstant %u32 5
+%c15 = OpConstant %u32 15
+%c16 = OpConstant %u32 16
+%c27 = OpConstant %u32 27
+%c31 = OpConstant %u32 31
+%c32 = OpConstant %u32 32
+%c264 = OpConstant %u32 264
+%c_big = OpConstant %u32 305419896
+%c_mask16 = OpConstant %u32 65535
+%cf0 = OpConstant %f32 0.0
+%cf1 = OpConstant %f32 1.0
+%RArr = OpTypeRuntimeArray %u32
+%Buf = OpTypeStruct %RArr
+%pBuf = OpTypePointer StorageBuffer %Buf
+%pU32 = OpTypePointer StorageBuffer %u32
+%pInV3 = OpTypePointer Input %v3u32
+%pInU32 = OpTypePointer Input %u32
+%gl_gid = OpVariable %pInV3 Input
+%inbuf = OpVariable %pBuf StorageBuffer
+%outbuf = OpVariable %pBuf StorageBuffer
+
+%main = OpFunction %void None %fn_t
+%entry = OpLabel
+%pgx = OpAccessChain %pInU32 %gl_gid %c0
+%gx_raw = OpLoad %u32 %pgx
+%gx = OpBitwiseAnd %u32 %gx_raw %c_mask16
+%base = OpShiftLeftLogical %u32 %gx %c2
+%i1 = OpIAdd %u32 %base %c1
+%i2 = OpIAdd %u32 %base %c2
+%i3 = OpIAdd %u32 %base %c3
+%pa = OpAccessChain %pU32 %inbuf %c0 %base
+%pb = OpAccessChain %pU32 %inbuf %c0 %i1
+%pc = OpAccessChain %pU32 %inbuf %c0 %i2
+%pd = OpAccessChain %pU32 %inbuf %c0 %i3
+%raw_a = OpLoad %u32 %pa
+%raw_b = OpLoad %u32 %pb
+%raw_c = OpLoad %u32 %pc
+%raw_d = OpLoad %u32 %pd
+%a = OpCopyObject %u32 %raw_a
+%b = OpCopyObject %u32 %raw_b
+%c = OpCopyObject %u32 %raw_c
+%d = OpCopyObject %u32 %raw_d
+%fa = OpBitcast %f32 %a
+%fb = OpBitcast %f32 %b
+%fc = OpBitcast %f32 %c
+%sa = OpBitcast %s32 %a
+%sb = OpBitcast %s32 %b
+%sc = OpBitcast %s32 %c
+%po2 = OpAccessChain %pU32 %outbuf %c0 %i1
+%ign = OpAtomicIIncrement %u32 %po2 %c1 %c0
+%res = OpIAdd %u32 %a %b
+%final_res = OpCopyObject %u32 %res
+%po = OpAccessChain %pU32 %outbuf %c0 %gx
+OpStore %po %final_res
+OpReturn
+OpFunctionEnd

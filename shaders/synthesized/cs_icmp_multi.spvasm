@@ -1,0 +1,53 @@
+OpCapability Shader
+%ext = OpExtInstImport "GLSL.std.450"
+OpMemoryModel Logical GLSL450
+OpEntryPoint Vertex %main "main" %in_a0 %in_a1 %out_pos %out_v0 %in_oidx %out_arr
+OpDecorate %in_a0 Location 0
+OpDecorate %in_a1 Location 1
+OpDecorate %out_pos BuiltIn Position
+OpDecorate %out_v0 Location 0
+OpDecorate %in_oidx Location 7
+OpDecorate %out_arr Location 2
+%void = OpTypeVoid
+%fn_t = OpTypeFunction %void
+%u32 = OpTypeInt 32 0
+%f32 = OpTypeFloat 32
+%v4f32 = OpTypeVector %f32 4
+%c0 = OpConstant %u32 0
+%c1 = OpConstant %u32 1
+%c2 = OpConstant %u32 2
+%c3 = OpConstant %u32 3
+%c4 = OpConstant %u32 4
+%pInV4 = OpTypePointer Input %v4f32
+%pOutV4 = OpTypePointer Output %v4f32
+%OutArrV4 = OpTypeArray %v4f32 %c4
+%pOutArrV4 = OpTypePointer Output %OutArrV4
+%pInU32O = OpTypePointer Input %u32
+%in_a0 = OpVariable %pInV4 Input
+%in_a1 = OpVariable %pInV4 Input
+%out_pos = OpVariable %pOutV4 Output
+%out_v0 = OpVariable %pOutV4 Output
+%in_oidx = OpVariable %pInU32O Input
+%out_arr = OpVariable %pOutArrV4 Output
+%main = OpFunction %void None %fn_t
+%entry = OpLabel
+%a0 = OpLoad %v4f32 %in_a0
+%a1 = OpLoad %v4f32 %in_a1
+%op0 = OpAccessChain %pOutV4 %out_arr %c0
+OpStore %op0 %a1
+%op1 = OpAccessChain %pOutV4 %out_arr %c1
+OpStore %op1 %a1
+%op2 = OpAccessChain %pOutV4 %out_arr %c2
+OpStore %op2 %a1
+%op3 = OpAccessChain %pOutV4 %out_arr %c3
+OpStore %op3 %a1
+%oidx0 = OpLoad %u32 %in_oidx
+%oidx = OpBitwiseAnd %u32 %oidx0 %c3
+%optr = OpAccessChain %pOutV4 %out_arr %oidx
+OpStore %optr %a0
+%res = OpFAdd %v4f32 %a0 %a1
+%final_res = OpCopyObject %v4f32 %res
+OpStore %out_pos %final_res
+OpStore %out_v0 %final_res
+OpReturn
+OpFunctionEnd

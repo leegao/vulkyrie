@@ -1,0 +1,45 @@
+OpCapability Shader
+%ext = OpExtInstImport "GLSL.std.450"
+OpMemoryModel Logical GLSL450
+OpEntryPoint Fragment %main "main" %in_v0 %in_v1 %in_flat %in_fc %out_col
+OpExecutionMode %main OriginUpperLeft
+OpDecorate %in_v0 Location 0
+OpDecorate %in_v1 Location 1
+OpDecorate %in_flat Location 2
+OpDecorate %in_flat Flat
+OpDecorate %in_fc BuiltIn FragCoord
+OpDecorate %out_col Location 0
+%void = OpTypeVoid
+%fn_t = OpTypeFunction %void
+%bool = OpTypeBool
+%u32 = OpTypeInt 32 0
+%s32 = OpTypeInt 32 1
+%f32 = OpTypeFloat 32
+%v2f32 = OpTypeVector %f32 2
+%v3f32 = OpTypeVector %f32 3
+%v4f32 = OpTypeVector %f32 4
+%c0 = OpConstant %u32 0
+%c3 = OpConstant %u32 3
+%c4 = OpConstant %u32 4
+%cs0 = OpConstant %s32 0
+%cf0 = OpConstant %f32 0.0
+%pInV4 = OpTypePointer Input %v4f32
+%pOutV4 = OpTypePointer Output %v4f32
+
+%in_v0 = OpVariable %pInV4 Input
+%in_v1 = OpVariable %pInV4 Input
+%in_flat = OpVariable %pInV4 Input
+%in_fc = OpVariable %pInV4 Input
+%out_col = OpVariable %pOutV4 Output
+
+%main = OpFunction %void None %fn_t
+%entry = OpLabel
+%v0 = OpLoad %v4f32 %in_v0
+%v1 = OpLoad %v4f32 %in_v1
+%vflat = OpLoad %v4f32 %in_flat
+%fcoord = OpLoad %v4f32 %in_fc
+%res = OpFAdd %v4f32 %v0 %vflat
+%final_res = OpCopyObject %v4f32 %res
+OpStore %out_col %final_res
+OpReturn
+OpFunctionEnd

@@ -1,0 +1,41 @@
+OpCapability Shader
+               OpMemoryModel Logical GLSL450
+               OpEntryPoint GLCompute %main "main" %gid %ssbo %sdata
+               OpExecutionMode %main LocalSize 64 1 1
+               OpDecorate %gid BuiltIn GlobalInvocationId
+               OpDecorate %arr ArrayStride 4
+               OpMemberDecorate %buf 0 Offset 0
+               OpDecorate %buf Block
+               OpDecorate %ssbo DescriptorSet 0
+               OpDecorate %ssbo Binding 0
+       %void = OpTypeVoid
+       %fn_t = OpTypeFunction %void
+        %u32 = OpTypeInt 32 0
+        %s32 = OpTypeInt 32 1
+      %v3u32 = OpTypeVector %u32 3
+        %arr = OpTypeRuntimeArray %u32
+        %buf = OpTypeStruct %arr
+   %ptr_ssbo = OpTypePointer StorageBuffer %buf
+    %ptr_u32 = OpTypePointer StorageBuffer %u32
+    %ptr_wkg = OpTypePointer Workgroup %u32
+    %ptr_gid = OpTypePointer Input %v3u32
+         %c0 = OpConstant %s32 0
+         %u1 = OpConstant %u32 1
+      %scope = OpConstant %u32 2
+      %sem_a = OpConstant %u32 0
+      %sem_b = OpConstant %u32 264
+       %ssbo = OpVariable %ptr_ssbo StorageBuffer
+      %sdata = OpVariable %ptr_wkg Workgroup
+        %gid = OpVariable %ptr_gid Input
+       %main = OpFunction %void None %fn_t
+      %entry = OpLabel
+         %gv = OpLoad %v3u32 %gid
+        %idx = OpCompositeExtract %u32 %gv 0
+        %old = OpAtomicIAdd %u32 %sdata %scope %sem_a %u1
+               OpControlBarrier %scope %scope %sem_b
+        %fin = OpLoad %u32 %sdata
+        %sum = OpIAdd %u32 %old %fin
+         %p0 = OpAccessChain %ptr_u32 %ssbo %c0 %idx
+               OpStore %p0 %sum
+               OpReturn
+               OpFunctionEnd

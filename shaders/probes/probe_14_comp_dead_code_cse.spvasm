@@ -1,0 +1,38 @@
+OpCapability Shader
+               OpMemoryModel Logical GLSL450
+               OpEntryPoint GLCompute %main "main" %gid %ssbo
+               OpExecutionMode %main LocalSize 64 1 1
+               OpDecorate %gid BuiltIn GlobalInvocationId
+               OpDecorate %arr ArrayStride 4
+               OpMemberDecorate %buf 0 Offset 0
+               OpDecorate %buf Block
+               OpDecorate %ssbo DescriptorSet 0
+               OpDecorate %ssbo Binding 0
+       %void = OpTypeVoid
+       %fn_t = OpTypeFunction %void
+        %u32 = OpTypeInt 32 0
+        %s32 = OpTypeInt 32 1
+        %f32 = OpTypeFloat 32
+      %v3u32 = OpTypeVector %u32 3
+        %arr = OpTypeRuntimeArray %f32
+        %buf = OpTypeStruct %arr
+   %ptr_ssbo = OpTypePointer StorageBuffer %buf
+    %ptr_f32 = OpTypePointer StorageBuffer %f32
+    %ptr_gid = OpTypePointer Input %v3u32
+         %c0 = OpConstant %s32 0
+        %c3f = OpConstant %f32 3.0
+       %ssbo = OpVariable %ptr_ssbo StorageBuffer
+        %gid = OpVariable %ptr_gid Input
+       %main = OpFunction %void None %fn_t
+      %entry = OpLabel
+         %gv = OpLoad %v3u32 %gid
+        %idx = OpCompositeExtract %u32 %gv 0
+         %p0 = OpAccessChain %ptr_f32 %ssbo %c0 %idx
+          %a = OpLoad %f32 %p0
+         %m1 = OpFMul %f32 %a %c3f
+         %m2 = OpFMul %f32 %a %c3f
+       %dead = OpFAdd %f32 %a %a
+        %sum = OpFAdd %f32 %m1 %m2
+               OpStore %p0 %sum
+               OpReturn
+               OpFunctionEnd
