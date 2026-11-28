@@ -1,0 +1,6 @@
+build/
+.obsidian/
+third_party/prebuilts/llvm-21/
+third_party/vulkan/
+docs/*.md
+sweep_results/

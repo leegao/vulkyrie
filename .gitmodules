@@ -1,0 +1,3 @@
+[submodule "oracles"]
+	path = oracles
+	url = git@github.com:leegao/r54p3_cmpbe_v2_compile_lifted.git
