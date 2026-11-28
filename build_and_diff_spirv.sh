@@ -18,6 +18,14 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
+# Point the r55p0 oracle runner at the bundled libMali-Gxx_r55p0-00rel0.so.
+# The runner (oracles/mali_r55p0_pass_runner.cpp) honors $MALI_R55P0_SO first,
+# so exporting it here pins the library to the copy shipped in this repo.
+R55P0_SO="${SCRIPT_DIR}/oracles/mali_offline_compiler/graphics/libMali-Gxx_r55p0-00rel0.so"
+if [[ -r "${R55P0_SO}" ]]; then
+    export MALI_R55P0_SO="${R55P0_SO}"
+fi
+
 # Locate source root (supports running from repo root, parent dir, or output dir)
 if [[ -f "${SCRIPT_DIR}/CMakeLists.txt" && -d "${SCRIPT_DIR}/src" ]]; then
     REPO_ROOT="${SCRIPT_DIR}"

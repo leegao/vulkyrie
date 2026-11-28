@@ -222,15 +222,22 @@ int main(int argc, char** argv) {
     else if (stage == "comp") stage = "compute";
 
     std::string lib_flag;
-    for (const char* cand : {"./libMali-Gxx_r55p0-00rel0.so",
-                             "../oracles/libMali-Gxx_r55p0-00rel0.so",
-                             "/working_dir/c_f347e9e62c36d7c5/user_uploaded_files/ttl=63d/user_uploaded/libMali-Gxx_r55p0-00rel0.so"}) {
-        std::ifstream f(cand);
-        if (f.good()) { lib_flag = std::string(" --lib \"") + cand + "\""; break; }
+    if (const char* env_p = getenv("MALI_R55P0_SO")) {
+        std::ifstream ef(env_p);
+        if (ef.good()) lib_flag = std::string(" --lib \"") + env_p + "\"";
+    }
+    if (lib_flag.empty()) {
+        for (const char* cand : {"./libMali-Gxx_r55p0-00rel0.so",
+                                 "../oracles/libMali-Gxx_r55p0-00rel0.so",
+                                 "../oracles/mali_offline_compiler/graphics/libMali-Gxx_r55p0-00rel0.so",
+                                 "/working_dir/c_f347e9e62c36d7c5/user_uploaded_files/ttl=63d/user_uploaded/libMali-Gxx_r55p0-00rel0.so"}) {
+            std::ifstream f(cand);
+            if (f.good()) { lib_flag = std::string(" --lib \"") + cand + "\""; break; }
+        }
     }
 
     std::string vm_cmd  = "\"" + opt_bin + "\" --spirv \"" + spirv_path + "\" --stage " + stage + " --reference-r55p0 --emit-bisect";
-    std::string r55_cmd = "\"" + r55_bin + "\" --spirv \"" + spirv_path + "\" --stage " + stage + " --emit bisect";
+    std::string r55_cmd = "\"" + r55_bin + "\" --spirv \"" + spirv_path + "\" --stage " + stage + " --emit bisect" + lib_flag;
 
     std::string vm_out  = runCmdCapture(vm_cmd);
     std::string r55_out = runCmdCapture(r55_cmd);
