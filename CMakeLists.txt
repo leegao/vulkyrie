@@ -67,3 +67,12 @@ endif()
 
 add_subdirectory(mali-llvm)
 add_subdirectory(oracles)
+
+find_package(Python3 COMPONENTS Interpreter)
+if(Python3_Interpreter_FOUND)
+    add_test(
+        NAME diff_spirv_unit_tests
+        COMMAND ${Python3_EXECUTABLE} -m unittest discover -s ${CMAKE_CURRENT_SOURCE_DIR}/tools/diff_spirv/tests -p "test_*.py" -v
+        WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+    )
+endif()

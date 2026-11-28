@@ -1,0 +1,225 @@
+"""CLI entrypoint for 3-way Valhall SPIR-V comparison, IED, sideband diff, and bisection."""
+
+from __future__ import annotations
+
+import argparse
+from collections import Counter
+import os
+from pathlib import Path
+import sys
+from typing import List, Optional
+
+from .bisect_diff import run_bisection
+from .ied import align_ied, format_structural_diff
+from .runners import (
+    CompilerPaths,
+    detect_spirv_stage,
+    discover_compilers,
+    run_mali_llvm,
+    run_r54_oracle,
+    run_r55_oracle,
+)
+from .sideband import format_sideband_comparison
+from .sweep import run_corpus_sweep, run_tar_sample_sweep
+
+
+def _format_opcode_histogram(r54_insts, r55_insts, vm_insts) -> str:
+    h54 = Counter(i.op for i in r54_insts)
+    h55 = Counter(i.op for i in r55_insts)
+    hvm = Counter(i.op for i in vm_insts)
+    lines = [
+        "--- 3-Way Opcode Histogram (ddk r54p3 vs libMali r55p0 vs mali-llvm) ---",
+        f"  {'Opcode':<18} | {'ddk r54p3':>10} | {'r55p0':>10} | {'mali-llvm':>10} | {'vm - r54':>9}",
+        "  " + "-" * 68,
+    ]
+    for op in sorted(set(h54) | set(h55) | set(hvm)):
+        c54, c55, cvm = h54.get(op, 0), h55.get(op, 0), hvm.get(op, 0)
+        delta = "==" if cvm == c54 else f"{cvm - c54:+d}"
+        lines.append(f"  {op:<18} | {c54:10d} | {c55:10d} | {cvm:10d} | {delta:>9}")
+    return "\n".join(lines)
+
+
+def run_single_3way_diff(
+    paths: CompilerPaths,
+    spv_path: str,
+    stage: str = "auto",
+    timeout_sec: int = 20,
+    max_rows: int = 60,
+    show_raw: bool = False,
+) -> int:
+    """Run 3-way comparison on a single SPIR-V shader and print IED, sideband, and structural diffs."""
+    stg = detect_spirv_stage(spv_path) if stage == "auto" else stage
+    print("=" * 90)
+    print(f" 3-WAY VALHALL DIFF: {os.path.basename(spv_path)} ({os.path.getsize(spv_path)} bytes) | STAGE: {stg}")
+    print("=" * 90)
+
+    r54 = run_r54_oracle(paths.r54_oracle, spv_path, stage=stg, timeout_sec=timeout_sec) if paths.r54_oracle else None
+    r55 = run_r55_oracle(paths.r55_oracle, spv_path, stage=stg, timeout_sec=timeout_sec, lib_dir=paths.r55_lib_dir) if paths.r55_oracle else None
+    vm = run_mali_llvm(paths.mali_llvm, spv_path, stage=stg, reference="r54p3", timeout_sec=timeout_sec) if paths.mali_llvm else None
+
+    def _status(res, label):
+        if res is None:
+            return f"  - {label:<30}: <unavailable>"
+        if not res.ok:
+            return f"  - {label:<30}: FAILED ({res.error})"
+        return f"  - {label:<30}: {len(res.insts):4d} insts ({res.elapsed_ms:.0f} ms)"
+
+    print(_status(r54, "ddk r54p3 (reference)"))
+    print(_status(r55, "libMali r55p0"))
+    print(_status(vm, "mali-llvm (--reference-r54p3)"))
+
+    print("\n--- Pairwise Instruction Edit Distance (IED = Op-ED + Field-ED) ---")
+    if r54 and r54.ok and vm and vm.ok:
+        aln_vm_54 = align_ied(r54.insts, vm.insts)
+        print(
+            f"  * [NORTH STAR] mali-llvm vs ddk r54p3 : IED={aln_vm_54.ied:6.2f} "
+            f"(Op-ED={aln_vm_54.op_ed:.2f}, Field-ED={aln_vm_54.field_ed:.2f}) | "
+            f"Sim={aln_vm_54.similarity_pct:5.1f}% | CountDelta={aln_vm_54.count_delta:+d}"
+        )
+    else:
+        aln_vm_54 = None
+
+    if r55 and r55.ok and vm and vm.ok:
+        aln_vm_55 = align_ied(r55.insts, vm.insts)
+        print(
+            f"  * mali-llvm vs libMali r55p0          : IED={aln_vm_55.ied:6.2f} "
+            f"(Op-ED={aln_vm_55.op_ed:.2f}, Field-ED={aln_vm_55.field_ed:.2f}) | "
+            f"Sim={aln_vm_55.similarity_pct:5.1f}% | CountDelta={aln_vm_55.count_delta:+d}"
+        )
+    else:
+        aln_vm_55 = None
+
+    if r54 and r54.ok and r55 and r55.ok:
+        aln_55_54 = align_ied(r54.insts, r55.insts)
+        print(
+            f"  * libMali r55p0 vs ddk r54p3          : IED={aln_55_54.ied:6.2f} "
+            f"(Op-ED={aln_55_54.op_ed:.2f}, Field-ED={aln_55_54.field_ed:.2f}) | "
+            f"Sim={aln_55_54.similarity_pct:5.1f}% | CountDelta={aln_55_54.count_delta:+d}"
+        )
+    else:
+        aln_55_54 = None
+
+    print()
+    print(format_sideband_comparison(
+        r54.sideband if r54 else None,
+        r55.sideband if r55 else None,
+        vm.sideband if vm else None,
+    ))
+
+    print()
+    print(_format_opcode_histogram(
+        r54.insts if r54 else [],
+        r55.insts if r55 else [],
+        vm.insts if vm else [],
+    ))
+
+    if aln_vm_54 is not None:
+        print()
+        print(format_structural_diff(aln_vm_54, "ddk r54p3", "mali-llvm", max_rows=max_rows, show_raw=show_raw))
+    elif aln_vm_55 is not None:
+        print()
+        print(format_structural_diff(aln_vm_55, "libMali r55p0", "mali-llvm", max_rows=max_rows, show_raw=show_raw))
+
+    if aln_55_54 is not None and aln_55_54.ied > 0:
+        print()
+        print(format_structural_diff(aln_55_54, "ddk r54p3", "libMali r55p0", max_rows=max_rows, show_raw=show_raw))
+
+    return 0
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        description="3-way Valhall SPIR-V comparison (ddk r54p3 vs libMali r55p0 vs mali-llvm)"
+    )
+    p.add_argument("shader", nargs="?", help="Path to a single .spv shader")
+    p.add_argument("stage_pos", nargs="?", default="auto", help="Optional positional stage override")
+    p.add_argument("--stage", default=None, help="Shader stage (auto|vertex|fragment|compute|tesc|tese|geom)")
+    p.add_argument("--dir", dest="spv_dir", help="Sweep all .spv shaders in a directory")
+    p.add_argument("--tar", dest="tar_path", help="Randomly sample and sweep .spv shaders from a .tar.xz archive")
+    p.add_argument("--sample", type=int, default=200, help="Number of shaders to sample from --tar (default: 200)")
+    p.add_argument("--seed", type=int, default=42, help="Deterministic RNG seed for --tar sampling (default: 42)")
+    p.add_argument("--keep-sample-dir", default=None, help="Directory to retain extracted --tar sample shaders")
+    p.add_argument("--bisect", action="store_true", help="Run multi-layer pipeline bisection (ddk r54p3 vs mali-llvm)")
+    p.add_argument("--pass", dest="pass_filter", default=None, help="Optional pass name for r54p3 IR drill-down in --bisect")
+    p.add_argument("--json-out", default=None, help="Write structured sweep JSON report to path")
+    p.add_argument("--jobs", type=int, default=4, help="Parallel worker threads for sweeps (default: 4)")
+    p.add_argument("--timeout", type=int, default=20, help="Per-shader compiler timeout in seconds (default: 20)")
+    p.add_argument("--max-rows", type=int, default=60, help="Max aligned diff rows to display (default: 60)")
+    p.add_argument("--show-raw", action="store_true", help="Display raw unnormalized disassembly in structural diff")
+    p.add_argument("--repo-root", default=None, help="Repository root for binary discovery")
+    p.add_argument("--r54-bin", default=None, help="Explicit path to panthor_r54p3_oracle")
+    p.add_argument("--r55-bin", default=None, help="Explicit path to mali_r55p0_pass_runner")
+    p.add_argument("--opt-bin", default=None, help="Explicit path to mali-valhall-opt")
+    p.add_argument("--r55-lib-dir", default=None, help="Directory containing libMali-Gxx_r55p0-00rel0.so")
+    return p
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    parser = build_arg_parser()
+    args = parser.parse_args(argv)
+
+    repo_root = args.repo_root or str(Path(__file__).resolve().parents[2])
+    paths = discover_compilers(
+        repo_root=repo_root,
+        r54_bin=args.r54_bin,
+        r55_bin=args.r55_bin,
+        opt_bin=args.opt_bin,
+        r55_lib_dir=args.r55_lib_dir,
+    )
+    stage = args.stage or args.stage_pos or "auto"
+
+    if args.bisect:
+        if not args.shader:
+            parser.error("--bisect requires a <shader.spv> path")
+        _, report = run_bisection(
+            paths,
+            args.shader,
+            stage=stage,
+            timeout_sec=args.timeout,
+            pass_filter=args.pass_filter,
+        )
+        print(report)
+        return 0
+
+    if args.tar_path:
+        _, report = run_tar_sample_sweep(
+            paths,
+            tar_path=args.tar_path,
+            sample_size=args.sample,
+            seed=args.seed,
+            jobs=args.jobs,
+            timeout_sec=args.timeout,
+            json_out=args.json_out,
+            keep_extracted_dir=args.keep_sample_dir,
+        )
+        print(report)
+        return 0
+
+    if args.spv_dir:
+        spv_files = sorted(str(p) for p in Path(args.spv_dir).rglob("*.spv"))
+        _, report = run_corpus_sweep(
+            paths,
+            spv_files,
+            jobs=args.jobs,
+            timeout_sec=args.timeout,
+            json_out=args.json_out,
+        )
+        print(report)
+        return 0
+
+    if args.shader:
+        return run_single_3way_diff(
+            paths,
+            args.shader,
+            stage=stage,
+            timeout_sec=args.timeout,
+            max_rows=args.max_rows,
+            show_raw=args.show_raw,
+        )
+
+    parser.print_help()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

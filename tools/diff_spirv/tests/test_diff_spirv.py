@@ -1,0 +1,159 @@
+"""Unit tests for tools.diff_spirv (disasm normalization, IED, sideband, bisection)."""
+
+import unittest
+
+from tools.diff_spirv.bisect_diff import compare_bisect_traces, parse_bisect_trace
+from tools.diff_spirv.disasm_norm import (
+    build_inst,
+    normalize_mnemonic,
+    normalize_operands,
+    parse_mali_llvm_disasm,
+    parse_oracle_disasm,
+)
+from tools.diff_spirv.ied import align_ied, format_structural_diff
+from tools.diff_spirv.sideband import (
+    format_sideband_comparison,
+    parse_equiv_bundle_json,
+    parse_mali_llvm_sideband,
+    parse_mbs2_c_struct,
+)
+
+
+class DisasmNormTests(unittest.TestCase):
+    def test_mnemonic_canonical_modifier_ordering(self):
+        op1, t1, m1, s1, f1, n1 = normalize_mnemonic("STORE.i32.end.slot0")
+        op2, t2, m2, s2, f2, n2 = normalize_mnemonic("STORE.i32.slot0.end")
+        self.assertEqual(op1, "STORE")
+        self.assertEqual((op1, t1, m1, s1, f1, n1), (op2, t2, m2, s2, f2, n2))
+        self.assertEqual(n1, "STORE.i32.slot0.end")
+
+    def test_operand_normalization_unifies_oracle_and_mali_llvm(self):
+        o_ops = normalize_operands("@r0:r1, u1.w0 /* 8 (0x8) */, u0.w0 /* 0.125f */")
+        v_ops = normalize_operands("R0, FAU[slot=1,off=0], FAU[slot=0,off=0]")
+        self.assertEqual(o_ops, ("[r0:r1]", "u1.w0", "u0.w0"))
+        self.assertEqual(v_ops, ("r0", "u1.w0", "u0.w0"))
+
+        o_fadd = normalize_operands("r63, r5^, r4^")
+        v_fadd = normalize_operands("R7, R5<kill>, R6<kill>")
+        self.assertEqual(o_fadd, ("r63", "r5^", "r4^"))
+        self.assertEqual(v_fadd, ("r7", "r5^", "r6^"))
+
+    def test_parse_oracle_and_mali_llvm_disasm(self):
+        oracle_out = (
+            "   0 [0x0000] 006A80F428008082   LD_PKA.i64.unsigned.slot0 @r0:r1, u1.w0 /* 8 */\n"
+            "  11 [0x0058] 78617F021800007C   STORE.i32.slot0.end @r63, [r60^:r61^], offset:0\n"
+        )
+        vm_out = (
+            "    /* 0x066a000080810000 */  LD_PKA.i64.unsigned.slot0 R0, FAU[slot=1,off=0]\n"
+            "    /* 0x0664090000080000 */  STORE.i32.end.slot0 R9, R8<kill>\n"
+        )
+        oi = parse_oracle_disasm(oracle_out)
+        vi = parse_mali_llvm_disasm(vm_out)
+        self.assertEqual(len(oi), 2)
+        self.assertEqual(len(vi), 2)
+        self.assertEqual(oi[1].norm_mnemonic, vi[1].norm_mnemonic)
+
+
+class IedAlignmentTests(unittest.TestCase):
+    def test_exact_field_and_op_costs(self):
+        ref = [
+            build_inst("0" * 16, "LD_PKA.i64.unsigned.slot0", "@r0:r1, u1.w0"),
+            build_inst("0" * 16, "FADD.f32", "r63, r5^, r4^"),
+            build_inst("0" * 16, "STORE.i32.slot0.end", "@r63, [r60^:r61^], offset:0"),
+        ]
+        cand = [
+            build_inst("0" * 16, "LD_PKA.i64.unsigned.slot1", "R0, FAU[slot=1,off=0]"),
+            build_inst("0" * 16, "FADD.f32", "R7, R5<kill>, R6<kill>"),
+            build_inst("0" * 16, "STORE.i32.end.slot0", "R9, R8<kill>"),
+        ]
+        res = align_ied(ref, cand)
+        self.assertEqual(res.op_ed, 0.0)
+        self.assertEqual(res.field_ed, 0.25)  # only slot0 -> slot1 differs
+        self.assertEqual(res.ied, 0.25)
+        self.assertEqual([r.tag for r in res.aligned_rows], ["FIELD", "EQ", "EQ"])
+        diff_txt = format_structural_diff(res, "ddk r54p3", "mali-llvm")
+        self.assertIn("~F", diff_txt)
+        self.assertIn("slot:slot0->slot1", diff_txt)
+
+
+class SidebandTests(unittest.TestCase):
+    def test_mbs2_and_mali_llvm_sideband_parsing(self):
+        mbs2_sample = """
+static const cmpbe_chunk_VEHW VEHW_0 = { (cmpbe_chunk_VEHW_core) 0x1b, (uint32_t) 0x0, (uint32_t) 0x0, };
+static const cmpbe_chunk_SSYM SSYM_2 = { (uint32_t) 0x0, NULL, };
+static const cmpbe_chunk_SSYM SSYM_3 = { (uint32_t) 0x0, NULL, };
+static const cmpbe_chunk_SSYM SSYM_4 = { (uint32_t) 0x0, NULL, };
+static const cmpbe_chunk_SSYM SSYM_5 = { (uint32_t) 0x0, NULL, };
+static const cmpbe_chunk_SSYM SSYM_6 = { (uint32_t) 0x0, NULL, };
+static const cmpbe_chunk_SSYM SSYM_23 = { (uint32_t) 0x2, a_7, };
+static const cmpbe_chunk_UBUF UBUF_24 = { (uint32_t) 0x0, NULL, };
+static const cmpbe_chunk_VLKN VLKN_28 = { (uint16_t) 0x1, (uint16_t) 0x0, (uint8_t) 0x0, NULL, };
+static const cmpbe_chunk_OBJC OBJC_29 = { 96, (uint8_t*)b_29 };
+static const cmpbe_chunk_EBIN EBIN_30 = {
+    (uint16_t) 0xffff, (uint16_t) 0x1000, (cmpbe_chunk_FSHA_prepass_flags) 0x0,
+    (uint32_t) 0xffffffff, (uint16_t) 0x20, (uint16_t) 0x2, (uint32_t) 0x0,
+    (cmpbe_chunk_FSHA_flags) 0x42000, (cmpbe_chunk_FSHA_variant) 0x0,
+};
+static const cmpbe_chunk_CMMN CMMN_1 = {
+    VELA_1, SSYM_2, SSYM_3, SSYM_4, SSYM_5, SSYM_6, SSYM_23, UBUF_24,
+    (uint16_t) 0x0, (uint16_t) 0x0, (uint32_t) 0x3, a_25, (uint32_t) 0x1, a_30, NULL,
+};
+static const cmpbe_chunk_KWGS KWGS_32 = { (uint32_t) 0x20, (uint32_t) 0x1, (uint32_t) 0x1, };
+"""
+        sb54 = parse_mbs2_c_struct(mbs2_sample, compiler="r54p3", stage="compute")
+        self.assertEqual(sb54.hw_core, "0x1b")
+        self.assertEqual(sb54.code_bytes, 96)
+        self.assertEqual(sb54.inst_count, 12)
+        self.assertEqual(sb54.reg_mode, "R32")
+        self.assertEqual(sb54.fau_slots, 3)
+        self.assertEqual(sb54.storage_buffers, 2)
+        self.assertEqual(sb54.workgroup_size, (32, 1, 1))
+
+        vm_sample = (
+            "STAGE: main (Compute, CPU=tTUx.r0p0, Reference=r54p3-00eac0)\n"
+            "  %6 = OpVariable %7 StorageClass(12)\n"
+            "  %7 = OpVariable %7 StorageClass(12)\n"
+            "    - Promoted .rodata Tables    : 0\n"
+            "[F] Emitted Valhall Clause-Scheduled Assembly & 64-bit Machine Code "
+            "(12 words / 96 bytes, 10 physical regs, RegMode=R32, FAU=1 slots):\n"
+        )
+        sbvm = parse_mali_llvm_sideband(vm_sample, stage="compute")
+        self.assertEqual(sbvm.code_bytes, 96)
+        self.assertEqual(sbvm.reg_mode, "R32")
+        self.assertEqual(sbvm.fau_slots, 1)
+        self.assertEqual(sbvm.storage_buffers, 2)
+
+        tbl = format_sideband_comparison(sb54, None, sbvm)
+        self.assertIn("DIFF(vm!=r54)", tbl)
+
+        bundle = parse_equiv_bundle_json(
+            '{"stage": "compute", "gpu_id": "0x1c0000", "mbs2_context": '
+            '{"nof_fcst": 3, "nof_s3bo": 2, "ebins": [{"size_bytes": 96, "instruction_count": 12}]}}'
+        )
+        self.assertIsNotNone(bundle)
+        self.assertEqual(bundle.fau_slots, 3)
+
+
+class BisectTests(unittest.TestCase):
+    def test_bisect_first_divergence_detection(self):
+        r54_log = (
+            "[BISECT:LIR] step=01 pass=legalize_cfg bbs=1 insts=40 hist=op3:40\n"
+            "[BISECT:LIR] step=06 pass=mem2reg bbs=1 insts=20 hist=op3:20\n"
+            "[BISECT:NEWPM] step=02 pass=MaliScalarizer bbs=1 insts=18 hist=fadd:1\n"
+            "[BISECT:MIR] step=18 pass=ValhallFinalize bbs=1 insts=12 hist=FADD:1\n"
+        )
+        vm_log = (
+            "[BISECT:LIR] step=1 pass=legalize_cfg bbs=1 insts=40\n"
+            "[BISECT:LIR] step=6 pass=mem2reg bbs=1 insts=35\n"
+            "[BISECT:NEWPM] step=2 pass=MaliScalarizer bbs=1 insts=18\n"
+            "[BISECT:MIR] pass=ValhallFinalize bbs=1 insts=14\n"
+        )
+        divs = compare_bisect_traces(parse_bisect_trace(r54_log), parse_bisect_trace(vm_log))
+        by_layer = {d.layer: d for d in divs}
+        self.assertEqual(by_layer["LIR"].first_div_pass, "mem2reg")
+        self.assertIsNone(by_layer["NEWPM"].first_div_pass)
+        self.assertEqual(by_layer["MIR"].first_div_pass, "ValhallFinalize")
+
+
+if __name__ == "__main__":
+    unittest.main()
