@@ -5,3 +5,5 @@ third_party/vulkan/
 docs/*.md
 sweep_results/
 *.pyc
+predownloaded/
+archive.zip
