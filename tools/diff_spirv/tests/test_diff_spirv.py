@@ -380,5 +380,52 @@ class BisectTests(unittest.TestCase):
         self.assertIn("clamp_0_1", insts[13].modes)
         self.assertEqual(insts[14].op, "CSEL")
 
+    def test_v13_f8d73268_parity(self):
+        """Regression test for v13 f8d73268 multi-block branch, explicit-LOD, LD_PKA.i96, and FinalISA parity."""
+        import subprocess
+        from pathlib import Path
+        repo = Path(__file__).resolve().parents[3]
+        opt_bin = repo / "build" / "mali-llvm" / "mali-valhall-opt"
+        f8d7 = repo / "shaders" / "sweep-200" / "f8d73268cba94e82b3015329003ec806b7ef8c9624716b63af065a65fefa7c20.spv"
+        if not opt_bin.exists() or not f8d7.exists():
+            self.skipTest("mali-valhall-opt or f8d73268.spv not built")
+        from tools.diff_spirv.ir.canonical import parse_llvm_ir_dump
+        from tools.diff_spirv.runners import parse_mali_llvm_disasm
+        # DummyModulePassExit: preserves bb_197 (no cross-BB ST_ATTR deletion), r54p3 intrinsics, v3f32 UBO loads
+        r_exit = subprocess.run(
+            [str(opt_bin), "--reference-r54p3", "--spirv", str(f8d7), "--stage", "fragment",
+             "--emit", "llvm-ir", "--pass", "DummyModulePassExit"],
+            capture_output=True, text=True, check=True,
+        )
+        p_exit = parse_llvm_ir_dump(r_exit.stdout, compiler="mali-llvm", pass_name="DummyModulePassExit")
+        self.assertEqual(len(p_exit.insts), 85)
+        self.assertIn("@llvm.bifrost.log2.fast.f32", p_exit.raw_text)
+        self.assertIn("@llvm.bifrost.recip.fast.f32", p_exit.raw_text)
+        self.assertIn("@llvm.bifrost.fptosi.tz.i32.f32", p_exit.raw_text)
+        self.assertIn("@llvm.bifrost.texture.v4f32.f32", p_exit.raw_text)
+        self.assertIn("@llvm.bifrost.ld.uniform.v3f32", p_exit.raw_text)
+        # FinalISA: 46 insts, exact counts for all 19 non-MOV opcodes, single BLEND + 2 BRANCHZ + 5 LD_PKA
+        r_isa = subprocess.run(
+            [str(opt_bin), "--reference-r54p3", "--spirv", str(f8d7), "--stage", "fragment"],
+            capture_output=True, text=True, check=True,
+        )
+        insts = parse_mali_llvm_disasm(r_isa.stdout)
+        self.assertEqual(len(insts), 46)
+        self.assertEqual(insts[0].op, "LD_VAR_IMM")
+        self.assertEqual(insts[1].op, "LD_PKA")
+        self.assertEqual(insts[2].op, "LD_PKA")
+        self.assertEqual(sum(1 for ins in insts if ins.op == "LD_PKA"), 5)
+        self.assertEqual(sum(1 for ins in insts if ins.op == "TEX_DUAL"), 1)
+        self.assertEqual(sum(1 for ins in insts if ins.op == "TEX_SINGLE"), 1)
+        self.assertEqual(sum(1 for ins in insts if ins.op == "BRANCHZ"), 2)
+        self.assertEqual(sum(1 for ins in insts if ins.op == "BLEND"), 1)
+        self.assertEqual(sum(1 for ins in insts if ins.op == "FMA"), 17)
+        self.assertEqual(insts[25].op, "FMIN")
+        self.assertEqual(insts[26].op, "F32_TO_S32")
+        self.assertEqual(insts[27].op, "TEX_SINGLE")
+        self.assertEqual(insts[39].op, "FRCP")
+        self.assertEqual(insts[43].op, "BRANCHZ")
+        self.assertEqual(insts[45].op, "BLEND")
+
 if __name__ == "__main__":
     unittest.main()

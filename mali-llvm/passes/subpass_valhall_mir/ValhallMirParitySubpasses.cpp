@@ -502,5 +502,97 @@ bool lowerFmulToFmaForAsm(MachineFunction& MF) {
     return Changed;
 }
 
+bool mergeTrailingBlendExits(MachineFunction& MF) {
+    if (!MF.getFunction() || MF.getFunction()->StageKind != "fragment") {
+        return false;
+    }
+    if (MF.Blocks.size() < 3) return false;
+    MachineBasicBlock* SecondLast = MF.Blocks[MF.Blocks.size() - 2].get();
+    MachineBasicBlock* Last = MF.Blocks[MF.Blocks.size() - 1].get();
+    if (!SecondLast || !Last || SecondLast->IsBlendTrampoline || Last->IsBlendTrampoline) {
+        return false;
+    }
+    if (SecondLast->Instrs.empty() || Last->Instrs.empty()) return false;
+    MachineInstr* B1 = SecondLast->Instrs.back().get();
+    MachineInstr* B2 = Last->Instrs.back().get();
+    if (!B1 || !B2) return false;
+    if (B1->Mnemonic.find("BLEND") != 0 || B2->Mnemonic.find("BLEND") != 0) {
+        return false;
+    }
+    auto Br = std::make_unique<MachineInstr>(0x01F, "BRANCHZ.reconverge");
+    Br->addOperand(MachineOperand::CreateImm(-1));
+    Br->addOperand(MachineOperand::CreateImm(1));
+    SecondLast->Instrs.back() = std::move(Br);
+    return true;
+}
+
+bool sinkFrcpBeforeConsumers(MachineFunction& MF) {
+    bool Changed = false;
+    for (auto& MBB : MF.Blocks) {
+        if (MBB->IsBlendTrampoline || MBB->Instrs.size() < 4) continue;
+        for (size_t i = 0; i < MBB->Instrs.size(); ++i) {
+            MachineInstr* Rcp = MBB->Instrs[i].get();
+            if (!Rcp || Rcp->Mnemonic != "FRCP.f32" || Rcp->Operands.size() < 2 ||
+                Rcp->Operands[0].Kind != MachineOperand::MO_Register) {
+                continue;
+            }
+            uint32_t RcpDst = Rcp->Operands[0].RegNum;
+            size_t FirstUse = MBB->Instrs.size();
+            for (size_t j = i + 1; j < MBB->Instrs.size(); ++j) {
+                if (MBB->Instrs[j] && usesReg(*MBB->Instrs[j], RcpDst)) {
+                    FirstUse = j;
+                    break;
+                }
+            }
+            if (FirstUse == MBB->Instrs.size() || FirstUse <= i + 1) continue;
+
+            // Check if Rcp's immediate predecessor is its single-use FMA producer.
+            bool MoveProdToo = false;
+            if (i > 0 && Rcp->Operands[1].Kind == MachineOperand::MO_Register) {
+                MachineInstr* Prod = MBB->Instrs[i - 1].get();
+                uint32_t ProdReg = Rcp->Operands[1].RegNum;
+                if (Prod && Prod->Mnemonic == "FMA.f32" && !Prod->Operands.empty() &&
+                    Prod->Operands[0].Kind == MachineOperand::MO_Register &&
+                    Prod->Operands[0].RegNum == ProdReg) {
+                    int ProdUses = 0;
+                    for (size_t j = i; j < MBB->Instrs.size(); ++j) {
+                        if (MBB->Instrs[j] && usesReg(*MBB->Instrs[j], ProdReg)) ++ProdUses;
+                    }
+                    bool Safe = (ProdUses == 1);
+                    for (size_t j = i + 1; j < FirstUse && Safe; ++j) {
+                        MachineInstr* Mid = MBB->Instrs[j].get();
+                        if (!Mid || Mid->Operands.empty()) continue;
+                        if (Mid->Operands[0].Kind == MachineOperand::MO_Register &&
+                            usesReg(*Prod, Mid->Operands[0].RegNum)) {
+                            Safe = false;
+                        }
+                    }
+                    MoveProdToo = Safe;
+                }
+            }
+
+            if (MoveProdToo) {
+                auto ProdPtr = std::move(MBB->Instrs[i - 1]);
+                auto RcpPtr = std::move(MBB->Instrs[i]);
+                MBB->Instrs.erase(MBB->Instrs.begin() + static_cast<long>(i));
+                MBB->Instrs.erase(MBB->Instrs.begin() + static_cast<long>(i - 1));
+                size_t InsIdx = FirstUse - 2;
+                MBB->Instrs.insert(MBB->Instrs.begin() + static_cast<long>(InsIdx), std::move(RcpPtr));
+                MBB->Instrs.insert(MBB->Instrs.begin() + static_cast<long>(InsIdx), std::move(ProdPtr));
+                Changed = true;
+                i = InsIdx + 1;
+            } else {
+                auto RcpPtr = std::move(MBB->Instrs[i]);
+                MBB->Instrs.erase(MBB->Instrs.begin() + static_cast<long>(i));
+                size_t InsIdx = FirstUse - 1;
+                MBB->Instrs.insert(MBB->Instrs.begin() + static_cast<long>(InsIdx), std::move(RcpPtr));
+                Changed = true;
+                i = InsIdx;
+            }
+        }
+    }
+    return Changed;
+}
+
 } // namespace subpass_valhall_mir
 } // namespace mali

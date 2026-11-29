@@ -499,14 +499,20 @@ PreservedAnalyses SimplifyCFGPass::run(Function& F, FunctionAnalysisManager&) {
 // 0x028ce120: llvm::GVNPass::run (Global Value Numbering over pure scalar/vector expressions)
 PreservedAnalyses GVNPass::run(Function& F, FunctionAnalysisManager&) {
     bool Changed = false;
-    std::map<std::string, Instruction*> ExprTable;
+    std::map<std::string, Instruction*> EntryExprTable;
+    BasicBlock* EntryBB = F.Blocks.empty() ? nullptr : F.Blocks[0].get();
     for (auto& BB : F.Blocks) {
+        std::map<std::string, Instruction*> LocalExprTable;
+        bool IsEntry = (BB.get() == EntryBB);
         for (auto it = BB->InstList.begin(); it != BB->InstList.end();) {
             Instruction* I = it->get();
             if (I->isBinaryOp() || I->OpcodeName == "extractelement" ||
+                I->OpcodeName == "insertelement" || I->OpcodeName == "select" ||
                 I->OpcodeName == "fcmp" || I->OpcodeName == "icmp" ||
                 I->IntrinsicName.find("llvm.mali.ld.uni") == 0 ||
                 mali::intrinsics::isLdUniform(I->IntrinsicName) ||
+                mali::intrinsics::isLdVar(I->IntrinsicName) ||
+                I->IntrinsicName.find("isnan") != std::string::npos ||
                 I->IntrinsicName == "llvm.bifrost.2467.i32" ||
                 mali::intrinsics::isAttrIndex(I->IntrinsicName) ||
                 mali::intrinsics::isBufferOf(I->IntrinsicName) ||
@@ -516,7 +522,7 @@ PreservedAnalyses GVNPass::run(Function& F, FunctionAnalysisManager&) {
                 I->IntrinsicName == "llvm.fma.f16" ||
                 I->IntrinsicName == "llvm.mali.ubfe.i32") {
                 std::ostringstream key;
-                key << BB.get() << ":" << I->OpcodeName << ":" << I->IntrinsicName << ":"
+                key << I->OpcodeName << ":" << I->IntrinsicName << ":"
                     << I->CmpPredicate << ":" << I->ByteOffset;
                 if (I->getType()) key << ":" << I->getType()->str();
                 bool IsCommutative = (I->OpcodeName == "fmul" || I->OpcodeName == "fadd" ||
@@ -534,9 +540,15 @@ PreservedAnalyses GVNPass::run(Function& F, FunctionAnalysisManager&) {
                     }
                 }
                 std::string k = key.str();
-                auto found = ExprTable.find(k);
-                if (found != ExprTable.end() && found->second != I) {
-                    I->doRAUW(found->second);
+                Instruction* Hit = nullptr;
+                auto eit = EntryExprTable.find(k);
+                if (eit != EntryExprTable.end() && eit->second != I) Hit = eit->second;
+                else {
+                    auto lit = LocalExprTable.find(k);
+                    if (lit != LocalExprTable.end() && lit->second != I) Hit = lit->second;
+                }
+                if (Hit) {
+                    I->doRAUW(Hit);
                     for (Value* Op : I->Operands) {
                         if (Op) Op->removeUser(I);
                     }
@@ -544,7 +556,8 @@ PreservedAnalyses GVNPass::run(Function& F, FunctionAnalysisManager&) {
                     Changed = true;
                     continue;
                 } else {
-                    ExprTable[k] = I;
+                    LocalExprTable[k] = I;
+                    if (IsEntry) EntryExprTable[k] = I;
                 }
             }
             ++it;
@@ -791,6 +804,37 @@ static bool isPowerOfTwoMinusOne(int64_t v, unsigned& widthOut) {
 
 PreservedAnalyses MaliIC::run(Function& F, FunctionAnalysisManager& FAM) {
     bool Changed = false;
+    {
+        Type* I1 = Type::getInt1Ty(F.getParent()->getContext());
+        for (auto& BB : F.Blocks) {
+            std::vector<Instruction*> DeadIc;
+            for (auto& IPtr : BB->InstList) {
+                Instruction* I = IPtr.get();
+                if (I->OpcodeName == "call" &&
+                    I->IntrinsicName.find("llvm.bifrost.isnan.i1") == 0 &&
+                    I->getNumOperands() >= 1 && I->getOperand(0) && I->getOperand(0)->IsConstant) {
+                    int64_t IsNan = std::isnan(I->getOperand(0)->ConstFP) ? 1 : 0;
+                    I->doRAUW(F.getOrCreateConstInt(IsNan, I1));
+                    DeadIc.push_back(I);
+                    Changed = true;
+                } else if (I->OpcodeName == "or" && I->getNumOperands() >= 2 &&
+                           I->getType() && I->getType()->isIntegerTy(1)) {
+                    Value* A = I->getOperand(0);
+                    Value* B = I->getOperand(1);
+                    if (B && B->IsConstant && B->ConstInt == 0) {
+                        I->doRAUW(A);
+                        DeadIc.push_back(I);
+                        Changed = true;
+                    } else if (A && A->IsConstant && A->ConstInt == 0) {
+                        I->doRAUW(B);
+                        DeadIc.push_back(I);
+                        Changed = true;
+                    }
+                }
+            }
+            for (Instruction* D : DeadIc) BB->eraseInstruction(D);
+        }
+    }
     LLVMContext& Ctx = F.getParent()->getContext();
 
     for (uint32_t iter = 0; iter < Params.MaxIterations; ++iter) {
@@ -2180,6 +2224,62 @@ PreservedAnalyses MaliLoadStoreVectorizer::run(Function& F, FunctionAnalysisMana
                 i += 2;
             } else {
                 ++i;
+            }
+        }
+
+        // Coalesce remaining contiguous triples of scalar UBO loads at (base, base + 4, base + 8) into <3 x float>
+        {
+            Type* V3F32 = Type::getVectorTy(F32, 3);
+            std::vector<Instruction*> RemScalarUni3;
+            for (auto& I : BB->InstList) {
+                if (mali::intrinsics::isLdUniformScalarF32(I->IntrinsicName) &&
+                    I->getNumOperands() >= 1 &&
+                    I->getType() && !I->getType()->isVectorTy()) {
+                    RemScalarUni3.push_back(I.get());
+                }
+            }
+            for (size_t i = 0; i + 2 < RemScalarUni3.size();) {
+                Instruction* L0 = RemScalarUni3[i];
+                Instruction* L1 = RemScalarUni3[i + 1];
+                Instruction* L2 = RemScalarUni3[i + 2];
+                int32_t BaseOff = L0->ByteOffset;
+                if ((BaseOff % 4 == 0) &&
+                    L0->getOperand(0) == L1->getOperand(0) &&
+                    L0->getOperand(0) == L2->getOperand(0) &&
+                    L1->ByteOffset == BaseOff + 4 &&
+                    L2->ByteOffset == BaseOff + 8) {
+                    Value* TableVal = L0->getOperand(0);
+                    auto VecLd = std::make_unique<Instruction>("call", F.nextName("ld.uni.v3"), V3F32);
+                    VecLd->IntrinsicName = F.ReferenceR55p0 ? "llvm.bifrost.2665.v3f32"
+                                                            : "llvm.bifrost.ld.uniform.v3f32";
+                    VecLd->FastMathContract = true;
+                    VecLd->FastMathNNan = true;
+                    VecLd->ByteOffset = BaseOff;
+                    if (L0->getMetadata("mali.ubo.large")) {
+                        VecLd->setMetadata("mali.ubo.large", std::make_shared<MDNode>(MDNode{"mali.ubo.large", {"1"}}));
+                    }
+                    VecLd->addOperand(TableVal);
+                    VecLd->addOperand(F.getOrCreateConstInt(BaseOff, I32));
+                    VecLd->addOperand(F.getOrCreateConstInt(3, I32));
+                    Instruction* VecLdPtr = BB->insertBefore(L0, std::move(VecLd));
+
+                    Instruction* Lanes[3] = {L0, L1, L2};
+                    for (int lane = 2; lane >= 0; --lane) {
+                        auto Ext = std::make_unique<Instruction>(
+                            "extractelement",
+                            F.nextName("uni.ext" + std::to_string(lane)),
+                            F32);
+                        Ext->addOperand(VecLdPtr);
+                        Ext->addOperand(F.getOrCreateConstInt(lane, I64));
+                        Instruction* ExtPtr = BB->insertBefore(Lanes[lane], std::move(Ext));
+                        Lanes[lane]->doRAUW(ExtPtr);
+                        BB->eraseInstruction(Lanes[lane]);
+                    }
+                    Changed = true;
+                    i += 3;
+                } else {
+                    ++i;
+                }
             }
         }
 

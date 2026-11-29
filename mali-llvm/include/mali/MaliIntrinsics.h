@@ -98,6 +98,10 @@ inline bool isLdUniformV4F32(std::string_view Name) {
     return Name == "llvm.bifrost.2665.v4f32" || Name == "llvm.bifrost.ld.uniform.v4f32";
 }
 
+inline bool isLdUniformV3F32(std::string_view Name) {
+    return Name == "llvm.bifrost.2665.v3f32" || Name == "llvm.bifrost.ld.uniform.v3f32";
+}
+
 inline bool isLdUniformV2F32(std::string_view Name) {
     return Name == "llvm.bifrost.2665.v2f32" || Name == "llvm.bifrost.ld.uniform.v2f32";
 }
@@ -115,7 +119,7 @@ inline bool isAtest(std::string_view Name) {
 }
 
 inline bool isTexture2D(std::string_view Name) {
-    return startsWith(Name, "llvm.mali.tex.2d") || startsWith(Name, "llvm.bifrost.texture.conv");
+    return startsWith(Name, "llvm.mali.tex.2d") || startsWith(Name, "llvm.bifrost.texture.conv") || startsWith(Name, "llvm.bifrost.texture.v4f32");
 }
 
 inline bool isResourceHandle(std::string_view Name) {

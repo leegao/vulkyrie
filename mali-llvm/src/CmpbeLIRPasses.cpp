@@ -2811,8 +2811,10 @@ static int pass_mem2reg(cmpbep_pass_manager_context* pm_ctx) {
                 bool IsMultiVertexStage = (pm_ctx && pm_ctx->shader_ctx &&
                                            (pm_ctx->shader_ctx->stage == ShaderStage::Geometry ||
                                             pm_ctx->shader_ctx->stage == ShaderStage::TessControl));
-                // If a previous ST_ATTR to the exact same output slot is overwritten in a single-path CFG, erase the earlier store
-                if (!IsMultiVertexStage && LastOutputAttrStore.count(OutKey) && LIR.blocks.size() <= 4) {
+                // Only erase an earlier ST_ATTR to the exact same output slot if it was
+                // overwritten within the SAME basic block (never across mutually exclusive branches).
+                if (!IsMultiVertexStage && LastOutputAttrStore.count(OutKey) &&
+                    LastOutputAttrStore[OutKey].first == bbi) {
                     auto prev = LastOutputAttrStore[OutKey];
                     LIR.blocks[prev.first].nodes[prev.second].erased = true;
                 }
@@ -4647,6 +4649,20 @@ static void populateLLVMModuleFromLIR(const cmpbe_shader_context* ctx, mali::Mod
             case cmpbe_op::FSUB:
             case cmpbe_op::FMUL:
             case cmpbe_op::FDIV: {
+                if (N.op == cmpbe_op::FDIV && !ctx->reference_r55p0 &&
+                    ResTy && ResTy->isFloatTy() && N.args.size() >= 2) {
+                    Value* NumV = getValOrDefault(N.args[0], ResTy);
+                    if (NumV && NumV->IsConstant && std::abs(NumV->ConstFP - 1.0) < 1e-7) {
+                        auto I = std::make_unique<Instruction>("call", N.name, ResTy);
+                        I->IntrinsicName = "llvm.bifrost.recip.fast.f32";
+                        I->FastMathNSZ = true;
+                        I->FastMathMaliNNan = true;
+                        if (N.relaxed_precision) I->setMetadataTag("mali.relaxed_precision", "half");
+                        I->addOperand(getValOrDefault(N.args[1], ResTy));
+                        NodeToVal[N.id] = BB->appendInst(std::move(I));
+                        break;
+                    }
+                }
                 const char* OpStr = (N.op == cmpbe_op::FADD) ? "fadd"
                                     : (N.op == cmpbe_op::FSUB) ? "fsub"
                                     : (N.op == cmpbe_op::FMUL) ? "fmul" : "fdiv";
@@ -4729,11 +4745,17 @@ static void populateLLVMModuleFromLIR(const cmpbe_shader_context* ctx, mali::Mod
                 else if (N.op == cmpbe_op::FSQRT)  Intr = "llvm.sqrt.f32";
                 else if (N.op == cmpbe_op::FRSQ)   Intr = "llvm.mali.frsq.f32";
                 else if (N.op == cmpbe_op::FEXP2)  Intr = "llvm.exp2.f32";
-                else if (N.op == cmpbe_op::FLOG2)  Intr = "llvm.log2.f32";
+                else if (N.op == cmpbe_op::FLOG2)  Intr = (!ctx->reference_r55p0 && ResTy && ResTy->isFloatTy())
+                                                               ? "llvm.bifrost.log2.fast.f32" : "llvm.log2.f32";
                 else if (N.op == cmpbe_op::FSIN)   Intr = "llvm.sin.f32";
                 else if (N.op == cmpbe_op::FCOS)   Intr = "llvm.cos.f32";
                 auto I = std::make_unique<Instruction>("call", N.name, ResTy);
                 I->IntrinsicName = Intr;
+                if (N.op == cmpbe_op::FLOG2 && !ctx->reference_r55p0 && ResTy && ResTy->isFloatTy()) {
+                    I->FastMathNSZ = true;
+                    I->FastMathContract = !N.no_contraction;
+                    I->FastMathMaliNNan = true;
+                }
                 if (!N.args.empty()) I->addOperand(getValOrDefault(N.args[0], ResTy));
                 NodeToVal[N.id] = BB->appendInst(std::move(I));
                 break;
@@ -4919,11 +4941,15 @@ static void populateLLVMModuleFromLIR(const cmpbe_shader_context* ctx, mali::Mod
                 Value* Arg0 = !N.args.empty() ? getValOrDefault(N.args[0]) : nullptr;
                 Type* BoolTy = I1;
                 std::string Intr = "llvm.mali." + N.sub_pred;
-                if (!ctx->reference_r55p0 && Arg0 && Arg0->getType() && Arg0->getType()->isVectorTy()) {
-                    unsigned NElems = Arg0->getType()->getNumElements();
-                    BoolTy = Type::getVectorTy(I1, NElems);
-                    if (N.sub_pred == "isnan") {
-                        Intr = "llvm.bifrost.isnan.v" + std::to_string(NElems) + "i1.v" + std::to_string(NElems) + "f32";
+                if (!ctx->reference_r55p0 && Arg0 && Arg0->getType()) {
+                    if (Arg0->getType()->isVectorTy()) {
+                        unsigned NElems = Arg0->getType()->getNumElements();
+                        BoolTy = Type::getVectorTy(I1, NElems);
+                        if (N.sub_pred == "isnan") {
+                            Intr = "llvm.bifrost.isnan.v" + std::to_string(NElems) + "i1.v" + std::to_string(NElems) + "f32";
+                        }
+                    } else if (N.sub_pred == "isnan") {
+                        Intr = "llvm.bifrost.isnan.i1.f32";
                     }
                 }
                 auto I = std::make_unique<Instruction>("call", N.name, BoolTy);

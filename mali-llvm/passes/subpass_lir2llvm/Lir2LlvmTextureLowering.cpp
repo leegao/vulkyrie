@@ -115,6 +115,76 @@ Instruction* lowerTextureSample(
         return BB->appendInst(std::move(Tex));
     }
 
+    bool UseR54ExplicitLodForm =
+        !Ctx->reference_r55p0 &&
+        Node.op == cmpbe::cmpbe_op::TEX_2D &&
+        Node.sub_pred.empty() &&
+        Node.bias_node == 0 &&
+        (Node.lod_node != 0 || Node.is_explicit_lod) &&
+        Node.sampler_node == 0 &&
+        Args.size() >= 2 && Args[0] && Args[0]->getType() &&
+        Args[0]->getType()->isVectorTy() &&
+        Args[0]->getType()->getNumElements() == 2 &&
+        Args[1] != nullptr;
+
+    if (UseR54ExplicitLodForm) {
+        Value* CoordVec = Args[0];
+        Value* LodVal = Args[1];
+
+        auto MulLod = std::make_unique<Instruction>("fmul", Node.name + ".lod_scale", F32);
+        MulLod->addOperand(LodVal);
+        MulLod->addOperand(F->getOrCreateConstFloat(256.0, F32));
+        Value* ScaledLod = BB->appendInst(std::move(MulLod));
+
+        auto MaxLod = std::make_unique<Instruction>("call", Node.name + ".lod_max", F32);
+        MaxLod->IntrinsicName = "llvm.maxnum.f32";
+        MaxLod->addOperand(ScaledLod);
+        MaxLod->addOperand(F->getOrCreateConstFloat(0.0, F32));
+        Value* ClampedLo = BB->appendInst(std::move(MaxLod));
+
+        auto MinLod = std::make_unique<Instruction>("call", Node.name + ".lod_min", F32);
+        MinLod->IntrinsicName = "llvm.minnum.f32";
+        MinLod->addOperand(ClampedLo);
+        MinLod->addOperand(F->getOrCreateConstFloat(32767.0, F32));
+        Value* ClampedLod = BB->appendInst(std::move(MinLod));
+
+        auto Fptosi = std::make_unique<Instruction>("call", Node.name + ".lod_i32", I32);
+        Fptosi->IntrinsicName = "llvm.bifrost.fptosi.tz.i32.f32";
+        Fptosi->addOperand(ClampedLod);
+        Value* LodI32 = BB->appendInst(std::move(Fptosi));
+
+        auto CastLod = std::make_unique<Instruction>("bitcast", Node.name + ".lod_f32", F32);
+        CastLod->addOperand(LodI32);
+        Value* LodBits = BB->appendInst(std::move(CastLod));
+
+        auto ExtU = std::make_unique<Instruction>("extractelement", Node.name + ".u", F32);
+        ExtU->addOperand(CoordVec);
+        ExtU->addOperand(F->getOrCreateConstInt(0, I32));
+        Value* UVal = BB->appendInst(std::move(ExtU));
+
+        auto ExtV = std::make_unique<Instruction>("extractelement", Node.name + ".v", F32);
+        ExtV->addOperand(CoordVec);
+        ExtV->addOperand(F->getOrCreateConstInt(1, I32));
+        Value* VVal = BB->appendInst(std::move(ExtV));
+
+        int64_t TexIdx = 5;
+        int64_t SmpIdx = 1;
+        if (const cmpbe::cmpbe_symbol* Sym = Ctx->lir.findSymbol(Node.sym_id)) {
+            if (Sym->binding > 0) SmpIdx = static_cast<int64_t>(Sym->binding);
+        }
+
+        auto Tex = std::make_unique<Instruction>("call", Node.name, V4F32);
+        Tex->IntrinsicName = "llvm.bifrost.texture.v4f32.f32";
+        Tex->addOperand(UVal);
+        Tex->addOperand(VVal);
+        Tex->addOperand(F->getOrCreateConstInt(kDefaultTex2DConvFlags, I64));
+        Tex->addOperand(F->getOrCreateConstInt(TexIdx, I32));
+        Tex->addOperand(F->getOrCreateConstInt(SmpIdx, I32));
+        Tex->addOperand(LodBits);
+        attachTextureMetadata(Tex.get(), Ctx, Node);
+        return BB->appendInst(std::move(Tex));
+    }
+
     auto I = std::make_unique<Instruction>("call", Node.name, V4F32);
     I->IntrinsicName = (Node.op == cmpbe::cmpbe_op::TEX_FETCH) ? "llvm.mali.tex.fetch.v4f32"
                                                                : "llvm.mali.tex.2d.v4f32";

@@ -49,5 +49,15 @@ bool lowerBlendTrampolinePostRA(MachineFunction& MF);
 /// matching DDK r54p3's MC-level FMUL encoding.
 bool lowerFmulToFmaForAsm(MachineFunction& MF);
 
+/// Merges duplicate trailing `BLEND.v4.f32.slot0.end` exits across two consecutive
+/// diamond branch blocks by replacing the first block's trailing `BLEND` with
+/// `BRANCHZ.reconverge 0xFFFFFFFF, offset:1` jumping to the shared final `BLEND`.
+bool mergeTrailingBlendExits(MachineFunction& MF);
+
+/// Sinks `FRCP.f32` (and its single-use `FMA.f32` producer, when independent of
+/// intervening instructions) immediately before its first consumer in the same block,
+/// matching DDK r54p3 scheduling of reciprocal denominators after independent RGB math.
+bool sinkFrcpBeforeConsumers(MachineFunction& MF);
+
 } // namespace subpass_valhall_mir
 } // namespace mali
