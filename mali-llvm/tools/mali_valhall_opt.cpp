@@ -221,6 +221,7 @@ int main(int argc, char** argv) {
     bool ref_r55p0 = true;
     bool emit_bisect = false;
     bool debug_attribution = false;
+    bool emit_traces = false;
     bool list_passes = false;
     bool explicit_cpu = false;
 
@@ -252,6 +253,8 @@ int main(int argc, char** argv) {
             stop_at_pass = argv[++i];
         } else if (arg == "--debug-attribution") {
             debug_attribution = true;
+        } else if (arg == "--traces") {
+            emit_traces = true;
         } else if (arg == "--list-passes") {
             list_passes = true;
         } else if (arg == "--verify-all-gens") {
@@ -266,7 +269,7 @@ int main(int argc, char** argv) {
         return 0;
     }
 
-    bool quiet_ir_dump = (!emit_mode.empty() && emit_mode != "isa") || !stop_at_pass.empty();
+    bool quiet_ir_dump = (!emit_mode.empty() && emit_mode != "isa") || !stop_at_pass.empty() || emit_traces;
     if (!quiet_ir_dump) {
         std::cout << "======================================================================\n";
         std::cout << " ARM Mali Valhall (r54p3 / r55p0) End-to-End SPIR-V Shader Compiler\n";
@@ -296,6 +299,7 @@ int main(int argc, char** argv) {
         single_ctx.emit_bisect = emit_bisect;
         single_ctx.debug_opts.EmitMode = emit_mode;
         single_ctx.debug_opts.DebugAttribution = debug_attribution;
+        single_ctx.debug_opts.EmitTraces = emit_traces;
         for (const auto& pf : pass_filters) single_ctx.debug_opts.addPassFilter(pf);
         if (!stop_at_pass.empty()) single_ctx.debug_opts.setStopAt(stop_at_pass);
         if (stage_arg == "vertex" || stage_arg == "vert") single_ctx.stage = cmpbe::ShaderStage::Vertex;

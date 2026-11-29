@@ -224,6 +224,10 @@ public:
                         }
                     }
                 }
+                if (Opts && Opts->EmitTraces) {
+                    const char* ScopeStr = std::is_same_v<IRUnitT, Module> ? "mod" : "fn";
+                    std::cout << formatTraceLine(++Opts->TraceStepCounter, "NEWPM", PassName, ScopeStr) << "\n";
+                }
                 if (Bisect) {
                     size_t InstCount = 0;
                     for (const auto& BB : TargetFn->Blocks) InstCount += BB->InstList.size();
@@ -234,7 +238,7 @@ public:
                               << " insts=" << InstCount << "\n";
                 }
                 if (Opts && Opts->shouldEmitPass("llvm-ir", PassName)) {
-                    std::cout << "=== [NewPM PASS: " << CanonName << "] LLVM IR ===\n"
+                    std::cout << "=== [NewPM PASS: " << CanonName << "] LLVM IR (ddk=" << CanonName << ") ===\n"
                               << TargetFn->printIR(Opts->DebugAttribution);
                 }
                 if (Opts && Opts->shouldStopAfter(PassName)) {

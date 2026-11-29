@@ -14,10 +14,11 @@ from dataclasses import asdict, dataclass, field
 import json
 import os
 from pathlib import Path
+import statistics
 import subprocess
 from typing import Dict, List, Optional, Sequence, Tuple
 
-from .ir.canonical import CanonicalProgram, format_canonical_disasm, parse_pass_dump
+from .ir.canonical import CanonicalProgram, format_canonical_disasm, parse_all_passes_dump, parse_pass_dump
 from .ir.edit_distance import IRAlignmentResult, align_canonical_ir, format_side_by_side
 from .passes.registry import DEFAULT_WATERFALL_CHECKPOINTS, PassSpec, canonicalize_pass_name, norm_pass_key
 from .runners import CompilerPaths, _build_r54_env, _map_stage_for_r54, detect_spirv_stage
@@ -477,4 +478,213 @@ def run_waterfall_sweep(
         lines.append("\n--- Top Attribution Creators for Diverging Instructions ---")
         for p, cnt in attr_creator_ctr.most_common(10):
             lines.append(f"  {p:<42} : {cnt:6d}")
+    return summary, "\n".join(lines)
+
+
+# Ordered checkpoints for full per-pass IR-edit-distance gap tracking across layers.
+PASS_GAP_CHECKPOINTS: List[Tuple[str, str, str]] = [
+    ("LIR2LLVM", "lir2llvm", "llvm-ir"),
+    ("NEWPM", "mali-simplifycfg", "llvm-ir"),
+    ("NEWPM", "MaliScalarizer", "llvm-ir"),
+    ("NEWPM", "DCEPass", "llvm-ir"),
+    ("NEWPM", "GVNPass", "llvm-ir"),
+    ("NEWPM", "MaliOptimizeNode", "llvm-ir"),
+    ("NEWPM", "MaliIC", "llvm-ir"),
+    ("NEWPM", "MaliUniformAllocation", "llvm-ir"),
+    ("NEWPM", "MaliLoadStoreVectorizer", "llvm-ir"),
+    ("NEWPM", "MaliSplitSelects", "llvm-ir"),
+    ("NEWPM", "DummyModulePassExit", "llvm-ir"),
+    ("MIR", "ValhallDAGToDAGISel", "isa-ir"),
+    ("MIR", "ValhallTexCombine", "isa-ir"),
+    ("MIR", "ValhallMachineOptimizeNode", "isa-ir"),
+    ("MIR", "ValhallAllocateFAU", "isa-ir"),
+    ("MIR", "ValhallPropagateOutputModifiers", "isa-ir"),
+    ("MIR", "ValhallPeepholeOptimizer", "isa-ir"),
+    ("MIR", "ValhallExpandBlend", "isa-ir"),
+    ("MIR", "ValhallFinalize", "isa-ir"),
+    ("ISA", "FinalISA", "isa"),
+]
+
+
+def _index_pass_blocks(blocks: List[Tuple[str, CanonicalProgram]]) -> Dict[str, CanonicalProgram]:
+    """Index parsed pass snapshots by normalized canonical pass key (first occurrence)."""
+    by_key: Dict[str, CanonicalProgram] = {}
+    for pname, prog in blocks:
+        key = norm_pass_key(canonicalize_pass_name(pname))
+        if key not in by_key:
+            by_key[key] = prog
+    return by_key
+
+
+def _eval_shader_pass_gaps(
+    paths: CompilerPaths,
+    spv_path: str,
+    timeout_sec: int = 25,
+) -> Dict[str, object]:
+    """Capture all LLVM-IR, MIR, and ISA pass snapshots for one shader in 3+3 calls."""
+    stage = detect_spirv_stage(spv_path)
+    r54_env = _build_r54_env(paths.r54_oracle)
+
+    def _run(cmd: List[str], env: Optional[Dict[str, str]] = None) -> str:
+        try:
+            proc = subprocess.run(
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                errors="replace",
+                env=env,
+                timeout=timeout_sec,
+            )
+            return proc.stdout if proc.returncode == 0 else ""
+        except subprocess.TimeoutExpired:
+            return ""
+
+    per_pass: Dict[str, Dict[str, float]] = {}
+
+    llvm_ck = [(l, p) for l, p, m in PASS_GAP_CHECKPOINTS if m == "llvm-ir"]
+    llvm_keys = {norm_pass_key(canonicalize_pass_name(p)) for _, p in llvm_ck}
+    llvm_passes_arg = ",".join(p for _, p in llvm_ck)
+
+    r54_llvm = _index_pass_blocks(
+        parse_all_passes_dump(
+            _run([paths.r54_oracle, "--spirv", spv_path, "--stage", _map_stage_for_r54(stage), "--emit", "llvm-ir", "--timeout", str(max(5, timeout_sec - 2))], r54_env),
+            "llvm-ir", "r54p3", keep_keys=llvm_keys,
+        )
+    )
+    vm_llvm = _index_pass_blocks(
+        parse_all_passes_dump(
+            _run([paths.mali_llvm, "--spirv", spv_path, "--stage", stage, "--reference-r54p3", "--emit", "llvm-ir", "--passes", llvm_passes_arg]),
+            "llvm-ir", "mali-llvm", keep_keys=llvm_keys,
+        )
+    )
+    for layer, pname in llvm_ck:
+        key = norm_pass_key(canonicalize_pass_name(pname))
+        p54, pvm = r54_llvm.get(key), vm_llvm.get(key)
+        if p54 is not None and pvm is not None and p54.insts and pvm.insts:
+            aln = align_canonical_ir(p54.insts, pvm.insts, keep_rows=False)
+            per_pass[f"{layer}:{pname}"] = {
+                "ied": aln.ied, "op_ed": aln.op_ed, "field_ed": aln.field_ed,
+                "sim_pct": aln.similarity_pct, "r54_n": len(p54.insts), "vm_n": len(pvm.insts),
+            }
+    del r54_llvm, vm_llvm
+
+    mir_ck = [(l, p) for l, p, m in PASS_GAP_CHECKPOINTS if m == "isa-ir"]
+    mir_keys = {norm_pass_key(canonicalize_pass_name(p)) for _, p in mir_ck}
+    mir_passes_arg = ",".join(p for _, p in mir_ck)
+
+    r54_mir = _index_pass_blocks(
+        parse_all_passes_dump(
+            _run([paths.r54_oracle, "--spirv", spv_path, "--stage", _map_stage_for_r54(stage), "--emit", "isa-ir", "--timeout", str(max(5, timeout_sec - 2))], r54_env),
+            "isa-ir", "r54p3", keep_keys=mir_keys,
+        )
+    )
+    vm_mir = _index_pass_blocks(
+        parse_all_passes_dump(
+            _run([paths.mali_llvm, "--spirv", spv_path, "--stage", stage, "--reference-r54p3", "--emit", "isa-ir", "--passes", mir_passes_arg]),
+            "isa-ir", "mali-llvm", keep_keys=mir_keys,
+        )
+    )
+    for layer, pname in mir_ck:
+        key = norm_pass_key(canonicalize_pass_name(pname))
+        p54, pvm = r54_mir.get(key), vm_mir.get(key)
+        if p54 is not None and pvm is not None and p54.insts and pvm.insts:
+            aln = align_canonical_ir(p54.insts, pvm.insts, keep_rows=False)
+            per_pass[f"{layer}:{pname}"] = {
+                "ied": aln.ied, "op_ed": aln.op_ed, "field_ed": aln.field_ed,
+                "sim_pct": aln.similarity_pct, "r54_n": len(p54.insts), "vm_n": len(pvm.insts),
+            }
+    del r54_mir, vm_mir
+
+    r54_isa = _index_pass_blocks(
+        parse_all_passes_dump(
+            _run([paths.r54_oracle, "--spirv", spv_path, "--stage", _map_stage_for_r54(stage), "--emit", "isa", "--timeout", str(max(5, timeout_sec - 2))], r54_env),
+            "isa", "r54p3",
+        )
+    )
+    vm_isa = _index_pass_blocks(
+        parse_all_passes_dump(
+            _run([paths.mali_llvm, "--spirv", spv_path, "--stage", stage, "--reference-r54p3"]),
+            "isa", "mali-llvm",
+        )
+    )
+    p54, pvm = r54_isa.get("finalisa"), vm_isa.get("finalisa")
+    if p54 is not None and pvm is not None and p54.insts and pvm.insts:
+        aln = align_canonical_ir(p54.insts, pvm.insts, keep_rows=False)
+        per_pass["ISA:FinalISA"] = {
+            "ied": aln.ied, "op_ed": aln.op_ed, "field_ed": aln.field_ed,
+            "sim_pct": aln.similarity_pct, "r54_n": len(p54.insts), "vm_n": len(pvm.insts),
+        }
+
+    return {"shader": os.path.basename(spv_path), "stage": stage, "passes": per_pass}
+
+
+def run_pass_gap_sweep(
+    paths: CompilerPaths,
+    spv_files: List[str],
+    jobs: int = 8,
+    timeout_sec: int = 25,
+    json_out: Optional[str] = None,
+) -> Tuple[Dict[str, object], str]:
+    """Compute per-pass IR edit-distance gaps across all layers for a shader corpus."""
+    shader_rows: List[Dict[str, object]] = []
+    with ThreadPoolExecutor(max_workers=max(1, jobs)) as pool:
+        futs = [pool.submit(_eval_shader_pass_gaps, paths, fp, timeout_sec) for fp in spv_files]
+        for fut in as_completed(futs):
+            shader_rows.append(fut.result())
+    shader_rows.sort(key=lambda r: str(r["shader"]))
+
+    pass_summaries: List[Dict[str, object]] = []
+    for layer, pname, mode in PASS_GAP_CHECKPOINTS:
+        tag = f"{layer}:{pname}"
+        vals = [r["passes"][tag] for r in shader_rows if tag in r["passes"]]
+        if not vals:
+            continue
+        ieds = [v["ied"] for v in vals]
+        op_eds = [v["op_ed"] for v in vals]
+        fld_eds = [v["field_ed"] for v in vals]
+        sims = [v["sim_pct"] for v in vals]
+        r54_ns = [v["r54_n"] for v in vals]
+        vm_ns = [v["vm_n"] for v in vals]
+        pass_summaries.append({
+            "layer": layer,
+            "pass": pname,
+            "tag": tag,
+            "n": len(vals),
+            "mean_ied": round(statistics.mean(ieds), 2),
+            "median_ied": round(statistics.median(ieds), 2),
+            "mean_op_ed": round(statistics.mean(op_eds), 2),
+            "mean_field_ed": round(statistics.mean(fld_eds), 2),
+            "mean_sim_pct": round(statistics.mean(sims), 1),
+            "median_sim_pct": round(statistics.median(sims), 1),
+            "mean_r54_insts": round(statistics.mean(r54_ns), 1),
+            "mean_vm_insts": round(statistics.mean(vm_ns), 1),
+        })
+
+    summary = {
+        "total_shaders": len(shader_rows),
+        "per_pass": pass_summaries,
+        "shaders": shader_rows,
+    }
+    if json_out:
+        out_p = Path(json_out)
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        out_p.write_text(json.dumps(summary, indent=2), encoding="utf-8")
+
+    lines: List[str] = [
+        "=" * 108,
+        f" PER-PASS IR EDIT-DISTANCE GAP REPORT (N={len(shader_rows)} shaders | Top-Down Pipeline View)",
+        "=" * 108,
+        f"  {'Layer:Pass':<38} | {'N':>4} | {'r54 I':>6} | {'vm I':>6} | {'Mean IED':>8} | {'OpED':>7} | {'FldED':>6} | {'MeanSim':>7} | {'dIED':>7}",
+        "  " + "-" * 104,
+    ]
+    prev_ied: Optional[float] = None
+    for row in pass_summaries:
+        delta_s = f"{row['mean_ied'] - prev_ied:+7.2f}" if prev_ied is not None else "    ---"
+        prev_ied = row["mean_ied"]
+        lines.append(
+            f"  {row['tag']:<38} | {row['n']:4d} | {row['mean_r54_insts']:6.1f} | {row['mean_vm_insts']:6.1f} | "
+            f"{row['mean_ied']:8.2f} | {row['mean_op_ed']:7.2f} | {row['mean_field_ed']:6.2f} | "
+            f"{row['mean_sim_pct']:6.1f}% | {delta_s}"
+        )
     return summary, "\n".join(lines)

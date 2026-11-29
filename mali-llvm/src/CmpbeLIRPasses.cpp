@@ -3869,6 +3869,9 @@ int cmpbep_run_pass(cmpbep_pass_manager_context* pm_ctx, const cmpbep_pass_desc*
             if (!N.erased) activeNodes++;
         }
     }
+    if (ctx->debug_opts.EmitTraces) {
+        std::cout << mali::formatTraceLine(++ctx->debug_opts.TraceStepCounter, "LIR", desc->name, "mod") << "\n";
+    }
     if (ctx->emit_bisect) {
         std::cout << "[BISECT:LIR] step=" << ctx->executed_lir_passes.size()
                   << " pass=" << desc->name
@@ -4265,7 +4268,21 @@ static void populateLLVMModuleFromLIR(const cmpbe_shader_context* ctx, mali::Mod
                     auto SH = std::make_unique<Instruction>("call", "sym_inp_" + std::to_string(N.sym_id), I32);
                     SH->IntrinsicName = "llvm.bifrost.2587";
                     SH->addOperand(F->getOrCreateConstInt(0, I32));
-                    SymHandleVal[N.sym_id] = BB->appendInst(std::move(SH));
+                    BasicBlock* EntryBB = F->Blocks.front().get();
+                    if (!ctx->reference_r55p0 && !EntryBB->InstList.empty()) {
+                        Instruction* InsertBefore = nullptr;
+                        for (const auto& EI : EntryBB->InstList) {
+                            if (EI->IntrinsicName != "llvm.bifrost.2587" && EI->IntrinsicName != "llvm.bifrost.2588") {
+                                InsertBefore = EI.get();
+                                break;
+                            }
+                        }
+                        SymHandleVal[N.sym_id] = InsertBefore
+                            ? EntryBB->insertBefore(InsertBefore, std::move(SH))
+                            : EntryBB->appendInst(std::move(SH));
+                    } else {
+                        SymHandleVal[N.sym_id] = BB->appendInst(std::move(SH));
+                    }
                 }
                 if (!FragCoverageInit) {
                     auto Cov = std::make_unique<Instruction>("call", "cov_init", I16);
@@ -4312,7 +4329,21 @@ static void populateLLVMModuleFromLIR(const cmpbe_shader_context* ctx, mali::Mod
                                         : 4;
                     SH->addOperand(F->getOrCreateConstInt(TblId, I32));
                     SH->addOperand(F->getOrCreateConstInt(1, I32));
-                    SymHandleVal[N.sym_id] = BB->appendInst(std::move(SH));
+                    BasicBlock* EntryBB = F->Blocks.front().get();
+                    if (!ctx->reference_r55p0 && !EntryBB->InstList.empty()) {
+                        Instruction* InsertBefore = nullptr;
+                        for (const auto& EI : EntryBB->InstList) {
+                            if (EI->IntrinsicName != "llvm.bifrost.2587" && EI->IntrinsicName != "llvm.bifrost.2588") {
+                                InsertBefore = EI.get();
+                                break;
+                            }
+                        }
+                        SymHandleVal[N.sym_id] = InsertBefore
+                            ? EntryBB->insertBefore(InsertBefore, std::move(SH))
+                            : EntryBB->appendInst(std::move(SH));
+                    } else {
+                        SymHandleVal[N.sym_id] = BB->appendInst(std::move(SH));
+                    }
                 }
                 auto I = std::make_unique<Instruction>("call", N.name, ResTy);
                 I->IntrinsicName = ResTy->isVectorTy() ? "llvm.bifrost.2665.v4f32"
@@ -4474,6 +4505,14 @@ static void populateLLVMModuleFromLIR(const cmpbe_shader_context* ctx, mali::Mod
             case cmpbe_op::FLOG2:
             case cmpbe_op::FSIN:
             case cmpbe_op::FCOS: {
+                if (N.op == cmpbe_op::FNEG && !ctx->reference_r55p0 && !N.args.empty()) {
+                    auto I = std::make_unique<Instruction>("fneg", N.name, ResTy);
+                    I->FastMathContract = true;
+                    I->FastMathNNan = true;
+                    I->addOperand(getValOrDefault(N.args[0], ResTy));
+                    NodeToVal[N.id] = BB->appendInst(std::move(I));
+                    break;
+                }
                 const char* Intr = "llvm.mali.fabs.f32";
                 if (N.op == cmpbe_op::FNEG)   Intr = "llvm.mali.fneg.f32";
                 else if (N.op == cmpbe_op::FFLOOR) Intr = "llvm.floor.f32";
@@ -4581,6 +4620,26 @@ static void populateLLVMModuleFromLIR(const cmpbe_shader_context* ctx, mali::Mod
             case cmpbe_op::SCLAMP:
             case cmpbe_op::FMIX:
             case cmpbe_op::FMA: {
+                if (N.op == cmpbe_op::FCLAMP && !ctx->reference_r55p0 && N.args.size() >= 3) {
+                    // Match DDK r54p3 lir2llvm: lower clamp(x, lo, hi) -> minnum(maxnum(x, lo), hi).
+                    std::string Suffix = ResTy->isVectorTy() ? ".v4f32" : ".f32";
+                    auto MaxI = std::make_unique<Instruction>("call", N.name + ".max", ResTy);
+                    MaxI->IntrinsicName = "llvm.maxnum" + Suffix;
+                    MaxI->FastMathContract = true;
+                    MaxI->FastMathNNan = true;
+                    MaxI->addOperand(getValOrDefault(N.args[0], ResTy));
+                    MaxI->addOperand(getValOrDefault(N.args[1], ResTy));
+                    Instruction* MaxPtr = BB->appendInst(std::move(MaxI));
+
+                    auto MinI = std::make_unique<Instruction>("call", N.name, ResTy);
+                    MinI->IntrinsicName = "llvm.minnum" + Suffix;
+                    MinI->FastMathContract = true;
+                    MinI->FastMathNNan = true;
+                    MinI->addOperand(MaxPtr);
+                    MinI->addOperand(getValOrDefault(N.args[2], ResTy));
+                    NodeToVal[N.id] = BB->appendInst(std::move(MinI));
+                    break;
+                }
                 std::string Intr = "llvm.mali.fclamp.v4f32";
                 if (N.op == cmpbe_op::FCLAMP) Intr = ResTy->isVectorTy() ? "llvm.mali.fclamp.v4f32" : "llvm.mali.fclamp.f32";
                 else if (N.op == cmpbe_op::UCLAMP) Intr = "llvm.mali.uclamp.i32";
@@ -4907,6 +4966,9 @@ int lir2llvm(cmpbep_pass_manager_context* pm_ctx) {
                     I->Attr.recordCreation(ctx->debug_opts.NextIrAttrId++, 'I', "lir2llvm");
                 }
             }
+        }
+        if (ctx->debug_opts.EmitTraces) {
+            std::cout << mali::formatTraceLine(++ctx->debug_opts.TraceStepCounter, "LIR2LLVM", "lir2llvm", "mod") << "\n";
         }
         if (ctx->emit_bisect) {
             size_t insts = 0;

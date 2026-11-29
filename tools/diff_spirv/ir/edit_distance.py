@@ -85,7 +85,75 @@ def align_canonical_ir(
     if n == 0 and m == 0:
         return IRAlignmentResult(0.0, 0.0, 0.0, 0, 0, 100.0)
 
-    # Guard against huge O(n*m) tables by capping DP band for very large shaders (>2500 insts)
+    # Fast O(m) two-row (and banded for large shaders) DP when full backtrace rows are not requested.
+    if not keep_rows:
+        INF = 1e18
+        band = max(128, abs(n - m) + 96) if max(n, m) > 350 else max(n, m) + 1
+        prev_tot = [float(j) for j in range(m + 1)]
+        prev_op = [float(j) for j in range(m + 1)]
+        prev_fl = [0.0] * (m + 1)
+        for i in range(1, n + 1):
+            ai = r54_insts[i - 1]
+            ai_op = ai.op
+            ai_ty = ai.dst_type
+            ai_mod = ai.modifiers
+            ai_flg = ai.flags
+            ai_ar = len(ai.operands)
+            lo = max(1, i - band)
+            hi = min(m, i + band)
+            cur_tot = [INF] * (m + 1)
+            cur_op = [0.0] * (m + 1)
+            cur_fl = [0.0] * (m + 1)
+            if lo == 1:
+                cur_tot[0] = float(i)
+                cur_op[0] = float(i)
+            for j in range(lo, hi + 1):
+                bj = vm_insts[j - 1]
+                if ai_op != bj.op:
+                    op_c, fld_c = 1.0, 0.0
+                else:
+                    op_c = 0.0
+                    fld_c = 0.0
+                    if ai_ty and bj.dst_type and ai_ty != bj.dst_type:
+                        fld_c += 0.25
+                    if ai_mod != bj.modifiers:
+                        fld_c += 0.25
+                    if ai_flg != bj.flags:
+                        fld_c += 0.125
+                    if ai_ar != len(bj.operands):
+                        fld_c += 0.125
+                    if fld_c > 0.75:
+                        fld_c = 0.75
+                sub_t = prev_tot[j - 1] + op_c + fld_c
+                del_t = prev_tot[j] + 1.0
+                ins_t = cur_tot[j - 1] + 1.0
+                if sub_t <= del_t and sub_t <= ins_t:
+                    cur_tot[j] = sub_t
+                    cur_op[j] = prev_op[j - 1] + op_c
+                    cur_fl[j] = prev_fl[j - 1] + fld_c
+                elif del_t <= ins_t:
+                    cur_tot[j] = del_t
+                    cur_op[j] = prev_op[j] + 1.0
+                    cur_fl[j] = prev_fl[j]
+                else:
+                    cur_tot[j] = ins_t
+                    cur_op[j] = cur_op[j - 1] + 1.0
+                    cur_fl[j] = cur_fl[j - 1]
+            prev_tot, prev_op, prev_fl = cur_tot, cur_op, cur_fl
+        total_ied = prev_tot[m]
+        op_ed = prev_op[m]
+        field_ed = prev_fl[m]
+        denom = max(n, m, 1)
+        sim_pct = max(0.0, 100.0 * (1.0 - total_ied / denom))
+        return IRAlignmentResult(
+            ied=total_ied,
+            op_ed=op_ed,
+            field_ed=field_ed,
+            r54_len=n,
+            vm_len=m,
+            similarity_pct=sim_pct,
+        )
+
     dp = [[0.0] * (m + 1) for _ in range(n + 1)]
     bt = [[0] * (m + 1) for _ in range(n + 1)]  # 0=diag, 1=del(r54), 2=ins(vm)
 

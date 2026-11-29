@@ -50,6 +50,9 @@ bool MaliFunctionPassManager::runOnFunction(Function& F) {
                 }
                 Changed |= FP->runOnFunction(F);
                 std::string CanonName = canonicalizeOraclePassName(PE.Argument);
+                if (!F.IsPilotShader && F.DebugOpts && F.DebugOpts->EmitTraces) {
+                    std::cout << formatTraceLine(++F.DebugOpts->TraceStepCounter, "MIR", PE.Argument, "fn") << "\n";
+                }
                 if (!F.IsPilotShader && !MF.Blocks.empty()) {
                     if (F.DebugOpts && F.DebugOpts->DebugAttribution) {
                         for (const auto& MBB : MF.Blocks) {
@@ -71,7 +74,7 @@ bool MaliFunctionPassManager::runOnFunction(Function& F) {
                                   << " insts=" << miCount << "\n";
                     }
                     if (F.DebugOpts && F.DebugOpts->shouldEmitPass("isa-ir", PE.Argument)) {
-                        std::cout << "=== [PASS: " << CanonName << "] Valhall MachineFunction MIR ===\n"
+                        std::cout << "=== [PASS: " << CanonName << "] Valhall MachineFunction MIR (ddk=" << CanonName << ") ===\n"
                                   << MF.printMIR(F.DebugOpts->DebugAttribution);
                     }
                     if (F.DebugOpts && F.DebugOpts->shouldStopAfter(PE.Argument)) {

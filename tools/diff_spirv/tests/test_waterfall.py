@@ -125,5 +125,52 @@ class TestSpirvToolsDiscovery(unittest.TestCase):
         self.assertTrue((spv_dir / "spirv-reduce").is_file())
 
 
+
+
+class TestTraceShapeAndMultiPass(unittest.TestCase):
+    def test_trace_shape_comparison(self) -> None:
+        from tools.diff_spirv.passes.trace_diff import compare_trace_shapes, parse_trace_output
+
+        r54_out = """
+[BISECT:LIR] step=1 pass=legalize_cfg bbs=1 insts=10
+[BISECT:LIR] step=2 pass=mem2reg bbs=1 insts=8
+[BISECT:NEWPM] step=1 pass=MaliScalarizer bbs=1 insts=12
+[BISECT:MIR] step=1 pass=ValhallDAGToDAGISel bbs=1 insts=9
+"""
+        vm_out = """
+[TRACE:LIR] step=1 pass=legalize_cfg ddk=legalize_cfg kind=transform slot_rva=0x02ffdca0 scope=mod
+[TRACE:LIR] step=2 pass=mem2reg ddk=mem2reg kind=transform slot_rva=0x02ffdce0 scope=mod
+[TRACE:NEWPM] step=3 pass=MaliScalarizer ddk=MaliScalarizer kind=transform slot_rva=0x02f73190 scope=fn
+[TRACE:MIR] step=4 pass=isel ddk=ValhallDAGToDAGISel kind=transform slot_rva=0x02f74660 scope=fn
+[TRACE:MIR] step=5 pass=machinedomtree ddk=machinedomtree kind=analysis scope=fn
+"""
+        e54 = parse_trace_output(r54_out)
+        evm = parse_trace_output(vm_out)
+        shapes = compare_trace_shapes(e54, evm, include_analyses=False)
+        by_layer = {s.layer: s for s in shapes}
+        self.assertEqual(by_layer["LIR"].lcs_overlap_pct, 100.0)
+        self.assertEqual(by_layer["NEWPM"].lcs_overlap_pct, 100.0)
+        self.assertEqual(by_layer["MIR"].lcs_overlap_pct, 100.0)
+        self.assertEqual(sum(1 for e in evm if e.kind == "analysis"), 1)
+
+    def test_parse_all_passes_stage_headers(self) -> None:
+        from tools.diff_spirv.ir.canonical import parse_all_passes_dump
+
+        dump = """
+=== [STAGE: lir2llvm / DummyModulePass Entry] LLVM Module IR (120 bytes) ===
+define void @__start() {
+  %1 = fmul float 1.0, 2.0
+  ret void
+}
+=== [NewPM PASS: MaliScalarizer] LLVM IR (120 bytes) ===
+define void @__start() {
+  %1 = fmul float 1.0, 2.0
+  ret void
+}
+"""
+        blocks = parse_all_passes_dump(dump, "llvm-ir", "r54p3")
+        self.assertEqual([name for name, _ in blocks], ["lir2llvm", "MaliScalarizer"])
+
+
 if __name__ == "__main__":
     unittest.main()

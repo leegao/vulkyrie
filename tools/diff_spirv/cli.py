@@ -21,9 +21,10 @@ from .runners import (
 )
 from .sideband import format_sideband_comparison
 from .passes.registry import discover_passes
+from .passes.trace_diff import run_trace_shape_comparison
 from .shrink import shrink_diverging_shader
 from .sweep import run_corpus_sweep, run_tar_sample_sweep
-from .waterfall import format_waterfall_report, run_waterfall_diff, run_waterfall_sweep
+from .waterfall import format_waterfall_report, run_pass_gap_sweep, run_waterfall_diff, run_waterfall_sweep
 
 
 def _format_opcode_histogram(r54_insts, r55_insts, vm_insts) -> str:
@@ -150,6 +151,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--shrink", action="store_true", help="Shrink a diverging shader with spirv-reduce (requires single shader)")
     p.add_argument("--shrink-out", default=None, help="Output path for shrunk .spv shader (default: <shader>.reduced.spv)")
     p.add_argument("--list-passes", action="store_true", help="List hookable passes on panthor_r54p3_oracle and mali-valhall-opt")
+    p.add_argument("--pass-gaps", action="store_true", help="Measure per-pass IR edit-distance gaps across all pipeline layers")
+    p.add_argument("--traces", action="store_true", help="Compare pass & analysis execution trace shape between oracle and mali-llvm")
     p.add_argument("--json-out", default=None, help="Write structured sweep or bisect JSON report to path")
     p.add_argument("--jobs", type=int, default=4, help="Parallel worker threads for sweeps (default: 4)")
     p.add_argument("--timeout", type=int, default=20, help="Per-shader compiler timeout in seconds (default: 20)")
@@ -185,6 +188,30 @@ def main(argv: Optional[List[str]] = None) -> int:
         print("\n=== mali-valhall-opt passes ===")
         for sec, plist in vm_passes.items():
             print(f"[{sec}] ({len(plist)}): {', '.join(plist)}")
+        return 0
+
+    if args.traces:
+        if not args.shader:
+            parser.error("--traces requires <shader.spv>")
+        _, report = run_trace_shape_comparison(paths, args.shader, stage=stage, timeout_sec=args.timeout)
+        print(report)
+        return 0
+
+    if args.pass_gaps:
+        if args.spv_dir:
+            spv_files = sorted(str(p) for p in Path(args.spv_dir).rglob("*.spv"))
+        elif args.shader:
+            spv_files = [args.shader]
+        else:
+            parser.error("--pass-gaps requires <shader.spv> or --dir <dir>")
+        _, report = run_pass_gap_sweep(
+            paths,
+            spv_files,
+            jobs=args.jobs,
+            timeout_sec=args.timeout,
+            json_out=args.json_out,
+        )
+        print(report)
         return 0
 
     if args.waterfall:

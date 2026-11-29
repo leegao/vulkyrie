@@ -1441,7 +1441,7 @@ public:
         if (I->OpcodeName == "insertelement")  return scalarizeInsertElement(I, Info);
         if (I->OpcodeName == "shufflevector")  return scalarizeShuffleVector(I, Info);
         if (I->isBinaryOp())                   return scalarizeBinaryOp(I, Info);
-        if (I->isCast())                       return scalarizeCast(I, Info);
+        if (I->isCast() || I->OpcodeName == "fneg") return scalarizeCast(I, Info);
         if (I->OpcodeName == "fcmp" || I->OpcodeName == "icmp") return scalarizeCmp(I, Info);
         if (I->OpcodeName == "select")         return scalarizeSelect(I, Info);
         if (I->OpcodeName == "call")           return scalarizeDefault(I, Info);

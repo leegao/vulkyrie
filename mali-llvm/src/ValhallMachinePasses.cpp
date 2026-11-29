@@ -540,6 +540,16 @@ bool ValhallDAGToDAGISel::runOnMachineFunction(MachineFunction& MF) {
                     MI->addOperand(MachineOperand::CreateImm(-1));
                 }
                 MBB->Instrs.push_back(std::move(MI));
+            } else if (I->OpcodeName == "fneg" && I->getNumOperands() >= 1) {
+                uint32_t Dst = MF.createVirtualRegister();
+                VRegMap[I] = Dst;
+                auto MI = std::make_unique<MachineInstr>(0x380, "FADD.f32");
+                MI->addOperand(MachineOperand::CreateReg(Dst, true));
+                MachineOperand Src = lowerValueOperand(I->getOperand(0), MF, VRegMap);
+                Src.NegMod = !Src.NegMod;
+                MI->addOperand(Src);
+                MI->addOperand(MachineOperand::CreateFPImm(0.0));
+                MBB->Instrs.push_back(std::move(MI));
             } else if (I->isCast() && I->getNumOperands() >= 1) {
                 if (MF.SpirvVersion >= 0x00010600u &&
                     (I->OpcodeName == "fptrunc" || I->OpcodeName == "fpext")) {
@@ -933,6 +943,39 @@ bool ValhallDAGToDAGISel::runOnMachineFunction(MachineFunction& MF) {
                         Cur = MachineOperand::CreateReg(CurReg);
                     }
                     VRegMap[I] = CurReg;
+                } else if (Intr.find("llvm.minnum") == 0 && I->getNumOperands() >= 2 &&
+                           I->getOperand(1) && I->getOperand(1)->IsConstant &&
+                           std::abs(I->getOperand(1)->ConstFP - 1.0) < 1e-6 &&
+                           dynamic_cast<Instruction*>(I->getOperand(0)) &&
+                           dynamic_cast<Instruction*>(I->getOperand(0))->IntrinsicName.find("llvm.maxnum") == 0 &&
+                           dynamic_cast<Instruction*>(I->getOperand(0))->getNumOperands() >= 2 &&
+                           dynamic_cast<Instruction*>(I->getOperand(0))->getOperand(1) &&
+                           dynamic_cast<Instruction*>(I->getOperand(0))->getOperand(1)->IsConstant &&
+                           (std::abs(dynamic_cast<Instruction*>(I->getOperand(0))->getOperand(1)->ConstFP) < 1e-6 ||
+                            std::abs(dynamic_cast<Instruction*>(I->getOperand(0))->getOperand(1)->ConstFP + 1.0) < 1e-6)) {
+                    // Fuse minnum(maxnum(x, 0.0/-1.0), 1.0) -> FCLAMP.f32 (matching ValhallDAGToDAGISel PSEUDO_FCLAMP_0_1)
+                    auto* MaxInst = dynamic_cast<Instruction*>(I->getOperand(0));
+                    bool IsM1_1 = std::abs(MaxInst->getOperand(1)->ConstFP + 1.0) < 1e-6;
+                    if (MaxInst->getNumUses() == 1 && !MBB->Instrs.empty() && VRegMap.count(MaxInst)) {
+                        uint32_t MaxReg = VRegMap[MaxInst];
+                        for (auto it = MBB->Instrs.rbegin(); it != MBB->Instrs.rend(); ++it) {
+                            if ((*it)->Mnemonic.find("FMAX") == 0 && !(*it)->Operands.empty() &&
+                                (*it)->Operands[0].Kind == MachineOperand::MO_Register &&
+                                (*it)->Operands[0].RegNum == MaxReg) {
+                                MBB->Instrs.erase(std::next(it).base());
+                                break;
+                            }
+                        }
+                    }
+                    uint32_t Dst = MF.createVirtualRegister();
+                    VRegMap[I] = Dst;
+                    auto MI = std::make_unique<MachineInstr>(0x388, "FCLAMP.f32");
+                    MI->ClampMod = IsM1_1 ? ".clamp_m1_1" : ".clamp_0_1";
+                    MI->addOperand(MachineOperand::CreateReg(Dst, true));
+                    MI->addOperand(lowerValueOperand(MaxInst->getOperand(0), MF, VRegMap));
+                    MI->addOperand(MachineOperand::CreateFPImm(IsM1_1 ? -1.0 : 0.0));
+                    MI->addOperand(MachineOperand::CreateFPImm(1.0));
+                    MBB->Instrs.push_back(std::move(MI));
                 } else if ((Intr.find("llvm.minnum") == 0 || Intr.find("llvm.maxnum") == 0 ||
                             Intr.find("llvm.umin") == 0   || Intr.find("llvm.umax") == 0 ||
                             Intr.find("llvm.smin") == 0   || Intr.find("llvm.smax") == 0) &&

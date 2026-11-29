@@ -105,7 +105,8 @@ _BIFROST_INTRINSIC_CANON: Dict[str, str] = {
     "llvm.bifrost.2587": "llvm.bifrost.get.attribute.index",
     "llvm.bifrost.2588": "llvm.bifrost.get.buffer.of",
     "llvm.bifrost.2590": "llvm.bifrost.get.cumulative.coverage",
-    "llvm.bifrost.2598": "llvm.bifrost.get.blend.descriptor",
+    "llvm.bifrost.2598": "llvm.bifrost.get.internal.blend.descriptor",
+    "llvm.bifrost.get.blend.descriptor": "llvm.bifrost.get.internal.blend.descriptor",
     "llvm.bifrost.2610": "llvm.bifrost.get.sample.centroid.id",
     "llvm.bifrost.2651": "llvm.bifrost.ld.attr",
     "llvm.bifrost.2665": "llvm.bifrost.ld.uniform",
@@ -173,7 +174,7 @@ def _norm_llvm_const(tok: str) -> str:
 
 def _split_llvm_pass_blocks(raw_text: str) -> List[Tuple[str, str]]:
     """Split multi-pass LLVM IR stdout into (pass_name, body) chunks."""
-    header_re = re.compile(r"^===\s*\[(?:NewPM PASS|LIR2LLVM PASS|PASS):\s*([^\]]+)\].*===$")
+    header_re = re.compile(r"^===\s*\[(?:NewPM PASS|LIR2LLVM PASS|STAGE|PASS):\s*([^\]]+)\].*===$")
     chunks: List[Tuple[str, List[str]]] = []
     cur_name: Optional[str] = None
     cur_lines: List[str] = []
@@ -604,28 +605,16 @@ def parse_isa_to_canonical(raw_text: str, compiler: str) -> CanonicalProgram:
     )
     insts: List[CanonicalInst] = []
     for vi in vinsts:
-        mods: List[str] = []
-        if vi.clamp:
-            mods.append(vi.clamp)
-        if vi.slot:
-            mods.append(vi.slot)
-        if vi.wait:
-            mods.append(vi.wait)
-        if vi.end:
-            mods.append("end")
-        if vi.discard:
-            mods.append("discard")
-        if vi.skip:
-            mods.append("skip")
+        mods: List[str] = list(vi.modes) + list(vi.slots) + list(vi.flows)
         insts.append(
             CanonicalInst(
                 layer="ISA",
                 bb="bb0",
                 op=vi.op,
-                dst_type=vi.dtype,
-                operands=vi.arg_kinds,
+                dst_type=".".join(vi.types),
+                operands=tuple(vi.norm_operands),
                 modifiers=tuple(mods),
-                raw=vi.raw,
+                raw=f"{vi.raw_mnemonic} {vi.raw_operands}".strip(),
             )
         )
     return CanonicalProgram(
@@ -634,7 +623,7 @@ def parse_isa_to_canonical(raw_text: str, compiler: str) -> CanonicalProgram:
         compiler=compiler,
         blocks=1 if insts else 0,
         insts=insts,
-        raw_text=raw_text,
+        raw_text="",
     )
 
 
@@ -672,3 +661,61 @@ def format_canonical_disasm(prog: CanonicalProgram, include_attribution: bool = 
                 attr_suffix = f"   ; [{short}]"
         lines.append(f"  {idx:3d}: {inst.canonical_text()}{attr_suffix}")
     return "\n".join(lines)
+
+
+def _normalize_stage_header_name(raw_name: str) -> str:
+    low = raw_name.lower()
+    if "lir2llvm" in low or "dummymodulepass entry" in low:
+        return "lir2llvm"
+    if "dummymodulepass exit" in low or "post-newpm" in low:
+        return "DummyModulePassExit"
+    return raw_name.strip()
+
+
+def parse_all_passes_dump(
+    raw_text: str,
+    emit_mode: str,
+    compiler: str,
+    keep_keys: Optional[set] = None,
+) -> List[Tuple[str, CanonicalProgram]]:
+    """Parse pass blocks from a single-shot --emit llvm-ir or --emit isa-ir dump."""
+    def _norm(s: str) -> str:
+        return s.lower().replace("-", "").replace("_", "").replace(":", "").strip()
+
+    if emit_mode == "llvm-ir":
+        chunks = _split_llvm_pass_blocks(raw_text)
+        out: List[Tuple[str, CanonicalProgram]] = []
+        seen: set = set()
+        for raw_name, body in chunks:
+            pname = _normalize_stage_header_name(raw_name)
+            k = _norm(pname)
+            if keep_keys is not None and k not in keep_keys:
+                continue
+            if k in seen:
+                continue
+            seen.add(k)
+            prog = parse_llvm_ir_dump(body, compiler=compiler, pass_name=pname)
+            prog.raw_text = ""
+            if prog.insts:
+                out.append((pname, prog))
+        return out
+    if emit_mode == "isa-ir":
+        chunks = _split_mir_pass_blocks(raw_text)
+        out = []
+        seen = set()
+        for raw_name, body in chunks:
+            pname = raw_name.strip()
+            k = _norm(pname)
+            if keep_keys is not None and k not in keep_keys:
+                continue
+            if k in seen:
+                continue
+            seen.add(k)
+            prog = parse_mir_dump(body, compiler=compiler, pass_name=pname)
+            prog.raw_text = ""
+            if prog.insts:
+                out.append((pname, prog))
+        return out
+    prog = parse_pass_dump(raw_text, emit_mode, compiler=compiler, pass_name="FinalISA")
+    prog.raw_text = ""
+    return [("FinalISA", prog)] if prog.insts else []
