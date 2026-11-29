@@ -133,7 +133,26 @@ PreservedAnalyses SimplifyCFGPass::run(Function& F, FunctionAnalysisManager&) {
             } else if (Term->OpcodeName == "condbr" && Term->getNumOperands() >= 3) {
                 auto* TrueBB = dynamic_cast<BasicBlock*>(Term->getOperand(1));
                 auto* FalseBB = dynamic_cast<BasicBlock*>(Term->getOperand(2));
-                if (TrueBB && FalseBB && TrueBB->InstList.size() <= 2 &&
+                if (TrueBB && TrueBB == FalseBB) {
+                    for (Value* op : Term->Operands) {
+                        if (op) op->removeUser(Term);
+                    }
+                    Term->OpcodeName = "br";
+                    Term->Operands.clear();
+                    Term->addOperand(TrueBB);
+                    BB->Successors.clear();
+                    BB->Successors.push_back(TrueBB);
+                    // Deduplicate BB in TrueBB->Predecessors
+                    bool seen = false;
+                    for (auto pit = TrueBB->Predecessors.begin(); pit != TrueBB->Predecessors.end();) {
+                        if (*pit == BB) {
+                            if (seen) { pit = TrueBB->Predecessors.erase(pit); continue; }
+                            seen = true;
+                        }
+                        ++pit;
+                    }
+                    Changed = true;
+                } else if (TrueBB && FalseBB && TrueBB->InstList.size() <= 2 &&
                     !TrueBB->InstList.empty() &&
                     (TrueBB->InstList[0]->IntrinsicName == "llvm.mali.discard" ||
                      TrueBB->InstList[0]->IntrinsicName == "llvm.bifrost.2508")) {
@@ -143,6 +162,240 @@ PreservedAnalyses SimplifyCFGPass::run(Function& F, FunctionAnalysisManager&) {
                     Changed = true;
                 }
             }
+        }
+    }
+
+    // Eliminate empty forwarding blocks (containing only unconditional br -> Target)
+    bool PrunedEmpty = true;
+    while (PrunedEmpty) {
+        PrunedEmpty = false;
+        for (size_t bbi = 1; bbi < F.Blocks.size(); ++bbi) {
+            BasicBlock* BB = F.Blocks[bbi].get();
+            if (BB->InstList.size() != 1) continue;
+            Instruction* Term = BB->getTerminator();
+            if (!Term || Term->OpcodeName != "br" || Term->getNumOperands() != 1) continue;
+            auto* Target = dynamic_cast<BasicBlock*>(Term->getOperand(0));
+            if (!Target || Target == BB) continue;
+            // Abort if any PHI anywhere in F references BB
+            bool ReferencedByPhi = false;
+            for (const auto& AnyBB : F.Blocks) {
+                for (const auto& AnyI : AnyBB->InstList) {
+                    if (AnyI->OpcodeName == "phi") {
+                        for (const auto& inc : AnyI->PhiIncoming) {
+                            if (inc.first == BB) { ReferencedByPhi = true; break; }
+                        }
+                    }
+                    if (ReferencedByPhi) break;
+                }
+                if (ReferencedByPhi) break;
+            }
+            if (ReferencedByPhi) continue;
+            // Redirect ALL blocks in F that reference BB as terminator operand or successor
+            for (const auto& AnyBB : F.Blocks) {
+                BasicBlock* Pred = AnyBB.get();
+                if (Pred == BB) continue;
+                bool Touched = false;
+                if (Instruction* PTerm = Pred->getTerminator()) {
+                    for (auto& op : PTerm->Operands) {
+                        if (op == BB) { op = Target; Touched = true; }
+                    }
+                }
+                for (auto& s : Pred->Successors) {
+                    if (s == BB) { s = Target; Touched = true; }
+                }
+                if (Touched && std::find(Target->Predecessors.begin(), Target->Predecessors.end(), Pred) == Target->Predecessors.end()) {
+                    Target->Predecessors.push_back(Pred);
+                }
+            }
+            Target->Predecessors.erase(
+                std::remove(Target->Predecessors.begin(), Target->Predecessors.end(), BB),
+                Target->Predecessors.end());
+            BB->eraseInstruction(Term);
+            F.Blocks.erase(F.Blocks.begin() + static_cast<long>(bbi));
+            PrunedEmpty = true;
+            Changed = true;
+            break;
+        }
+    }
+
+    // If-conversion of small pure diamond/triangle CFG patterns into select (CSEL)
+    auto isSafeToSpeculate = [](const Instruction* I) -> bool {
+        if (!I) return false;
+        const std::string& op = I->OpcodeName;
+        if (op == "add" || op == "sub" || op == "mul" || op == "fadd" || op == "fsub" ||
+            op == "fmul" || op == "and" || op == "or" || op == "xor" || op == "shl" ||
+            op == "lshr" || op == "ashr" || op == "fcmp" || op == "icmp" || op == "select" ||
+            op == "bitcast" || op == "sitofp" || op == "uitofp" || op == "fptosi" || op == "fptoui") {
+            return true;
+        }
+        if (op == "call") {
+            const std::string& intr = I->IntrinsicName;
+            return intr.find("llvm.fma") == 0 || intr.find("llvm.mali.fneg") == 0 ||
+                   intr.find("llvm.mali.fabs") == 0 || intr.find("llvm.maxnum") == 0 ||
+                   intr.find("llvm.minnum") == 0 || intr.find("llvm.mali.fclamp") == 0;
+        }
+        return false;
+    };
+
+    auto countPhiRefsToBB = [&](BasicBlock* TargetBB, BasicBlock* ExcludeBB) -> int {
+        int refs = 0;
+        for (const auto& AnyBB : F.Blocks) {
+            if (AnyBB.get() == ExcludeBB) continue;
+            for (const auto& AnyI : AnyBB->InstList) {
+                if (AnyI->OpcodeName == "phi") {
+                    for (const auto& inc : AnyI->PhiIncoming) {
+                        if (inc.first == TargetBB) ++refs;
+                    }
+                }
+            }
+        }
+        return refs;
+    };
+
+    bool IfConverted = true;
+    while (IfConverted) {
+        IfConverted = false;
+        for (size_t bbi = 0; bbi < F.Blocks.size(); ++bbi) {
+            BasicBlock* Entry = F.Blocks[bbi].get();
+            Instruction* Term = Entry->getTerminator();
+            if (!Term || Term->OpcodeName != "condbr" || Term->getNumOperands() < 3) continue;
+            Value* Cond = Term->getOperand(0);
+            auto* TBB = dynamic_cast<BasicBlock*>(Term->getOperand(1));
+            auto* FBB = dynamic_cast<BasicBlock*>(Term->getOperand(2));
+            if (!Cond || !TBB || !FBB || TBB == Entry || FBB == Entry || TBB == FBB) continue;
+
+            // Check Triangle (Entry -> TBB -> Merge, Entry -> Merge) or Diamond (Entry -> TBB/FBB -> Merge)
+            auto checkArm = [&](BasicBlock* Arm, BasicBlock*& OutMerge) -> bool {
+                if (Arm->Predecessors.size() != 1 || Arm->Predecessors[0] != Entry) return false;
+                if (Arm->InstList.empty() || Arm->InstList.size() > 4) return false; // up to 3 pure insts + br
+                Instruction* ATerm = Arm->getTerminator();
+                if (!ATerm || ATerm->OpcodeName != "br" || ATerm->getNumOperands() != 1) return false;
+                OutMerge = dynamic_cast<BasicBlock*>(ATerm->getOperand(0));
+                if (!OutMerge || OutMerge == Arm || OutMerge == Entry) return false;
+                for (size_t k = 0; k + 1 < Arm->InstList.size(); ++k) {
+                    if (!isSafeToSpeculate(Arm->InstList[k].get())) return false;
+                }
+                return true;
+            };
+
+            BasicBlock* TMerge = nullptr;
+            BasicBlock* FMerge = nullptr;
+            bool TValid = checkArm(TBB, TMerge);
+            bool FValid = checkArm(FBB, FMerge);
+
+            bool IsDiamond = (TValid && FValid && TMerge == FMerge && TMerge->Predecessors.size() == 2);
+            bool IsTriTrue = (!IsDiamond && TValid && TMerge == FBB && FBB->Predecessors.size() == 2);
+            bool IsTriFalse = (!IsDiamond && !IsTriTrue && FValid && FMerge == TBB && TBB->Predecessors.size() == 2);
+            if (!IsDiamond && !IsTriTrue && !IsTriFalse) continue;
+
+            BasicBlock* Merge = IsDiamond ? TMerge : (IsTriTrue ? FBB : TBB);
+            if (IsDiamond && (countPhiRefsToBB(TBB, Merge) > 0 || countPhiRefsToBB(FBB, Merge) > 0)) continue;
+            if (IsTriTrue && countPhiRefsToBB(TBB, Merge) > 0) continue;
+            if (IsTriFalse && countPhiRefsToBB(FBB, Merge) > 0) continue;
+
+            // Verify every PHI in Merge has incoming values from the exact 2 incoming arms
+            bool PhisOk = true;
+            for (const auto& MI : Merge->InstList) {
+                if (MI->OpcodeName != "phi") continue;
+                Value* vT = nullptr;
+                Value* vF = nullptr;
+                for (const auto& inc : MI->PhiIncoming) {
+                    if (IsDiamond) {
+                        if (inc.first == TBB) vT = inc.second;
+                        else if (inc.first == FBB) vF = inc.second;
+                    } else if (IsTriTrue) {
+                        if (inc.first == TBB) vT = inc.second;
+                        else if (inc.first == Entry) vF = inc.second;
+                    } else {
+                        if (inc.first == Entry) vT = inc.second;
+                        else if (inc.first == FBB) vF = inc.second;
+                    }
+                }
+                if (!vT || !vF) { PhisOk = false; break; }
+            }
+            if (!PhisOk) continue;
+
+            // Hoist safe instructions from arm(s) into Entry right before Term
+            auto hoistArm = [&](BasicBlock* Arm) {
+                Instruction* ATerm = Arm->getTerminator();
+                Arm->eraseInstruction(ATerm);
+                auto insertIt = Entry->InstList.end() - 1;
+                for (auto& AI : Arm->InstList) {
+                    AI->Parent = Entry;
+                    insertIt = Entry->InstList.insert(insertIt, std::move(AI)) + 1;
+                }
+                Arm->InstList.clear();
+            };
+
+            if (IsDiamond) {
+                hoistArm(TBB);
+                hoistArm(FBB);
+            } else if (IsTriTrue) {
+                hoistArm(TBB);
+            } else {
+                hoistArm(FBB);
+            }
+
+            // Rewrite PHIs in Merge into select(Cond, vT, vF)
+            for (auto& MI : Merge->InstList) {
+                if (MI->OpcodeName != "phi") continue;
+                Value* vT = nullptr;
+                Value* vF = nullptr;
+                for (const auto& inc : MI->PhiIncoming) {
+                    if (IsDiamond) {
+                        if (inc.first == TBB) vT = inc.second;
+                        else if (inc.first == FBB) vF = inc.second;
+                    } else if (IsTriTrue) {
+                        if (inc.first == TBB) vT = inc.second;
+                        else if (inc.first == Entry) vF = inc.second;
+                    } else {
+                        if (inc.first == Entry) vT = inc.second;
+                        else if (inc.first == FBB) vF = inc.second;
+                    }
+                }
+                for (Value* oldOp : MI->Operands) {
+                    if (oldOp) oldOp->removeUser(MI.get());
+                }
+                MI->Operands.clear();
+                MI->PhiIncoming.clear();
+                MI->OpcodeName = "select";
+                MI->addOperand(Cond);
+                MI->addOperand(vT);
+                MI->addOperand(vF);
+            }
+
+            // Rewrite Entry's condbr to unconditional br Merge
+            for (Value* oldOp : Term->Operands) {
+                if (oldOp) oldOp->removeUser(Term);
+            }
+            Term->OpcodeName = "br";
+            Term->Operands.clear();
+            Term->addOperand(Merge);
+            Entry->Successors.clear();
+            Entry->Successors.push_back(Merge);
+            Merge->Predecessors.clear();
+            Merge->Predecessors.push_back(Entry);
+
+            // Erase dead arm block(s)
+            auto eraseBB = [&](BasicBlock* Dead) {
+                for (auto it = F.Blocks.begin(); it != F.Blocks.end(); ++it) {
+                    if (it->get() == Dead) {
+                        F.Blocks.erase(it);
+                        break;
+                    }
+                }
+            };
+            if (IsDiamond) {
+                eraseBB(TBB);
+                eraseBB(FBB);
+            } else if (IsTriTrue) {
+                eraseBB(TBB);
+            } else {
+                eraseBB(FBB);
+            }
+            IfConverted = true;
+            Changed = true;
+            break;
         }
     }
 

@@ -4114,6 +4114,10 @@ static void populateLLVMModuleFromLIR(const cmpbe_shader_context* ctx, mali::Mod
         BasicBlock* BB = F->Blocks[bbi].get();
 
         std::unordered_map<uint32_t, Instruction*> RtBlendInBB;
+        std::unordered_map<uint32_t, Instruction*> OutAttrInBB;
+        std::unordered_map<uint64_t, Value*> InAttrInBB;
+        std::unordered_map<std::string, Value*> InVarInBB;
+        std::unordered_map<uint64_t, Instruction*> InUni128InBB;
         for (const auto& N : LBB.nodes) {
             if (N.erased) continue;
             Type* ResTy = resolveLLVMNodeType(Ctx, N);
@@ -4165,6 +4169,14 @@ static void populateLLVMModuleFromLIR(const cmpbe_shader_context* ctx, mali::Mod
                 break;
             }
             case cmpbe_op::LD_ATTR: {
+                uint64_t AttrKey = (static_cast<uint64_t>(N.sym_id) << 32) | (N.byte_offset / 16u);
+                if (ResTy->getScalarType()->isFloatingPointTy()) {
+                    auto AttrIt = InAttrInBB.find(AttrKey);
+                    if (AttrIt != InAttrInBB.end()) {
+                        NodeToVal[N.id] = AttrIt->second;
+                        break;
+                    }
+                }
                 if (!SymHandleVal.count(N.sym_id)) {
                     auto SH = std::make_unique<Instruction>("call", "sym_inp_" + std::to_string(N.sym_id), I32);
                     SH->IntrinsicName = "llvm.bifrost.2587";
@@ -4177,10 +4189,23 @@ static void populateLLVMModuleFromLIR(const cmpbe_shader_context* ctx, mali::Mod
                                        : (ResTy->isVectorTy() ? "llvm.bifrost.2662.v4i32" : "llvm.bifrost.2662.i32");
                 I->ByteOffset = N.byte_offset;
                 I->addOperand(SymHandleVal[N.sym_id]);
-                NodeToVal[N.id] = BB->appendInst(std::move(I));
+                Value* LoadedVal = BB->appendInst(std::move(I));
+                NodeToVal[N.id] = LoadedVal;
+                if (ResTy->getScalarType()->isFloatingPointTy()) {
+                    InAttrInBB[AttrKey] = LoadedVal;
+                }
                 break;
             }
             case cmpbe_op::LD_VAR_INTERP: {
+                std::string VarKey;
+                if (N.args.empty()) {
+                    VarKey = std::to_string(N.sym_id) + ":" + std::to_string(N.byte_offset / 16u) + ":" + N.sub_pred;
+                    auto VarIt = InVarInBB.find(VarKey);
+                    if (VarIt != InVarInBB.end()) {
+                        NodeToVal[N.id] = VarIt->second;
+                        break;
+                    }
+                }
                 if (!SymHandleVal.count(N.sym_id)) {
                     auto SH = std::make_unique<Instruction>("call", "sym_inp_" + std::to_string(N.sym_id), I32);
                     SH->IntrinsicName = "llvm.bifrost.2587";
@@ -4207,10 +4232,23 @@ static void populateLLVMModuleFromLIR(const cmpbe_shader_context* ctx, mali::Mod
                 I->addOperand(FragBarycentric);
                 I->addOperand(SymHandleVal[N.sym_id]);
                 for (uint32_t A : N.args) I->addOperand(getValOrDefault(A, I32));
-                NodeToVal[N.id] = BB->appendInst(std::move(I));
+                Value* VarVal = BB->appendInst(std::move(I));
+                NodeToVal[N.id] = VarVal;
+                if (!VarKey.empty()) {
+                    InVarInBB[VarKey] = VarVal;
+                }
                 break;
             }
             case cmpbe_op::LD_UNIFORM: {
+                uint64_t UniKey = (static_cast<uint64_t>(N.sym_id) << 32) | (N.byte_offset / 16u);
+                if (N.byte_offset >= 512 && N.args.empty()) {
+                    auto UIt = InUni128InBB.find(UniKey);
+                    if (UIt != InUni128InBB.end()) {
+                        UIt->second->IntrinsicName = "llvm.bifrost.2665.v4f32";
+                        NodeToVal[N.id] = UIt->second;
+                        break;
+                    }
+                }
                 if (!SymHandleVal.count(N.sym_id)) {
                     auto SH = std::make_unique<Instruction>("call", "sym_uni_" + std::to_string(N.sym_id), I32);
                     SH->IntrinsicName = "llvm.bifrost.2588";
@@ -4234,7 +4272,11 @@ static void populateLLVMModuleFromLIR(const cmpbe_shader_context* ctx, mali::Mod
                     I->addOperand(F->getOrCreateConstInt(N.byte_offset, I32));
                 }
                 I->addOperand(F->getOrCreateConstInt(4, I32));
-                NodeToVal[N.id] = BB->appendInst(std::move(I));
+                Instruction* UniInst = BB->appendInst(std::move(I));
+                NodeToVal[N.id] = UniInst;
+                if (N.byte_offset >= 512 && N.args.empty()) {
+                    InUni128InBB[UniKey] = UniInst;
+                }
                 break;
             }
             case cmpbe_op::LEA_BUF: {
@@ -4609,6 +4651,16 @@ static void populateLLVMModuleFromLIR(const cmpbe_shader_context* ctx, mali::Mod
                 break;
             }
             case cmpbe_op::ST_ATTR: {
+                if (N.byte_offset > 0 && ctx->stage == ShaderStage::Vertex) {
+                    uint32_t OutSlot = N.byte_offset / 16u;
+                    auto OutIt = OutAttrInBB.find(OutSlot);
+                    if (OutIt != OutAttrInBB.end()) {
+                        if (!N.args.empty()) {
+                            OutIt->second->addOperand(getValOrDefault(N.args[0]));
+                        }
+                        break;
+                    }
+                }
                 auto I = std::make_unique<Instruction>("call", "", VoidT);
                 I->IntrinsicName = (N.byte_offset == 0) ? "llvm.bifrost.2827.v4f32" : "llvm.bifrost.2826.v4f32";
                 if (!N.sub_pred.empty()) I->setMetadataTag("valhall.st_mode", N.sub_pred);
@@ -4634,7 +4686,10 @@ static void populateLLVMModuleFromLIR(const cmpbe_shader_context* ctx, mali::Mod
                         I->setMetadataTag("mali.pos.zw", ZwMode);
                     }
                 }
-                BB->appendInst(std::move(I));
+                Instruction* EmittedSt = BB->appendInst(std::move(I));
+                if (N.byte_offset > 0 && ctx->stage == ShaderStage::Vertex) {
+                    OutAttrInBB[N.byte_offset / 16u] = EmittedSt;
+                }
                 break;
             }
             case cmpbe_op::ST_TILE: {

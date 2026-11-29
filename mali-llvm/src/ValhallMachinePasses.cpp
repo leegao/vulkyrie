@@ -303,6 +303,7 @@ bool ValhallDAGToDAGISel::runOnMachineFunction(MachineFunction& MF) {
             }
         }
 
+        std::unordered_map<uint32_t, uint32_t> RcpCacheInBB;
         for (auto& UP : BB->InstList) {
             Instruction* I = UP.get();
 
@@ -419,25 +420,46 @@ bool ValhallDAGToDAGISel::runOnMachineFunction(MachineFunction& MF) {
                     VRegMap[I] = FlushedReg;
                 }
             } else if (I->OpcodeName == "fdiv" && I->getNumOperands() >= 2) {
-                bool IsRecipOne = (I->getOperand(0) && I->getOperand(0)->IsConstant &&
-                                   std::abs(I->getOperand(0)->ConstFP - 1.0) < 1e-9);
-                uint32_t RcpReg = MF.createVirtualRegister();
-                auto RcpMI = std::make_unique<MachineInstr>(0x3E0, "FRCP.f32");
-                RcpMI->addOperand(MachineOperand::CreateReg(RcpReg, true));
-                RcpMI->addOperand(lowerValueOperand(I->getOperand(1), MF, VRegMap));
-                MBB->Instrs.push_back(std::move(RcpMI));
-
-                uint32_t Dst = RcpReg;
-                if (IsRecipOne) {
-                    VRegMap[I] = RcpReg;
-                } else {
+                Value* Num = I->getOperand(0);
+                Value* Den = I->getOperand(1);
+                bool IsConstDen = (Den && Den->IsConstant && std::abs(Den->ConstFP) > 1e-30);
+                uint32_t Dst = 0;
+                if (IsConstDen) {
                     Dst = MF.createVirtualRegister();
                     VRegMap[I] = Dst;
                     auto MulMI = std::make_unique<MachineInstr>(0x394, "FMUL.f32");
                     MulMI->addOperand(MachineOperand::CreateReg(Dst, true));
-                    MulMI->addOperand(lowerValueOperand(I->getOperand(0), MF, VRegMap));
-                    MulMI->addOperand(MachineOperand::CreateReg(RcpReg));
+                    MulMI->addOperand(lowerValueOperand(Num, MF, VRegMap));
+                    MulMI->addOperand(MachineOperand::CreateFPImm(1.0 / Den->ConstFP));
                     MBB->Instrs.push_back(std::move(MulMI));
+                } else {
+                    bool IsRecipOne = (Num && Num->IsConstant && std::abs(Num->ConstFP - 1.0) < 1e-9);
+                    MachineOperand DenOp = lowerValueOperand(Den, MF, VRegMap);
+                    uint32_t RcpReg = 0;
+                    if (DenOp.Kind == MachineOperand::MO_Register && RcpCacheInBB.count(DenOp.RegNum)) {
+                        RcpReg = RcpCacheInBB[DenOp.RegNum];
+                    } else {
+                        RcpReg = MF.createVirtualRegister();
+                        auto RcpMI = std::make_unique<MachineInstr>(0x3E0, "FRCP.f32");
+                        RcpMI->addOperand(MachineOperand::CreateReg(RcpReg, true));
+                        RcpMI->addOperand(DenOp);
+                        MBB->Instrs.push_back(std::move(RcpMI));
+                        if (DenOp.Kind == MachineOperand::MO_Register) {
+                            RcpCacheInBB[DenOp.RegNum] = RcpReg;
+                        }
+                    }
+                    Dst = RcpReg;
+                    if (IsRecipOne) {
+                        VRegMap[I] = RcpReg;
+                    } else {
+                        Dst = MF.createVirtualRegister();
+                        VRegMap[I] = Dst;
+                        auto MulMI = std::make_unique<MachineInstr>(0x394, "FMUL.f32");
+                        MulMI->addOperand(MachineOperand::CreateReg(Dst, true));
+                        MulMI->addOperand(lowerValueOperand(Num, MF, VRegMap));
+                        MulMI->addOperand(MachineOperand::CreateReg(RcpReg));
+                        MBB->Instrs.push_back(std::move(MulMI));
+                    }
                 }
                 if (MF.DenormFTZ32 && MF.SpirvVersion >= 0x00010600u && !IsV2F16 && !IsHalfScalar) {
                     uint32_t FlushedReg = MF.createVirtualRegister();
@@ -787,7 +809,7 @@ bool ValhallDAGToDAGISel::runOnMachineFunction(MachineFunction& MF) {
                 } else if (Intr == "llvm.mali.ldexp.f32" && I->getNumOperands() >= 2) {
                     uint32_t Dst = MF.createVirtualRegister();
                     VRegMap[I] = Dst;
-                    auto MI = std::make_unique<MachineInstr>(0x3EE, "LDEXP.f32");
+                    auto MI = std::make_unique<MachineInstr>(0x3EE, "FMA_RSCALE.f32");
                     MI->addOperand(MachineOperand::CreateReg(Dst, true));
                     MI->addOperand(lowerValueOperand(I->getOperand(0), MF, VRegMap));
                     MI->addOperand(lowerValueOperand(I->getOperand(1), MF, VRegMap));
@@ -805,8 +827,8 @@ bool ValhallDAGToDAGISel::runOnMachineFunction(MachineFunction& MF) {
                     if (I->getNumOperands() >= 2) {
                         MachineOperand XOp = lowerValueOperand(I->getOperand(1), MF, VRegMap);
                         uint32_t assist = emitAt(0x3EC, "FATAN_ASSIST.f32", {YOp, XOp});
-                        uint32_t sy     = emitAt(0x3EE, "LDEXP.f32", {YOp, MachineOperand::CreateReg(assist)});
-                        uint32_t sx     = emitAt(0x3EE, "LDEXP.f32", {XOp, MachineOperand::CreateReg(assist)});
+                        uint32_t sy     = emitAt(0x3EE, "FMA_RSCALE.f32", {YOp, MachineOperand::CreateReg(assist)});
+                        uint32_t sx     = emitAt(0x3EE, "FMA_RSCALE.f32", {XOp, MachineOperand::CreateReg(assist)});
                         uint32_t den    = emitAt(0x3A2, "FMA.f32", {MachineOperand::CreateReg(sy), MachineOperand::CreateReg(assist), MachineOperand::CreateReg(sx)});
                         uint32_t rcp    = emitAt(0x3E0, "FRCP.f32", {MachineOperand::CreateReg(den)});
                         uint32_t num    = emitAt(0x3A2, "FMA.f32", {MachineOperand::CreateReg(assist), MachineOperand::CreateReg(sx), MachineOperand::CreateReg(sy)});
@@ -1036,7 +1058,7 @@ bool ValhallDAGToDAGISel::runOnMachineFunction(MachineFunction& MF) {
                         MBB->Instrs.push_back(std::move(MI));
                         return r;
                     };
-                    uint32_t rScaled = emitStep(0x3EE, "LDEXP.f32",  {Src, MachineOperand::CreateImm(24)});
+                    uint32_t rScaled = emitStep(0x3EE, "FMA_RSCALE.f32",  {Src, MachineOperand::CreateImm(24)});
                     uint32_t rFixed  = emitStep(0x3D0, "F32_TO_S32", {MachineOperand::CreateReg(rScaled)});
                     uint32_t Dst     = emitStep(0x3E2, "FEXP.f32",   {MachineOperand::CreateReg(rFixed), Src});
                     VRegMap[I] = Dst;
@@ -1109,6 +1131,12 @@ bool ValhallDAGToDAGISel::runOnMachineFunction(MachineFunction& MF) {
                     }
                     if (MF.SpirvVersion >= 0x00010600u &&
                         (F->StageKind == "vertex" || (F->StageKind == "fragment" && HasNoPkaYet && I->ByteOffset == 32))) {
+                        auto MI = std::make_unique<MachineInstr>(0x66A, "LD_PKA.i32.unsigned");
+                        MI->IsMessagePassing = true;
+                        MI->addOperand(MachineOperand::CreateReg(Dst, true));
+                        MI->addOperand(MachineOperand::CreateFAU(0, I->ByteOffset));
+                        MBB->Instrs.push_back(std::move(MI));
+                    } else if (I->ByteOffset >= 512) {
                         auto MI = std::make_unique<MachineInstr>(0x66A, "LD_PKA.i32.unsigned");
                         MI->IsMessagePassing = true;
                         MI->addOperand(MachineOperand::CreateReg(Dst, true));
@@ -1474,7 +1502,7 @@ bool ValhallDAGToDAGISel::runOnMachineFunction(MachineFunction& MF) {
                                 MBB->Instrs.push_back(std::move(Cmp));
                             }
                         }
-                        auto MI = std::make_unique<MachineInstr>(0x670, IsPos ? "ST_CVT.v4.f32" : "ST_VAR.v4.f32");
+                        auto MI = std::make_unique<MachineInstr>(0x670, IsPos ? "ST_CVT.v4.f32" : "ST_CVT.v4.f32.estream");
                         MI->IsMessagePassing = true;
                         if (IsPos) {
                             if (MDNode* ZwMD = I->getMetadata("mali.pos.zw")) {
@@ -1484,6 +1512,9 @@ bool ValhallDAGToDAGISel::runOnMachineFunction(MachineFunction& MF) {
                         if (I->getNumOperands() >= 1) MI->addOperand(lowerValueOperand(I->getOperand(0), MF, VRegMap));
                         MI->addOperand(MachineOperand::CreateReg(60));
                         MI->addOperand(MachineOperand::CreateImm(I->ByteOffset));
+                        for (size_t laneIdx = 1; laneIdx < I->getNumOperands(); ++laneIdx) {
+                            MI->addOperand(lowerValueOperand(I->getOperand(laneIdx), MF, VRegMap));
+                        }
                         MBB->Instrs.push_back(std::move(MI));
                     }
                 } else if (Intr.find("llvm.bifrost.2767") == 0 && I->getMetadata("valhall.img_mode") != nullptr) {
@@ -1701,8 +1732,20 @@ bool ValhallDAGToDAGISel::runOnMachineFunction(MachineFunction& MF) {
                 } else if (F->StageKind == "compute" && MF.SpirvVersion >= 0x00010600u && F->Blocks.size() == 3) {
                     auto NopEnd = std::make_unique<MachineInstr>(0x000, "NOP.end");
                     MBB->Instrs.push_back(std::move(NopEnd));
-                } else if (F->StageKind == "vertex" && MF.SpirvVersion >= 0x00010600u) {
-                    // Epilogue handled by ValhallExpandViewportTransform (.end on final ST_CVT/STORE)
+                } else if (F->StageKind == "vertex") {
+                    bool HasStCvt = false;
+                    for (const auto& ExMI : MBB->Instrs) {
+                        if (ExMI && ExMI->Mnemonic.find("ST_CVT") == 0) {
+                            HasStCvt = true;
+                            break;
+                        }
+                    }
+                    if (!HasStCvt && (MBB->Instrs.empty() || MBB->Instrs.back()->Mnemonic.find(".end") == std::string::npos)) {
+                        auto MI = std::make_unique<MachineInstr>(0x09F, "BRANCHZI.eq.reconverge");
+                        MI->addOperand(MachineOperand::CreateReg(62));
+                        MI->addOperand(MachineOperand::CreateImm(0));
+                        MBB->Instrs.push_back(std::move(MI));
+                    }
                 } else if (MBB->Instrs.empty() || MBB->Instrs.back()->Mnemonic.find(".end") == std::string::npos) {
                     auto MI = std::make_unique<MachineInstr>(0x09F, "BRANCHZI.eq.reconverge");
                     MI->addOperand(MachineOperand::CreateReg(62));
@@ -1800,13 +1843,22 @@ bool ValhallTexCombine::runOnMachineFunction(MachineFunction& MF) {
 //   - Sinks non-discard-critical FMAs after ATEST when DISCARD + ATEST are present
 // ----------------------------------------------------------------------------
 bool ValhallMachineOptimizeNode::optimizeInstruction(MachineInstr& MI) {
-    if (MI.Mnemonic == "FADD.f32" && MI.Operands.size() == 3 &&
-        MI.Operands[2].Kind == MachineOperand::MO_FPImmediate &&
-        std::abs(MI.Operands[2].FPImmVal) < 1e-9 && !MI.Operands[1].AbsMod && !MI.Operands[1].NegMod) {
-        MI.Mnemonic = "MOV.i32";
-        MI.Opcode = 0x122;
-        MI.Operands.pop_back();
-        return true;
+    if (MI.Mnemonic == "FADD.f32" && MI.Operands.size() == 3 && MI.ClampMod.empty()) {
+        if (MI.Operands[2].Kind == MachineOperand::MO_FPImmediate &&
+            std::abs(MI.Operands[2].FPImmVal) < 1e-9 && !MI.Operands[1].AbsMod && !MI.Operands[1].NegMod) {
+            MI.Mnemonic = "MOV.i32";
+            MI.Opcode = 0x122;
+            MI.Operands.pop_back();
+            return true;
+        }
+        if (MI.Operands[1].Kind == MachineOperand::MO_FPImmediate &&
+            std::abs(MI.Operands[1].FPImmVal) < 1e-9 && !MI.Operands[2].AbsMod && !MI.Operands[2].NegMod) {
+            MI.Mnemonic = "MOV.i32";
+            MI.Opcode = 0x122;
+            MI.Operands[1] = MI.Operands[2];
+            MI.Operands.pop_back();
+            return true;
+        }
     }
     if (MI.Mnemonic == "FMUL.f32" && MI.Operands.size() == 3) {
         MI.Mnemonic = "FMA.f32";
@@ -1827,26 +1879,99 @@ bool ValhallMachineOptimizeNode::optimizeInstruction(MachineInstr& MI) {
     return false;
 }
 
+static bool isPropagatableInlineImm(const MachineOperand& MO) {
+    if (MO.Kind == MachineOperand::MO_Immediate) {
+        return MO.ImmVal == 0 || MO.ImmVal == 1 || MO.ImmVal == -1;
+    }
+    if (MO.Kind == MachineOperand::MO_FPImmediate) {
+        double v = MO.FPImmVal;
+        return std::abs(v) < 1e-9 || std::abs(v - 1.0) < 1e-9 || std::abs(v + 1.0) < 1e-9 ||
+               std::abs(v - 0.5) < 1e-9 || std::abs(v + 0.5) < 1e-9 ||
+               std::abs(v - 2.0) < 1e-9 || std::abs(v + 2.0) < 1e-9;
+    }
+    return false;
+}
+
+static bool acceptsInlineImmOperand(const std::string& Mnem) {
+    return Mnem.find("FMA") == 0 || Mnem.find("FADD") == 0 || Mnem.find("FMUL") == 0 ||
+           Mnem.find("IADD") == 0 || Mnem.find("ISUB") == 0 || Mnem.find("CSEL") == 0 ||
+           Mnem.find("FCMP") == 0 || Mnem.find("ICMP") == 0 || Mnem.find("FMIN") == 0 ||
+           Mnem.find("FMAX") == 0 || Mnem.find("LSHIFT") == 0 || Mnem.find("RSHIFT") == 0;
+}
+
 bool ValhallMachineOptimizeNode::runOnMachineFunction(MachineFunction& MF) {
     bool Changed = false;
+
+    std::unordered_map<uint32_t, uint32_t> DefCount;
     for (auto& MBB : MF.Blocks) {
-        std::unordered_map<uint32_t, MachineOperand> SubregCopyMap;
+        for (auto& MI : MBB->Instrs) {
+            if (!MI->Operands.empty() && MI->Operands[0].Kind == MachineOperand::MO_Register) {
+                DefCount[MI->Operands[0].RegNum]++;
+            }
+        }
+    }
+
+    // Function-wide SSA copy & inline-immediate map for single-def virtual registers
+    std::unordered_map<uint32_t, MachineOperand> GlobalCopyMap;
+    for (auto& MBB : MF.Blocks) {
+        for (auto& MI : MBB->Instrs) {
+            if (MI->Mnemonic == "MOV.i32" && MI->Operands.size() == 2 &&
+                MI->Operands[0].Kind == MachineOperand::MO_Register &&
+                MI->Operands[0].RegNum >= 100 && DefCount[MI->Operands[0].RegNum] == 1) {
+                const auto& Rhs = MI->Operands[1];
+                if (Rhs.Kind == MachineOperand::MO_Register && Rhs.RegNum >= 100 &&
+                    DefCount[Rhs.RegNum] <= 1 && Rhs.RegNum != MI->Operands[0].RegNum) {
+                    GlobalCopyMap[MI->Operands[0].RegNum] = Rhs;
+                } else if (isPropagatableInlineImm(Rhs)) {
+                    GlobalCopyMap[MI->Operands[0].RegNum] = Rhs;
+                }
+            }
+        }
+    }
+
+    for (auto& MBB : MF.Blocks) {
+        std::unordered_map<uint32_t, MachineOperand> LocalCopyMap;
         for (auto& MI : MBB->Instrs) {
             if (MI->Mnemonic == "MOV.i32" && MI->Operands.size() == 2 &&
                 MI->Operands[0].Kind == MachineOperand::MO_Register &&
                 MI->Operands[1].Kind == MachineOperand::MO_Register) {
-                SubregCopyMap[MI->Operands[0].RegNum] = MI->Operands[1];
+                LocalCopyMap[MI->Operands[0].RegNum] = MI->Operands[1];
             } else {
                 for (size_t k = 1; k < MI->Operands.size(); ++k) {
-                    if (MI->Operands[k].Kind == MachineOperand::MO_Register) {
-                        auto it = SubregCopyMap.find(MI->Operands[k].RegNum);
-                        if (it != SubregCopyMap.end()) {
-                            MachineOperand Repl = it->second;
-                            Repl.NegMod = MI->Operands[k].NegMod;
-                            Repl.AbsMod = MI->Operands[k].AbsMod;
-                            MI->Operands[k] = Repl;
-                            Changed = true;
+                    if (MI->Operands[k].Kind != MachineOperand::MO_Register) continue;
+                    uint32_t CurReg = MI->Operands[k].RegNum;
+                    auto LIt = LocalCopyMap.find(CurReg);
+                    if (LIt != LocalCopyMap.end()) {
+                        MachineOperand Repl = LIt->second;
+                        Repl.NegMod = MI->Operands[k].NegMod;
+                        Repl.AbsMod = MI->Operands[k].AbsMod;
+                        MI->Operands[k] = Repl;
+                        Changed = true;
+                        continue;
+                    }
+                    auto GIt = GlobalCopyMap.find(CurReg);
+                    int Hops = 0;
+                    MachineOperand Best = MI->Operands[k];
+                    bool Found = false;
+                    while (GIt != GlobalCopyMap.end() && Hops < 8) {
+                        if (GIt->second.Kind == MachineOperand::MO_Register) {
+                            Best = GIt->second;
+                            Found = true;
+                            GIt = GlobalCopyMap.find(Best.RegNum);
+                        } else if (acceptsInlineImmOperand(MI->Mnemonic)) {
+                            Best = GIt->second;
+                            Found = true;
+                            break;
+                        } else {
+                            break;
                         }
+                        ++Hops;
+                    }
+                    if (Found) {
+                        Best.NegMod = MI->Operands[k].NegMod;
+                        Best.AbsMod = MI->Operands[k].AbsMod;
+                        MI->Operands[k] = Best;
+                        Changed = true;
                     }
                 }
             }
@@ -1872,19 +1997,22 @@ bool ValhallAllocateFAU::runOnMachineFunction(MachineFunction& MF) {
                 VRegToFAU[MI->Operands[0].RegNum] = MI->Operands[1];
                 MF.AllocatedFAUSlots = std::max(MF.AllocatedFAUSlots, MI->Operands[1].FAUSlot + 1);
             } else {
-                bool HasFAUInInst = false;
+                int UsedFAUSlot = -1;
                 for (size_t k = 1; k < MI->Operands.size(); ++k) {
-                    if (MI->Operands[k].Kind == MachineOperand::MO_FAU) HasFAUInInst = true;
+                    if (MI->Operands[k].Kind == MachineOperand::MO_FAU) {
+                        UsedFAUSlot = static_cast<int>(MI->Operands[k].FAUSlot);
+                    }
                 }
                 for (size_t k = 1; k < MI->Operands.size(); ++k) {
-                    if (!HasFAUInInst && MI->Operands[k].Kind == MachineOperand::MO_Register) {
+                    if (MI->Operands[k].Kind == MachineOperand::MO_Register) {
                         auto It = VRegToFAU.find(MI->Operands[k].RegNum);
-                        if (It != VRegToFAU.end() && It->second.FAUSlot < 64) {
+                        if (It != VRegToFAU.end() && It->second.FAUSlot < 64 &&
+                            (UsedFAUSlot == -1 || UsedFAUSlot == static_cast<int>(It->second.FAUSlot))) {
                             MachineOperand FAUOp = It->second;
                             FAUOp.NegMod = MI->Operands[k].NegMod;
                             FAUOp.AbsMod = MI->Operands[k].AbsMod;
                             MI->Operands[k] = FAUOp;
-                            HasFAUInInst = true;
+                            UsedFAUSlot = static_cast<int>(FAUOp.FAUSlot);
                             Changed = true;
                         }
                     }
@@ -1900,9 +2028,137 @@ bool ValhallConstCSE::runOnMachineFunction(MachineFunction& MF) {
     return false;
 }
 
+static int preRaSchedTier(const MachineInstr* MI) {
+    const std::string& m = MI->Mnemonic;
+    if (m.find("LD_VAR_SPECIAL") == 0 || m.find("LD_PKA") == 0 ||
+        m.find("LEA_ATTR_IMM") == 0 || m.find("LD_ATTR_IMM") == 0 ||
+        m.find("LD_VAR_IMM") == 0 || m.find("LD_VAR_FLAT_IMM") == 0) {
+        return 0;
+    }
+    if (m.find("TEX_") == 0 || m.find("VAR_TEX") == 0) return 1;
+    if (m.find("ST_CVT") == 0 || m.find("STORE") == 0 || m.find("BLEND") == 0 ||
+        m.find("BRANCH") == 0 || m.find("B.") == 0 || m.find("DISCARD") == 0 ||
+        m.find("ATEST") == 0 || m.find("BARRIER") == 0) {
+        return 3;
+    }
+    return 2;
+}
+
+static bool isPreRaSchedBarrier(const MachineInstr* MI) {
+    const std::string& m = MI->Mnemonic;
+    return m.find("BRANCH") == 0 || m.find("B.") == 0 || m.find("BLEND") == 0 ||
+           m.find("DISCARD") == 0 || m.find("ATEST") == 0 || m.find("BARRIER") == 0 ||
+           m.find("ST_CVT") == 0 || m.find("STORE") == 0 || m.find("ATOM") == 0 ||
+           m.find("CLPER") == 0 || m.find("NOP") == 0;
+}
+
 bool ValhallOptimizeRegSequence::runOnMachineFunction(MachineFunction& MF) {
-    (void)MF;
-    return false;
+    if (!MF.getFunction() || MF.getFunction()->StageKind == "compute") return false;
+    bool Changed = false;
+    for (auto& MBB : MF.Blocks) {
+        const size_t N = MBB->Instrs.size();
+        if (N < 30) continue;
+
+        std::vector<std::vector<size_t>> Succ(N);
+        std::vector<int> InDeg(N, 0);
+        auto addEdge = [&](size_t u, size_t v) {
+            if (u < v) {
+                Succ[u].push_back(v);
+                InDeg[v]++;
+            }
+        };
+
+        std::unordered_map<uint32_t, size_t> LastDef;
+        std::unordered_map<uint32_t, std::vector<size_t>> LastUses;
+        size_t LastBarrier = SIZE_MAX;
+
+        auto isStoreLike = [](const MachineInstr* MI) {
+            return MI->Mnemonic.find("ST_CVT") == 0 || MI->Mnemonic.find("STORE") == 0 ||
+                   MI->Mnemonic.find("BLEND") == 0 || MI->Mnemonic.find("BRANCH") == 0 ||
+                   MI->Mnemonic.find("DISCARD") == 0;
+        };
+
+        for (size_t i = 0; i < N; ++i) {
+            MachineInstr* MI = MBB->Instrs[i].get();
+            if (LastBarrier != SIZE_MAX) addEdge(LastBarrier, i);
+            if (isPreRaSchedBarrier(MI)) {
+                for (size_t prev = (LastBarrier == SIZE_MAX ? 0 : LastBarrier + 1); prev < i; ++prev) {
+                    addEdge(prev, i);
+                }
+                LastBarrier = i;
+                LastDef.clear();
+                LastUses.clear();
+                continue;
+            }
+            bool storeLike = isStoreLike(MI);
+            size_t useStart = storeLike ? 0 : 1;
+            for (size_t k = useStart; k < MI->Operands.size(); ++k) {
+                if (MI->Operands[k].Kind == MachineOperand::MO_Register) {
+                    uint32_t r = MI->Operands[k].RegNum;
+                    auto it = LastDef.find(r);
+                    if (it != LastDef.end()) addEdge(it->second, i);
+                }
+            }
+            if (!storeLike && !MI->Operands.empty() && MI->Operands[0].Kind == MachineOperand::MO_Register) {
+                uint32_t d = MI->Operands[0].RegNum;
+                auto itD = LastDef.find(d);
+                if (itD != LastDef.end()) addEdge(itD->second, i);
+                auto itU = LastUses.find(d);
+                if (itU != LastUses.end()) {
+                    for (size_t uIdx : itU->second) addEdge(uIdx, i);
+                    itU->second.clear();
+                }
+                LastDef[d] = i;
+            }
+            for (size_t k = useStart; k < MI->Operands.size(); ++k) {
+                if (MI->Operands[k].Kind == MachineOperand::MO_Register) {
+                    LastUses[MI->Operands[k].RegNum].push_back(i);
+                }
+            }
+        }
+
+        std::vector<size_t> Ready;
+        for (size_t i = 0; i < N; ++i) {
+            if (InDeg[i] == 0) Ready.push_back(i);
+        }
+        std::vector<size_t> Order;
+        Order.reserve(N);
+        while (!Ready.empty()) {
+            size_t bestPos = 0;
+            int bestTier = preRaSchedTier(MBB->Instrs[Ready[0]].get());
+            size_t bestIdx = Ready[0];
+            for (size_t p = 1; p < Ready.size(); ++p) {
+                size_t cand = Ready[p];
+                int t = preRaSchedTier(MBB->Instrs[cand].get());
+                if (t < bestTier || (t == bestTier && cand < bestIdx)) {
+                    bestTier = t;
+                    bestIdx = cand;
+                    bestPos = p;
+                }
+            }
+            size_t cur = Ready[bestPos];
+            Ready[bestPos] = Ready.back();
+            Ready.pop_back();
+            Order.push_back(cur);
+            for (size_t nxt : Succ[cur]) {
+                if (--InDeg[nxt] == 0) Ready.push_back(nxt);
+            }
+        }
+        if (Order.size() == N) {
+            bool Reordered = false;
+            for (size_t i = 0; i < N; ++i) {
+                if (Order[i] != i) { Reordered = true; break; }
+            }
+            if (Reordered) {
+                std::vector<std::unique_ptr<MachineInstr>> NewInstrs;
+                NewInstrs.reserve(N);
+                for (size_t idx : Order) NewInstrs.push_back(std::move(MBB->Instrs[idx]));
+                MBB->Instrs = std::move(NewInstrs);
+                Changed = true;
+            }
+        }
+    }
+    return Changed;
 }
 
 // ----------------------------------------------------------------------------
@@ -1969,8 +2225,8 @@ bool ValhallGlobalOutputModifiers::runOnMachineFunction(MachineFunction& MF) {
 // ----------------------------------------------------------------------------
 bool ValhallGlobalInputModifiers::runOnMachineFunction(MachineFunction& MF) {
     bool Changed = false;
+    std::unordered_map<uint32_t, MachineOperand> ModDefMap;
     for (auto& MBB : MF.Blocks) {
-        std::unordered_map<uint32_t, MachineOperand> ModDefMap;
         for (auto& MI : MBB->Instrs) {
             if (MI->Mnemonic == "FADD.f32" && MI->Operands.size() == 3 &&
                 MI->Operands[0].Kind == MachineOperand::MO_Register &&
@@ -2049,6 +2305,195 @@ bool ValhallPeepholeOptimizer::runOnMachineFunction(MachineFunction& MF) {
                             MI->Operands[k].RegNum = It->second;
                             Changed = true;
                             It = DoubleNotRepl.find(MI->Operands[k].RegNum);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Fuse single-use FMA.f32(t, a, b, -0.0) + FADD.f32(d, t, c) -> FMA.f32(d, a, b, c)
+    {
+        std::unordered_map<uint32_t, uint32_t> FmaUseCnt;
+        std::unordered_map<uint32_t, MachineInstr*> MulFmaDef;
+        for (auto& MBB : MF.Blocks) {
+            for (auto& MI : MBB->Instrs) {
+                for (size_t k = 1; k < MI->Operands.size(); ++k) {
+                    if (MI->Operands[k].Kind == MachineOperand::MO_Register) {
+                        FmaUseCnt[MI->Operands[k].RegNum]++;
+                    }
+                }
+                if (MI->Mnemonic == "FMA.f32" && MI->Operands.size() == 4 && MI->ClampMod.empty() &&
+                    MI->Operands[0].Kind == MachineOperand::MO_Register && MI->Operands[0].RegNum >= 100 &&
+                    MI->Operands[3].Kind == MachineOperand::MO_FPImmediate &&
+                    std::abs(MI->Operands[3].FPImmVal) < 1e-9) {
+                    MulFmaDef[MI->Operands[0].RegNum] = MI.get();
+                }
+            }
+        }
+        std::unordered_set<MachineInstr*> DeadMulFmas;
+        for (auto& MBB : MF.Blocks) {
+            for (auto& MI : MBB->Instrs) {
+                if (MI->Mnemonic == "FADD.f32" && MI->Operands.size() == 3) {
+                    for (size_t s = 1; s <= 2; ++s) {
+                        size_t other = (s == 1) ? 2 : 1;
+                        if (MI->Operands[s].Kind == MachineOperand::MO_Register && !MI->Operands[s].AbsMod) {
+                            uint32_t MulReg = MI->Operands[s].RegNum;
+                            auto It = MulFmaDef.find(MulReg);
+                            if (It != MulFmaDef.end() && FmaUseCnt[MulReg] == 1 && !DeadMulFmas.count(It->second)) {
+                                MachineInstr* Prod = It->second;
+                                int Bank = -1;
+                                bool BankConflict = false;
+                                auto checkBank = [&](const MachineOperand& op) {
+                                    if (op.Kind == MachineOperand::MO_FAU) {
+                                        if (Bank == -1) Bank = static_cast<int>(op.FAUSlot);
+                                        else if (Bank != static_cast<int>(op.FAUSlot)) BankConflict = true;
+                                    }
+                                };
+                                checkBank(Prod->Operands[1]);
+                                checkBank(Prod->Operands[2]);
+                                checkBank(MI->Operands[other]);
+                                if (!BankConflict) {
+                                    MachineOperand A = Prod->Operands[1];
+                                    MachineOperand B = Prod->Operands[2];
+                                    MachineOperand C = MI->Operands[other];
+                                    if (MI->Operands[s].NegMod) A.NegMod = !A.NegMod;
+                                    MI->Mnemonic = "FMA.f32";
+                                    MI->Opcode = 0x3A2;
+                                    MI->Operands.resize(1);
+                                    MI->addOperand(A);
+                                    MI->addOperand(B);
+                                    MI->addOperand(C);
+                                    DeadMulFmas.insert(Prod);
+                                    Changed = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if (!DeadMulFmas.empty()) {
+            for (auto& MBB : MF.Blocks) {
+                for (size_t i = 0; i < MBB->Instrs.size();) {
+                    if (DeadMulFmas.count(MBB->Instrs[i].get())) {
+                        MBB->Instrs.erase(MBB->Instrs.begin() + static_cast<long>(i));
+                    } else {
+                        ++i;
+                    }
+                }
+            }
+        }
+    }
+
+    // Constant-fold FMA.f32(#a, #b, #c) and FADD.f32(#a, #b) into MOV.i32(#res)
+    for (auto& MBB : MF.Blocks) {
+        for (auto& MI : MBB->Instrs) {
+            if (MI->Mnemonic == "FMA.f32" && MI->Operands.size() == 4 &&
+                MI->Operands[0].Kind == MachineOperand::MO_Register &&
+                MI->Operands[1].Kind == MachineOperand::MO_FPImmediate &&
+                MI->Operands[2].Kind == MachineOperand::MO_FPImmediate &&
+                MI->Operands[3].Kind == MachineOperand::MO_FPImmediate) {
+                auto valOf = [](const MachineOperand& op) {
+                    double v = op.FPImmVal;
+                    if (op.AbsMod) v = std::abs(v);
+                    if (op.NegMod) v = -v;
+                    return v;
+                };
+                double res = valOf(MI->Operands[1]) * valOf(MI->Operands[2]) + valOf(MI->Operands[3]);
+                if (MI->ClampMod == ".clamp_0_1") res = std::max(0.0, std::min(1.0, res));
+                else if (MI->ClampMod == ".clamp_m1_1") res = std::max(-1.0, std::min(1.0, res));
+                MI->Mnemonic = "MOV.i32";
+                MI->Opcode = 0x122;
+                MI->ClampMod.clear();
+                MI->Operands.resize(1);
+                MI->addOperand(MachineOperand::CreateFPImm(res));
+                Changed = true;
+            } else if (MI->Mnemonic == "FADD.f32" && MI->Operands.size() == 3 &&
+                       MI->Operands[0].Kind == MachineOperand::MO_Register &&
+                       MI->Operands[1].Kind == MachineOperand::MO_FPImmediate &&
+                       MI->Operands[2].Kind == MachineOperand::MO_FPImmediate) {
+                auto valOf = [](const MachineOperand& op) {
+                    double v = op.FPImmVal;
+                    if (op.AbsMod) v = std::abs(v);
+                    if (op.NegMod) v = -v;
+                    return v;
+                };
+                double res = valOf(MI->Operands[1]) + valOf(MI->Operands[2]);
+                if (MI->ClampMod == ".clamp_0_1") res = std::max(0.0, std::min(1.0, res));
+                else if (MI->ClampMod == ".clamp_m1_1") res = std::max(-1.0, std::min(1.0, res));
+                MI->Mnemonic = "MOV.i32";
+                MI->Opcode = 0x122;
+                MI->ClampMod.clear();
+                MI->Operands.resize(1);
+                MI->addOperand(MachineOperand::CreateFPImm(res));
+                Changed = true;
+            }
+        }
+    }
+
+    // Constant-fold ICMP.i32.<pred> with two immediate operands
+    for (auto& MBB : MF.Blocks) {
+        for (auto& MI : MBB->Instrs) {
+            if (MI->Mnemonic.find("ICMP.i32.") == 0 && MI->Operands.size() == 3 &&
+                MI->Operands[0].Kind == MachineOperand::MO_Register &&
+                MI->Operands[1].Kind == MachineOperand::MO_Immediate &&
+                MI->Operands[2].Kind == MachineOperand::MO_Immediate) {
+                std::string Pred = MI->Mnemonic.substr(9);
+                int64_t a = MI->Operands[1].ImmVal;
+                int64_t b = MI->Operands[2].ImmVal;
+                bool res = false;
+                bool matched = true;
+                if (Pred == "eq") res = (a == b);
+                else if (Pred == "ne") res = (a != b);
+                else if (Pred == "slt" || Pred == "lt") res = (a < b);
+                else if (Pred == "sle" || Pred == "le") res = (a <= b);
+                else if (Pred == "sgt" || Pred == "gt") res = (a > b);
+                else if (Pred == "sge" || Pred == "ge") res = (a >= b);
+                else if (Pred == "ult") res = (static_cast<uint64_t>(a) < static_cast<uint64_t>(b));
+                else if (Pred == "ule") res = (static_cast<uint64_t>(a) <= static_cast<uint64_t>(b));
+                else if (Pred == "ugt") res = (static_cast<uint64_t>(a) > static_cast<uint64_t>(b));
+                else if (Pred == "uge") res = (static_cast<uint64_t>(a) >= static_cast<uint64_t>(b));
+                else matched = false;
+                if (matched) {
+                    MI->Mnemonic = "MOV.i32";
+                    MI->Opcode = 0x122;
+                    MI->Operands.resize(1);
+                    MI->addOperand(MachineOperand::CreateImm(res ? -1 : 0));
+                    Changed = true;
+                }
+            }
+        }
+    }
+
+    // Propagate newly constant-folded MOV.i32 rD, #imm into accepting ALU/compare consumers
+    {
+        std::unordered_map<uint32_t, MachineOperand> FoldedImmMap;
+        for (auto& MBB : MF.Blocks) {
+            for (auto& MI : MBB->Instrs) {
+                if (MI->Mnemonic == "MOV.i32" && MI->Operands.size() == 2 &&
+                    MI->Operands[0].Kind == MachineOperand::MO_Register &&
+                    MI->Operands[0].RegNum >= 100 &&
+                    isPropagatableInlineImm(MI->Operands[1])) {
+                    FoldedImmMap[MI->Operands[0].RegNum] = MI->Operands[1];
+                }
+            }
+        }
+        if (!FoldedImmMap.empty()) {
+            for (auto& MBB : MF.Blocks) {
+                for (auto& MI : MBB->Instrs) {
+                    if (!acceptsInlineImmOperand(MI->Mnemonic)) continue;
+                    for (size_t k = 1; k < MI->Operands.size(); ++k) {
+                        if (MI->Operands[k].Kind == MachineOperand::MO_Register) {
+                            auto It = FoldedImmMap.find(MI->Operands[k].RegNum);
+                            if (It != FoldedImmMap.end()) {
+                                MachineOperand Repl = It->second;
+                                Repl.NegMod = MI->Operands[k].NegMod;
+                                Repl.AbsMod = MI->Operands[k].AbsMod;
+                                MI->Operands[k] = Repl;
+                                Changed = true;
+                            }
                         }
                     }
                 }
@@ -2291,13 +2736,23 @@ bool ValhallCreateImmSequence::runOnMachineFunction(MachineFunction& MF) {
         for (size_t i = 0; i < MBB->Instrs.size(); ++i) {
             MachineInstr* MI = MBB->Instrs[i].get();
             if (MI->Mnemonic == "MOV.i32") continue;
+            if (MI->Mnemonic == "FADD.f32" && MI->Operands.size() == 3 &&
+                MI->Operands[2].Kind == MachineOperand::MO_FPImmediate &&
+                !isValhallInlineFPImm(MI->Operands[2].FPImmVal) &&
+                MI->ClampMod.empty()) {
+                MI->Mnemonic = "FADD_IMM.f32";
+                MI->Opcode = 0x382;
+                Changed = true;
+                continue;
+            }
             for (size_t k = 1; k < MI->Operands.size(); ++k) {
                 if (MI->Operands[k].Kind == MachineOperand::MO_FPImmediate &&
                     !isValhallInlineFPImm(MI->Operands[k].FPImmVal) &&
                     k == 1) {
                     uint32_t ImmReg = MF.createVirtualRegister();
-                    auto Mov = std::make_unique<MachineInstr>(0x122, "MOV.i32");
+                    auto Mov = std::make_unique<MachineInstr>(0x200, "IADD_IMM.i32");
                     Mov->addOperand(MachineOperand::CreateReg(ImmReg, true));
+                    Mov->addOperand(MachineOperand::CreateImm(0));
                     Mov->addOperand(MI->Operands[k]);
                     MBB->Instrs.insert(MBB->Instrs.begin() + static_cast<long>(i), std::move(Mov));
                     ++i;
@@ -2319,15 +2774,8 @@ Pass* createValhallUnspiller() { return new ValhallUnspiller(); }
 // Inserts active lane mask tracking across divergent control-flow blocks on Warp16 subtargets.
 // ----------------------------------------------------------------------------
 bool ValhallSIMDStateSaveRestore::runOnMachineFunction(MachineFunction& MF) {
-    if (MF.Blocks.size() <= 1) return false;
-    bool Changed = false;
-    for (auto& MBB : MF.Blocks) {
-        if (MBB->Successors.size() >= 2 && !MBB->Instrs.empty()) {
-            MBB->Instrs.back()->UpdateModeMod += ".simd_mask";
-            Changed = true;
-        }
-    }
-    return Changed;
+    (void)MF;
+    return false;
 }
 
 bool ValhallPostRALICM::runOnMachineFunction(MachineFunction& MF) { (void)MF; return false; }
@@ -2345,9 +2793,35 @@ Pass* createValhallLateUpdateMode() { return new ValhallLateUpdateMode(); }
 // registers (R0..R59) and computes MF.NumPhysicalRegsUsed & RegMode (32 vs 64).
 // ----------------------------------------------------------------------------
 bool ValhallInstructionPatcher::runOnMachineFunction(MachineFunction& MF) {
-    std::unordered_map<uint32_t, uint32_t> VRegToPhys;
-    uint32_t NextPhys = 0;
+    // Compute global instruction indices and [firstDef, lastUse] live intervals for virtual regs
+    std::unordered_map<const MachineBasicBlock*, size_t> BBStartIdx;
+    std::unordered_map<const MachineBasicBlock*, size_t> BBEndIdx;
+    size_t GlobalIdx = 0;
+    for (auto& MBB : MF.Blocks) {
+        BBStartIdx[MBB.get()] = GlobalIdx;
+        GlobalIdx += MBB->Instrs.size();
+        BBEndIdx[MBB.get()] = GlobalIdx;
+    }
 
+    struct LiveRange {
+        size_t Start = SIZE_MAX;
+        size_t End = 0;
+        uint32_t Width = 1;
+    };
+    std::unordered_map<uint32_t, LiveRange> Ranges;
+    std::vector<std::pair<size_t, size_t>> LoopSpans;
+
+    for (auto& MBB : MF.Blocks) {
+        size_t MyEnd = BBEndIdx[MBB.get()];
+        for (const MachineBasicBlock* Succ : MBB->Successors) {
+            auto SIt = BBStartIdx.find(Succ);
+            if (SIt != BBStartIdx.end() && SIt->second < MyEnd) {
+                LoopSpans.push_back({SIt->second, MyEnd});
+            }
+        }
+    }
+
+    GlobalIdx = 0;
     for (auto& MBB : MF.Blocks) {
         for (auto& MI : MBB->Instrs) {
             bool IsVec4Def = (MI->Mnemonic.find("LD_VAR_IMM") == 0 ||
@@ -2355,7 +2829,67 @@ bool ValhallInstructionPatcher::runOnMachineFunction(MachineFunction& MF) {
                               MI->Mnemonic.find("LD_ATTR_IMM.v4") == 0 ||
                               MI->Mnemonic.find("LD_BUFFER.i128") == 0 ||
                               MI->Mnemonic.find("TEX") == 0);
-            // Visit source operands (1..N-1) before destination operand (0) so in-place RA sees physical source regs!
+            for (size_t opi = 0; opi < MI->Operands.size(); ++opi) {
+                const auto& MO = MI->Operands[opi];
+                if (MO.Kind == MachineOperand::MO_Register && MO.RegNum >= 100) {
+                    auto& LR = Ranges[MO.RegNum];
+                    LR.Start = std::min(LR.Start, GlobalIdx);
+                    LR.End = std::max(LR.End, GlobalIdx);
+                    if (IsVec4Def && opi == 0) LR.Width = 4;
+                }
+            }
+            ++GlobalIdx;
+        }
+    }
+
+    // Extend live ranges crossing any loop back-edge to the end of the loop
+    for (auto& KV : Ranges) {
+        auto& LR = KV.second;
+        for (const auto& Span : LoopSpans) {
+            if (LR.Start < Span.second && LR.End >= Span.first && LR.End < Span.second) {
+                LR.End = Span.second;
+            }
+        }
+    }
+
+    // Linear-scan physical register allocator with dead-interval recycling (R0..R59)
+    std::unordered_map<uint32_t, uint32_t> VRegToPhys;
+    std::vector<std::tuple<size_t, uint32_t, uint32_t>> Active; // (endIdx, basePhys, width)
+    std::array<int, 60> RegRefCount{};
+    uint32_t MaxPhysUsed = 0;
+
+    auto allocateBlock = [&](uint32_t Width) -> uint32_t {
+        for (uint32_t base = 0; base + Width <= 60; ++base) {
+            bool Free = true;
+            for (uint32_t w = 0; w < Width; ++w) {
+                if (RegRefCount[base + w] > 0) {
+                    Free = false;
+                    break;
+                }
+            }
+            if (Free) return base;
+        }
+        return MaxPhysUsed % 60;
+    };
+
+    GlobalIdx = 0;
+    for (auto& MBB : MF.Blocks) {
+        for (auto& MI : MBB->Instrs) {
+            // Expire intervals whose last use strictly preceded GlobalIdx
+            for (size_t a = 0; a < Active.size();) {
+                if (std::get<0>(Active[a]) < GlobalIdx) {
+                    uint32_t bp = std::get<1>(Active[a]);
+                    uint32_t wd = std::get<2>(Active[a]);
+                    for (uint32_t w = 0; w < wd && bp + w < 60; ++w) {
+                        if (RegRefCount[bp + w] > 0) RegRefCount[bp + w]--;
+                    }
+                    Active[a] = Active.back();
+                    Active.pop_back();
+                } else {
+                    ++a;
+                }
+            }
+
             std::vector<size_t> OpOrder;
             for (size_t k = 1; k < MI->Operands.size(); ++k) OpOrder.push_back(k);
             if (!MI->Operands.empty()) OpOrder.push_back(0);
@@ -2365,22 +2899,26 @@ bool ValhallInstructionPatcher::runOnMachineFunction(MachineFunction& MF) {
                     auto It = VRegToPhys.find(MO.RegNum);
                     uint32_t BasePhys = 0;
                     if (It == VRegToPhys.end()) {
+                        uint32_t Width = Ranges[MO.RegNum].Width;
                         if (opi == 0 && MI->Mnemonic == "FMA.f32" && MI->Operands.size() >= 3 &&
                             MI->Operands[1].Kind == MachineOperand::MO_Register &&
-                            MI->Operands[1].RegNum < 4) {
-                            // In-place overwrite of varying register r0..r3 matching r55p0 RA!
+                            MI->Operands[1].RegNum < 4 && Width == 1) {
                             BasePhys = MI->Operands[1].RegNum;
                         } else if (opi == 0 && MI->Mnemonic == "FMA.f32" && MI->Operands.size() >= 3 &&
                                    MI->Operands[2].Kind == MachineOperand::MO_Register &&
-                                   MI->Operands[2].RegNum < 4) {
+                                   MI->Operands[2].RegNum < 4 && Width == 1) {
                             BasePhys = MI->Operands[2].RegNum;
-                        } else if (opi == 0 && MI->Mnemonic.find("BLEND") == 0 && NextPhys >= 4) {
+                        } else if (opi == 0 && MI->Mnemonic.find("BLEND") == 0 && MaxPhysUsed >= 4 && Width == 1) {
                             BasePhys = 0;
                         } else {
-                            BasePhys = NextPhys;
-                            NextPhys += (IsVec4Def && opi == 0) ? 4 : 1;
+                            BasePhys = allocateBlock(Width);
                         }
                         VRegToPhys[MO.RegNum] = BasePhys;
+                        for (uint32_t w = 0; w < Width && BasePhys + w < 60; ++w) {
+                            RegRefCount[BasePhys + w]++;
+                        }
+                        Active.push_back({Ranges[MO.RegNum].End, BasePhys, Width});
+                        MaxPhysUsed = std::max(MaxPhysUsed, BasePhys + Width);
                     } else {
                         BasePhys = It->second;
                     }
@@ -2389,9 +2927,10 @@ bool ValhallInstructionPatcher::runOnMachineFunction(MachineFunction& MF) {
                     MO.SubReg = 0;
                 }
             }
+            ++GlobalIdx;
         }
     }
-    MF.NumPhysicalRegsUsed = std::min<uint32_t>(64, std::max<uint32_t>(4, NextPhys));
+    MF.NumPhysicalRegsUsed = std::min<uint32_t>(64, std::max<uint32_t>(4, MaxPhysUsed));
     MF.RegMode = (MF.NumPhysicalRegsUsed <= 32) ? 32 : 64;
     return true;
 }
@@ -2409,6 +2948,29 @@ bool ValhallPostRAOptimizeNode::runOnMachineFunction(MachineFunction& MF) {
                 MBB->Instrs.erase(MBB->Instrs.begin() + static_cast<long>(i));
                 Changed = true;
                 continue;
+            }
+            if (MI->Mnemonic == "MOV.i32" && MI->Operands.size() == 2 &&
+                MI->Operands[0].Kind == MachineOperand::MO_Register &&
+                i + 1 < MBB->Instrs.size()) {
+                MachineInstr* NextMI = MBB->Instrs[i + 1].get();
+                if (NextMI->Mnemonic == "MOV.i32" && NextMI->Operands.size() == 2 &&
+                    NextMI->Operands[0].Kind == MachineOperand::MO_Register &&
+                    NextMI->Operands[1].Kind == MachineOperand::MO_Register) {
+                    if (MI->Operands[1].Kind == MachineOperand::MO_Register &&
+                        NextMI->Operands[0].RegNum == MI->Operands[1].RegNum &&
+                        NextMI->Operands[1].RegNum == MI->Operands[0].RegNum) {
+                        MBB->Instrs.erase(MBB->Instrs.begin() + static_cast<long>(i + 1));
+                        Changed = true;
+                        continue;
+                    }
+                    if (NextMI->Operands[1].RegNum == MI->Operands[0].RegNum &&
+                        NextMI->Operands[1].IsKill) {
+                        NextMI->Operands[1] = MI->Operands[1];
+                        MBB->Instrs.erase(MBB->Instrs.begin() + static_cast<long>(i));
+                        Changed = true;
+                        continue;
+                    }
+                }
             }
             if (MF.SpirvByteSize > 0) {
                 // Canonicalize FCMP.f32.<pred> -> FCMP_OR.f32.<pred>.m1 (or FCMP_AND when followed by LSHIFT_AND)
@@ -2443,6 +3005,10 @@ bool ValhallPostRAOptimizeNode::runOnMachineFunction(MachineFunction& MF) {
                     if (NextIsAnd) {
                         MBB->Instrs.erase(MBB->Instrs.begin() + static_cast<long>(i + 1));
                     }
+                    Changed = true;
+                } else if (MI->Mnemonic == "B.al") {
+                    MI->Mnemonic = "BRANCHZ";
+                    MI->Opcode = 0x01F;
                     Changed = true;
                 } else if (MI->Mnemonic.find("B.") == 0) {
                     MI->Mnemonic = "BRANCHZ.eq";
@@ -2707,6 +3273,110 @@ bool ValhallPostRAOptimizeNode::runOnMachineFunction(MachineFunction& MF) {
         }
     }
 
+    // Fuse FCMP_OR/ICMP_OR(rA, x, y, #0) + LSHIFT_OR.i32(rD, rA, rB, #-1) -> FCMP_OR/ICMP_OR(rD, x, y, rB)
+    for (auto& MBB : MF.Blocks) {
+        for (size_t i = 0; i + 1 < MBB->Instrs.size(); ++i) {
+            MachineInstr* Cmp = MBB->Instrs[i].get();
+            MachineInstr* OrI = MBB->Instrs[i + 1].get();
+            if ((Cmp->Mnemonic.find("FCMP_OR.") == 0 || Cmp->Mnemonic.find("ICMP_OR.") == 0) &&
+                Cmp->Operands.size() == 4 && Cmp->Operands[0].Kind == MachineOperand::MO_Register &&
+                Cmp->Operands[3].Kind == MachineOperand::MO_Immediate && Cmp->Operands[3].ImmVal == 0 &&
+                OrI->Mnemonic == "LSHIFT_OR.i32" && OrI->Operands.size() == 4 &&
+                OrI->Operands[0].Kind == MachineOperand::MO_Register &&
+                OrI->Operands[1].Kind == MachineOperand::MO_Register &&
+                OrI->Operands[2].Kind == MachineOperand::MO_Register &&
+                OrI->Operands[3].Kind == MachineOperand::MO_Immediate && OrI->Operands[3].ImmVal == -1) {
+                uint32_t CmpDst = Cmp->Operands[0].RegNum;
+                if (OrI->Operands[1].RegNum == CmpDst && OrI->Operands[1].IsKill) {
+                    Cmp->Operands[0] = OrI->Operands[0];
+                    Cmp->Operands[3] = OrI->Operands[2];
+                    MBB->Instrs.erase(MBB->Instrs.begin() + static_cast<long>(i + 1));
+                    Changed = true;
+                } else if (OrI->Operands[2].RegNum == CmpDst && OrI->Operands[2].IsKill) {
+                    Cmp->Operands[0] = OrI->Operands[0];
+                    Cmp->Operands[3] = OrI->Operands[1];
+                    MBB->Instrs.erase(MBB->Instrs.begin() + static_cast<long>(i + 1));
+                    Changed = true;
+                }
+            }
+        }
+    }
+
+    // Hoist independent LD_PKA loads (FAU/imm operands only) ahead of ALU ops within each BB
+    if (MF.getFunction() && MF.getFunction()->StageKind != "compute") {
+        for (auto& MBB : MF.Blocks) {
+            size_t pkaCnt = 0;
+            for (const auto& MI : MBB->Instrs) {
+                if (MI->Mnemonic.find("LD_PKA") == 0) ++pkaCnt;
+            }
+            if (pkaCnt < 2) continue;
+            size_t insertPos = 0;
+            while (insertPos < MBB->Instrs.size() &&
+                   (MBB->Instrs[insertPos]->Mnemonic.find("LD_PKA") == 0 ||
+                    MBB->Instrs[insertPos]->Mnemonic.find("LEA_ATTR_IMM") == 0)) {
+                ++insertPos;
+            }
+            std::unordered_set<uint32_t> ClobberedRegs;
+            for (size_t i = 0; i < MBB->Instrs.size(); ++i) {
+                MachineInstr* MI = MBB->Instrs[i].get();
+                if (i > insertPos && MI->Mnemonic.find("LD_PKA") == 0 && !MI->Operands.empty() &&
+                    MI->Operands[0].Kind == MachineOperand::MO_Register) {
+                    bool Indep = true;
+                    for (size_t k = 1; k < MI->Operands.size(); ++k) {
+                        if (MI->Operands[k].Kind == MachineOperand::MO_Register) {
+                            Indep = false;
+                            break;
+                        }
+                    }
+                    uint32_t Dst = MI->Operands[0].RegNum;
+                    bool SafeDst = !ClobberedRegs.count(Dst);
+                    if (Indep && SafeDst) {
+                        auto pka = std::move(MBB->Instrs[i]);
+                        MBB->Instrs.erase(MBB->Instrs.begin() + static_cast<long>(i));
+                        MBB->Instrs.insert(MBB->Instrs.begin() + static_cast<long>(insertPos), std::move(pka));
+                        ++insertPos;
+                        Changed = true;
+                        continue;
+                    }
+                }
+                for (size_t k = 0; k < MI->Operands.size(); ++k) {
+                    if (MI->Operands[k].Kind == MachineOperand::MO_Register) {
+                        ClobberedRegs.insert(MI->Operands[k].RegNum);
+                    }
+                }
+            }
+        }
+    }
+
+    // Remove redundant consecutive BRANCHZ on the exact same unmodified condition register
+    for (size_t bbi = 0; bbi + 1 < MF.Blocks.size(); ++bbi) {
+        auto& B0 = MF.Blocks[bbi];
+        auto& B1 = MF.Blocks[bbi + 1];
+        if (B0->Instrs.empty() || B1->Instrs.empty()) continue;
+        MachineInstr* T0 = B0->Instrs.back().get();
+        MachineInstr* T1 = B1->Instrs.back().get();
+        if (T0->Mnemonic.find("BRANCHZ.eq") == 0 && T1->Mnemonic == T0->Mnemonic &&
+            T0->Operands.size() >= 1 && T1->Operands.size() >= 1 &&
+            T0->Operands[0].Kind == MachineOperand::MO_Register &&
+            T1->Operands[0].Kind == MachineOperand::MO_Register &&
+            T0->Operands[0].RegNum == T1->Operands[0].RegNum) {
+            uint32_t CondReg = T0->Operands[0].RegNum;
+            bool RedefCond = false;
+            for (size_t k = 0; k + 1 < B1->Instrs.size(); ++k) {
+                auto& MI = B1->Instrs[k];
+                if (!MI->Operands.empty() && MI->Operands[0].Kind == MachineOperand::MO_Register &&
+                    MI->Operands[0].RegNum == CondReg) {
+                    RedefCond = true;
+                    break;
+                }
+            }
+            if (!RedefCond) {
+                B0->Instrs.pop_back();
+                Changed = true;
+            }
+        }
+    }
+
     // Fix 37: Non-Uniform Descriptor Waterfall Loop Expansion for dynamic LD_VAR_FLAT / LD_VAR / LD_TEX / LEA_TEX
     for (auto& MBB : MF.Blocks) {
         for (size_t i = 0; i < MBB->Instrs.size(); ++i) {
@@ -2759,6 +3429,17 @@ bool ValhallFixupBlendComponents::runOnMachineFunction(MachineFunction& MF) { (v
 bool ValhallExpandViewportTransform::runOnMachineFunction(MachineFunction& MF) {
     if (!MF.getFunction() || MF.getFunction()->StageKind != "vertex") return false;
     bool Changed = false;
+    size_t LastPosBlock = MF.Blocks.size();
+    size_t LastPosInstr = 0;
+    for (size_t bIdx = 0; bIdx < MF.Blocks.size(); ++bIdx) {
+        auto& MBB = MF.Blocks[bIdx];
+        for (size_t i = 0; i < MBB->Instrs.size(); ++i) {
+            if (MBB->Instrs[i]->Mnemonic == "ST_CVT.v4.f32" && !MBB->Instrs[i]->Operands.empty()) {
+                LastPosBlock = bIdx;
+                LastPosInstr = i;
+            }
+        }
+    }
     for (size_t bIdx = 0; bIdx < MF.Blocks.size(); ++bIdx) {
         auto& MBB = MF.Blocks[bIdx];
         if (bIdx == 0 && !MBB->Instrs.empty()) {
@@ -2783,8 +3464,14 @@ bool ValhallExpandViewportTransform::runOnMachineFunction(MachineFunction& MF) {
             MBB->Instrs.insert(MBB->Instrs.begin() + 2, std::move(AddId));
         }
 
+        size_t AdjLastPosInstr = (bIdx == 0 && !MBB->Instrs.empty()) ? (LastPosInstr + 3) : LastPosInstr;
         for (size_t i = 0; i < MBB->Instrs.size(); ++i) {
             if (MBB->Instrs[i]->Mnemonic == "ST_CVT.v4.f32" && !MBB->Instrs[i]->Operands.empty()) {
+                if (bIdx != LastPosBlock || i != AdjLastPosInstr) {
+                    MBB->Instrs[i]->Mnemonic = "ST_CVT.v4.f32.estream";
+                    Changed = true;
+                    continue;
+                }
                 MachineOperand PosReg = MBB->Instrs[i]->Operands[0];
                 uint32_t BaseR = PosReg.RegNum;
                 uint32_t InvW = std::min<uint32_t>(57, BaseR + 4);
@@ -2940,6 +3627,7 @@ bool ValhallFinalize::runOnMachineFunction(MachineFunction& MF) {
         CurClause.ClauseID = 0;
         CurClause.ClauseType = "ALU";
         uint8_t PendingWaitMask = 0;
+        std::array<std::unordered_set<uint32_t>, 8> PendingSlotRegs;
 
         auto flushClause = [&]() {
             if (!CurClause.Instructions.empty()) {
@@ -2967,10 +3655,31 @@ bool ValhallFinalize::runOnMachineFunction(MachineFunction& MF) {
                                      MI->Mnemonic.find("BRANCHZI") == 0);
 
             if (!IsAsyncProducer && PendingWaitMask != 0) {
-                flushClause();
-                CurClause.WaitMask = PendingWaitMask;
-                MI->WaitMask = PendingWaitMask;
-                PendingWaitMask = 0;
+                uint8_t NeededMask = 0;
+                if (IsExportOrBranch || MI->Mnemonic.find("BRANCHZ") == 0 ||
+                    MI->Mnemonic.find("DISCARD") == 0 || MI->Mnemonic.find("ATEST") == 0) {
+                    NeededMask = PendingWaitMask;
+                } else {
+                    for (size_t k = 1; k < MI->Operands.size(); ++k) {
+                        if (MI->Operands[k].Kind == MachineOperand::MO_Register) {
+                            uint32_t r = MI->Operands[k].RegNum;
+                            for (int sl = 0; sl < 8; ++sl) {
+                                if ((PendingWaitMask & (1u << sl)) && PendingSlotRegs[sl].count(r)) {
+                                    NeededMask |= static_cast<uint8_t>(1u << sl);
+                                }
+                            }
+                        }
+                    }
+                }
+                if (NeededMask != 0) {
+                    flushClause();
+                    CurClause.WaitMask = NeededMask;
+                    MI->WaitMask = NeededMask;
+                    PendingWaitMask &= static_cast<uint8_t>(~NeededMask);
+                    for (int sl = 0; sl < 8; ++sl) {
+                        if (NeededMask & (1u << sl)) PendingSlotRegs[sl].clear();
+                    }
+                }
             }
             if (IsExportOrBranch && !CurClause.Instructions.empty()) {
                 flushClause();
@@ -2978,6 +3687,7 @@ bool ValhallFinalize::runOnMachineFunction(MachineFunction& MF) {
                     CurClause.WaitMask = PendingWaitMask;
                     MI->WaitMask = PendingWaitMask;
                     PendingWaitMask = 0;
+                    for (int sl = 0; sl < 8; ++sl) PendingSlotRegs[sl].clear();
                 }
             }
 
@@ -2987,7 +3697,20 @@ bool ValhallFinalize::runOnMachineFunction(MachineFunction& MF) {
             if (IsAsyncProducer) {
                 CurClause.ClauseType = (MI->Mnemonic.find("TEX") == 0) ? "TEXTURE" : "LOAD_STORE";
                 CurClause.DepSlot = MI->AssignedDepSlot;
-                PendingWaitMask |= static_cast<uint8_t>(1u << MI->AssignedDepSlot);
+                bool IsPureStore = (MI->Mnemonic.find("ST_CVT") == 0 || MI->Mnemonic.find("STORE") == 0 ||
+                                    MI->Mnemonic.find("ST_VAR") == 0 || MI->Mnemonic.find("IMAGE_ST") == 0);
+                if (!IsPureStore && MI->AssignedDepSlot >= 0 && MI->AssignedDepSlot < 8) {
+                    PendingWaitMask |= static_cast<uint8_t>(1u << MI->AssignedDepSlot);
+                    if (!MI->Operands.empty() && MI->Operands[0].Kind == MachineOperand::MO_Register) {
+                        uint32_t base = MI->Operands[0].RegNum;
+                        uint32_t width = (MI->Mnemonic.find("v4") != std::string::npos ||
+                                          MI->Mnemonic.find("i128") != std::string::npos ||
+                                          MI->Mnemonic.find("TEX") == 0) ? 4 : 1;
+                        for (uint32_t w = 0; w < width; ++w) {
+                            PendingSlotRegs[MI->AssignedDepSlot].insert((base + w) % 60);
+                        }
+                    }
+                }
                 flushClause();
             } else if (IsExportOrBranch || CurClause.Instructions.size() >= 6) {
                 if (MI->Mnemonic.find("BLEND") == 0) CurClause.ClauseType = "BLEND";
