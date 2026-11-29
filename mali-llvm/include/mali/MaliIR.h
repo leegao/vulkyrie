@@ -413,7 +413,9 @@ public:
                IntrinsicName.find("2826") != std::string::npos ||
                IntrinsicName.find("2827") != std::string::npos ||
                IntrinsicName.find("2479") != std::string::npos ||
-               IntrinsicName.find("2508") != std::string::npos;
+               IntrinsicName.find("2508") != std::string::npos ||
+               IntrinsicName.find("discard") != std::string::npos ||
+               IntrinsicName.find("atest") != std::string::npos;
     }
     bool mayHaveSideEffects() const {
         return isTerminator() || mayWriteToMemory();
@@ -450,7 +452,7 @@ public:
         if (!CmpPredicate.empty()) oss << " " << CmpPredicate;
         if (OpcodeName == "ret" && Operands.empty()) {
             oss << " void";
-        } else if ((OpcodeName == "shufflevector" || OpcodeName == "extractelement" || OpcodeName == "select") &&
+        } else if ((OpcodeName == "shufflevector" || OpcodeName == "extractelement" || OpcodeName == "select" || OpcodeName == "fcmp" || OpcodeName == "icmp") &&
                    !Operands.empty() && Operands[0] && Operands[0]->getType()) {
             oss << " " << Operands[0]->getType()->str();
         } else if (VTy && !VTy->isVoidTy()) {

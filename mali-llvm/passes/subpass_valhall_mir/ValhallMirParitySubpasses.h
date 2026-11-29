@@ -29,6 +29,11 @@ bool foldFnegInputModifiers(MachineFunction& MF);
 /// `FCMP.f32`, matching DDK r54p3 `ValhallPeepholeOptimizer`.
 bool fuseFcmpCselPeephole(MachineFunction& MF);
 
+/// Sinks non-discard-critical SSA ALU instructions (`FADD`, `CSEL`, `FMA`) past
+/// `DISCARD` + `ATEST` so discarded fragments skip post-alpha-test color math,
+/// matching DDK r54p3 fragment scheduling.
+bool sinkNonDiscardAluAfterAtest(MachineFunction& MF);
+
 /// Appends the address-taken `bb.1` dynamic blend-shader trampoline (`3x COPY` +
 /// `PSEUDO_CALL_BLEND_IND_NORET_i32`) for fragment shaders terminating in a single
 /// `BLEND.v4.f32.end`, matching DDK r54p3 `ValhallExpandBlend`.

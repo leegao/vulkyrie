@@ -799,6 +799,30 @@ PreservedAnalyses MaliIC::run(Function& F, FunctionAnalysisManager& FAM) {
             for (size_t i = 0; i < BB->InstList.size(); ++i) {
                 Instruction* I = BB->InstList[i].get();
 
+                // Fold fadd(x, fneg(y)) and fadd(fneg(y), x) into fsub(x, y).
+                if (I->OpcodeName == "fadd" && I->getNumOperands() == 2 && I->getType() && !I->getType()->isVectorTy()) {
+                    auto* LhsNeg = dynamic_cast<Instruction*>(I->getOperand(0));
+                    auto* RhsNeg = dynamic_cast<Instruction*>(I->getOperand(1));
+                    if (RhsNeg && RhsNeg->OpcodeName == "fneg" && RhsNeg->getNumOperands() == 1) {
+                        I->OpcodeName = "fsub";
+                        I->setOperand(1, RhsNeg->getOperand(0));
+                        I->Attr.TouchedBy.push_back("MaliIC");
+                        IterChanged = true;
+                        Changed = true;
+                        continue;
+                    }
+                    if (LhsNeg && LhsNeg->OpcodeName == "fneg" && LhsNeg->getNumOperands() == 1) {
+                        Value* Pos = I->getOperand(1);
+                        I->OpcodeName = "fsub";
+                        I->setOperand(0, Pos);
+                        I->setOperand(1, LhsNeg->getOperand(0));
+                        I->Attr.TouchedBy.push_back("MaliIC");
+                        IterChanged = true;
+                        Changed = true;
+                        continue;
+                    }
+                }
+
                 // 0. Algebraic CSE: fadd(x, x) where x = fmul(a, c) -> fmul(a, 2*c)
                 if (I->OpcodeName == "fadd" && I->getNumOperands() == 2 && I->getType() && !I->getType()->isVectorTy()) {
                     Value* Op0 = I->getOperand(0);
@@ -1614,7 +1638,7 @@ PreservedAnalyses MaliOptimizeDiscard::run(Function& F, FunctionAnalysisManager&
     for (auto& BB : F.Blocks) {
         Value* DiscardCond = nullptr;
         for (auto& I : BB->InstList) {
-            if (I->IntrinsicName == "llvm.mali.discard" || I->IntrinsicName == "llvm.bifrost.2508") {
+            if (mali::intrinsics::isDiscard(I->IntrinsicName)) {
                 I->setMetadataTag("discard.optimized");
                 if (I->getNumOperands() >= 1) DiscardCond = I->getOperand(0);
             }
@@ -1634,6 +1658,30 @@ PreservedAnalyses MaliOptimizeDiscard::run(Function& F, FunctionAnalysisManager&
                     }
                 }
                 if (BtPreds == 1) {
+                    // In r54p3 mode, preserve the post-discard alpha select (0.0 vs clamped alpha)
+                    // on BF's blend output lane 3 before folding away BT.
+                    if (!F.ReferenceR55p0 && F.getParent()) {
+                        LLVMContext& Ctx = F.getParent()->getContext();
+                        for (size_t bi = 0; bi < BF->InstList.size(); ++bi) {
+                            Instruction* Ins3 = BF->InstList[bi].get();
+                            if (Ins3->OpcodeName == "insertelement" && Ins3->getNumOperands() >= 3) {
+                                Value* LaneV = Ins3->getOperand(2);
+                                auto* ValI = dynamic_cast<Instruction*>(Ins3->getOperand(1));
+                                if (LaneV && LaneV->IsConstant && LaneV->ConstInt == 3 &&
+                                    ValI && ValI->IntrinsicName == "llvm.minnum.f32") {
+                                    auto Sel = std::make_unique<Instruction>("select", ValI->getName().str() + ".disc_sel", &Ctx.FloatTy);
+                                    Sel->addOperand(DiscardCond);
+                                    Sel->addOperand(F.getOrCreateConstFloat(0.0, &Ctx.FloatTy));
+                                    Sel->addOperand(ValI);
+                                    Sel->Attr.CreatedBy = "MaliOptimizeDiscard";
+                                    Instruction* SelPtr = Sel.get();
+                                    BF->InstList.insert(BF->InstList.begin() + static_cast<long>(bi), std::move(Sel));
+                                    Ins3->setOperand(1, SelPtr);
+                                    break;
+                                }
+                            }
+                        }
+                    }
                     BB->eraseInstruction(Term);
                     auto Br = std::make_unique<Instruction>("br", "", nullptr);
                     Br->addOperand(BF);

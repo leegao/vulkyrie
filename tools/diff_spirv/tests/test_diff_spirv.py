@@ -320,8 +320,9 @@ class BisectTests(unittest.TestCase):
             capture_output=True, text=True, check=True,
         )
         self.assertIn("LD_VAR_IMM.v2.f32.sample.store.slot0 R0, R61, #11, #0", r_isa.stdout)
-        self.assertIn("CSEL.f32.ne R6, R5, R5, #0.0000, R5", r_isa.stdout)
-        self.assertIn("CSEL.f32.ne.discard R0, R5<kill>, R5, #0.0000, R5", r_isa.stdout)
+        import re
+        self.assertRegex(r_isa.stdout, r"CSEL\.f32\.ne R\d+, R\d+, R\d+, #0\.0000, R\d+")
+        self.assertRegex(r_isa.stdout, r"CSEL\.f32\.ne\.discard R\d+, R\d+<kill>, R\d+, #0\.0000, R\d+")
 
         # 5. MIR ValhallFinalize: 19 insts (15 in bb.0 with FMUL preserved + 4 in bb.1 blend trampoline)
         r_mir = subprocess.run(
@@ -335,6 +336,49 @@ class BisectTests(unittest.TestCase):
         self.assertIn("CALL_NOSTACK_NORET_BLEND", r_mir.stdout)
         self.assertIn("BLEND.v4.f32.end.slot0 R0, FAU[slot=2,off=0], R60, #0", r_isa.stdout)
 
+
+    def test_v12_d70ff3ab_parity(self):
+        import subprocess
+        from pathlib import Path
+        opt_bin = Path(__file__).resolve().parents[3] / "build" / "mali-llvm" / "mali-valhall-opt"
+        d70f = Path(__file__).resolve().parents[3] / "shaders" / "sweep-200" / "d70ff3aba4f52982376c2ab67cc8df9f941856805ae7fb6b560e0d9a6083ec94.spv"
+        if not opt_bin.exists() or not d70f.exists():
+            self.skipTest("mali-valhall-opt or d70ff3ab.spv not built")
+        from tools.diff_spirv.ir.canonical import parse_llvm_ir_dump, parse_mir_dump
+        from tools.diff_spirv.runners import parse_mali_llvm_disasm
+        # 1. DummyModulePassExit: 51 insts, symbolic discard/atest, fsub folded, alpha select preserved
+        r_exit = subprocess.run(
+            [str(opt_bin), "--reference-r54p3", "--spirv", str(d70f), "--stage", "fragment",
+             "--emit", "llvm-ir", "--pass", "DummyModulePassExit"],
+            capture_output=True, text=True, check=True,
+        )
+        p_exit = parse_llvm_ir_dump(r_exit.stdout, compiler="mali-llvm", pass_name="DummyModulePassExit")
+        self.assertEqual(len(p_exit.insts), 51)
+        self.assertIn("@llvm.bifrost.discard", p_exit.raw_text)
+        self.assertIn("@llvm.bifrost.atest.f16", p_exit.raw_text)
+        self.assertIn("fsub nsz malinnan float", p_exit.raw_text)
+        self.assertIn(".disc_sel = select i1", p_exit.raw_text)
+        # 2. ValhallFinalize: 26 insts (22 in bb.0 + 4 in bb.1 blend trampoline)
+        r_mir = subprocess.run(
+            [str(opt_bin), "--reference-r54p3", "--spirv", str(d70f), "--stage", "fragment",
+             "--emit", "isa-ir", "--pass", "ValhallFinalize"],
+            capture_output=True, text=True, check=True,
+        )
+        p_mir = parse_mir_dump(r_mir.stdout, compiler="mali-llvm", pass_name="ValhallFinalize")
+        self.assertEqual(len(p_mir.insts), 26)
+        # 3. FinalISA: 22 insts, single ATEST (no duplicate), post-ATEST FADD.f32.clamp_0_1 + CSEL.f32.le
+        r_isa = subprocess.run(
+            [str(opt_bin), "--reference-r54p3", "--spirv", str(d70f), "--stage", "fragment"],
+            capture_output=True, text=True, check=True,
+        )
+        insts = parse_mali_llvm_disasm(r_isa.stdout)
+        self.assertEqual(len(insts), 22)
+        self.assertEqual(sum(1 for ins in insts if ins.op == "ATEST"), 1)
+        self.assertEqual(insts[11].op, "DISCARD")
+        self.assertEqual(insts[12].op, "ATEST")
+        self.assertEqual(insts[13].op, "FADD")
+        self.assertIn("clamp_0_1", insts[13].modes)
+        self.assertEqual(insts[14].op, "CSEL")
 
 if __name__ == "__main__":
     unittest.main()

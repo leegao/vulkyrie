@@ -53,6 +53,14 @@ inline std::string textureConv2D(bool ReferenceR55p0) {
     return ReferenceR55p0 ? "llvm.mali.tex.2d.v4f32" : "llvm.bifrost.texture.conv.v4f32.f32";
 }
 
+inline std::string discard(bool ReferenceR55p0) {
+    return ReferenceR55p0 ? "llvm.bifrost.2508" : "llvm.bifrost.discard";
+}
+
+inline std::string atest(bool ReferenceR55p0) {
+    return ReferenceR55p0 ? "llvm.bifrost.2473.f16" : "llvm.bifrost.atest.f16";
+}
+
 inline bool isAttrIndex(std::string_view Name) {
     return Name == "llvm.bifrost.2587" || Name == "llvm.bifrost.get.attribute.index";
 }
@@ -96,6 +104,14 @@ inline bool isLdUniformV2F32(std::string_view Name) {
 
 inline bool isBlend(std::string_view Name) {
     return startsWith(Name, "llvm.bifrost.2479") || startsWith(Name, "llvm.bifrost.blend");
+}
+
+inline bool isDiscard(std::string_view Name) {
+    return Name == "llvm.bifrost.2508" || Name == "llvm.bifrost.discard" || Name == "llvm.mali.discard";
+}
+
+inline bool isAtest(std::string_view Name) {
+    return startsWith(Name, "llvm.bifrost.2473") || startsWith(Name, "llvm.bifrost.atest");
 }
 
 inline bool isTexture2D(std::string_view Name) {

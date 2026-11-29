@@ -4901,7 +4901,12 @@ static void populateLLVMModuleFromLIR(const cmpbe_shader_context* ctx, mali::Mod
                 I->CmpPredicate = N.sub_pred.empty() ? "olt" : N.sub_pred;
                 if (N.op == cmpbe_op::FCMP) {
                     I->FastMathContract = true;
-                    I->FastMathNNan = true;
+                    if (!F->ReferenceR55p0) {
+                        I->FastMathNSZ = true;
+                        I->FastMathMaliNNan = true;
+                    } else {
+                        I->FastMathNNan = true;
+                    }
                 }
                 if (N.args.size() >= 2) {
                     I->addOperand(getValOrDefault(N.args[0]));
@@ -4995,7 +5000,7 @@ static void populateLLVMModuleFromLIR(const cmpbe_shader_context* ctx, mali::Mod
             }
             case cmpbe_op::DISCARD: {
                 auto I = std::make_unique<Instruction>("call", "", VoidT);
-                I->IntrinsicName = "llvm.bifrost.2508";
+                I->IntrinsicName = mali::intrinsics::discard(F->ReferenceR55p0);
                 if (!N.args.empty()) I->addOperand(getValOrDefault(N.args[0], I1));
                 else I->addOperand(F->getOrCreateConstInt(1, I1));
                 BB->appendInst(std::move(I));
@@ -5120,7 +5125,7 @@ static void populateLLVMModuleFromLIR(const cmpbe_shader_context* ctx, mali::Mod
                 Value* CoverageAfterAtest = FragCoverageInit;
                 if (EmitAtest) {
                     auto Atest = std::make_unique<Instruction>("call", "atest_cov", I16);
-                    Atest->IntrinsicName = "llvm.bifrost.2473.f16";
+                    Atest->IntrinsicName = mali::intrinsics::atest(F->ReferenceR55p0);
                     Atest->addOperand(F->getOrCreateConstFloat(0.0, F16));
                     Atest->addOperand(FragCoverageInit);
                     CoverageAfterAtest = BB->appendInst(std::move(Atest));

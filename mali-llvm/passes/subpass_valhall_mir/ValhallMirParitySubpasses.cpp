@@ -127,26 +127,37 @@ bool hoistIndependentFragmentLdPkaPostRA(MachineFunction& MF) {
         }
         if (FirstVarImm == MBB->Instrs.size()) continue;
         size_t InsertPos = FirstVarImm + 1;
+        for (int Pass = 0; Pass < 2; ++Pass) {
         for (size_t i = InsertPos; i < MBB->Instrs.size(); ++i) {
             MachineInstr* MI = MBB->Instrs[i].get();
-            if (!MI || MI->Mnemonic.find("LD_PKA") != 0 || MI->Operands.empty() ||
-                MI->Operands[0].Kind != MachineOperand::MO_Register) {
+            if (!MI || MI->Operands.empty() || MI->Operands[0].Kind != MachineOperand::MO_Register) {
                 continue;
             }
+            bool IsPka = (MI->Mnemonic.find("LD_PKA") == 0);
+            bool IsVarImm = (MI->Mnemonic.find("LD_VAR_IMM") == 0);
+            if (Pass == 0 && !IsPka) continue;
+            if (Pass == 1 && !IsVarImm) continue;
             bool Indep = true;
             for (size_t k = 1; k < MI->Operands.size(); ++k) {
                 if (MI->Operands[k].Kind == MachineOperand::MO_Register) {
+                    if (IsVarImm && MI->Operands[k].RegNum == 61) continue;
                     Indep = false;
                     break;
                 }
             }
             if (!Indep || i <= InsertPos) continue;
             uint32_t DstReg = MI->Operands[0].RegNum;
+            uint32_t RegWidth = 1;
+            if (MI->Mnemonic.find(".v4.") != std::string::npos) RegWidth = 4;
+            else if (MI->Mnemonic.find(".v2.") != std::string::npos) RegWidth = 2;
             bool HasHazard = false;
-            for (size_t j = InsertPos; j < i; ++j) {
-                if (MBB->Instrs[j] && touchesReg(*MBB->Instrs[j], DstReg)) {
-                    HasHazard = true;
-                    break;
+            for (size_t j = InsertPos; j < i && !HasHazard; ++j) {
+                if (!MBB->Instrs[j]) continue;
+                for (uint32_t r = 0; r < RegWidth; ++r) {
+                    if (touchesReg(*MBB->Instrs[j], DstReg + r)) {
+                        HasHazard = true;
+                        break;
+                    }
                 }
             }
             if (HasHazard) continue;
@@ -155,6 +166,7 @@ bool hoistIndependentFragmentLdPkaPostRA(MachineFunction& MF) {
             MBB->Instrs.insert(MBB->Instrs.begin() + static_cast<long>(InsertPos), std::move(Moved));
             ++InsertPos;
             Changed = true;
+        }
         }
     }
     return Changed;
@@ -268,6 +280,132 @@ bool fuseFcmpCselPeephole(MachineFunction& MF) {
                 } else {
                     ++It;
                 }
+            }
+        }
+    }
+    return Changed;
+}
+
+bool sinkNonDiscardAluAfterAtest(MachineFunction& MF) {
+    if (!MF.getFunction() || MF.getFunction()->StageKind != "fragment") {
+        return false;
+    }
+    bool Changed = false;
+    for (auto& MBB : MF.Blocks) {
+        if (MBB->IsBlendTrampoline) continue;
+        size_t DiscardIdx = MBB->Instrs.size();
+        size_t AtestIdx = MBB->Instrs.size();
+        for (size_t i = 0; i < MBB->Instrs.size(); ++i) {
+            if (!MBB->Instrs[i]) continue;
+            if (DiscardIdx == MBB->Instrs.size() && MBB->Instrs[i]->Mnemonic.find("DISCARD") == 0) {
+                DiscardIdx = i;
+            } else if (DiscardIdx < MBB->Instrs.size() && AtestIdx == MBB->Instrs.size() &&
+                       MBB->Instrs[i]->Mnemonic == "ATEST") {
+                AtestIdx = i;
+            }
+        }
+        if (DiscardIdx >= MBB->Instrs.size() || AtestIdx >= MBB->Instrs.size() || AtestIdx <= DiscardIdx) {
+            continue;
+        }
+        std::unordered_map<uint32_t, size_t> DefIdx;
+        for (size_t i = 0; i < AtestIdx; ++i) {
+            MachineInstr* MI = MBB->Instrs[i].get();
+            if (!MI || MI->Operands.empty() || MI->Operands[0].Kind != MachineOperand::MO_Register) continue;
+            bool HasNoDef = (MI->Mnemonic.find("DISCARD") == 0 || MI->Mnemonic.find("BLEND") == 0 ||
+                             MI->Mnemonic.find("STORE") == 0 || MI->Mnemonic.find("ST_") == 0);
+            if (!HasNoDef && MI->Operands[0].IsDef) {
+                DefIdx[MI->Operands[0].RegNum] = i;
+            }
+        }
+        size_t LastTexIdx = 0;
+        bool HasTex = false;
+        for (size_t i = 0; i < AtestIdx; ++i) {
+            if (MBB->Instrs[i] && (MBB->Instrs[i]->Mnemonic.find("TEX_") == 0 || MBB->Instrs[i]->Mnemonic.find("VAR_TEX") == 0)) {
+                LastTexIdx = i;
+                HasTex = true;
+            }
+        }
+        std::unordered_set<size_t> KeepBefore;
+        std::vector<size_t> Worklist;
+        for (size_t i = 0; i <= AtestIdx; ++i) {
+            MachineInstr* MI = MBB->Instrs[i].get();
+            if (!MI) continue;
+            const std::string& M = MI->Mnemonic;
+            bool IsSinkableAlu = (M.find("FADD") == 0 || M.find("CSEL") == 0 || M.find("FMA") == 0 || M.find("FMUL") == 0);
+            if ((HasTex && i <= LastTexIdx) || !IsSinkableAlu) {
+                if (KeepBefore.insert(i).second) Worklist.push_back(i);
+            }
+        }
+        while (!Worklist.empty()) {
+            size_t Cur = Worklist.back();
+            Worklist.pop_back();
+            MachineInstr* MI = MBB->Instrs[Cur].get();
+            if (!MI) continue;
+            bool HasNoDef = (MI->Mnemonic.find("DISCARD") == 0 || MI->Mnemonic.find("BLEND") == 0 ||
+                             MI->Mnemonic.find("STORE") == 0 || MI->Mnemonic.find("ST_") == 0);
+            size_t StartOp = (!HasNoDef && !MI->Operands.empty() && MI->Operands[0].IsDef) ? 1 : 0;
+            for (size_t k = StartOp; k < MI->Operands.size(); ++k) {
+                if (MI->Operands[k].Kind == MachineOperand::MO_Register) {
+                    auto It = DefIdx.find(MI->Operands[k].RegNum);
+                    if (It != DefIdx.end() && KeepBefore.insert(It->second).second) {
+                        Worklist.push_back(It->second);
+                    }
+                }
+            }
+        }
+        bool AnyToSink = false;
+        for (size_t i = 0; i < AtestIdx; ++i) {
+            if (!KeepBefore.count(i)) { AnyToSink = true; break; }
+        }
+        if (AnyToSink) {
+            std::vector<std::unique_ptr<MachineInstr>> Sunk;
+            std::vector<std::unique_ptr<MachineInstr>> Rebuilt;
+            Rebuilt.reserve(MBB->Instrs.size());
+            for (size_t i = 0; i < MBB->Instrs.size(); ++i) {
+                if (i < AtestIdx && !KeepBefore.count(i)) {
+                    Sunk.push_back(std::move(MBB->Instrs[i]));
+                } else {
+                    Rebuilt.push_back(std::move(MBB->Instrs[i]));
+                    if (i == AtestIdx) {
+                        for (auto& S : Sunk) {
+                            if (S && (!S->ClampMod.empty() || S->Mnemonic.find("CSEL") == 0)) {
+                                Rebuilt.push_back(std::move(S));
+                            }
+                        }
+                        for (auto& S : Sunk) {
+                            if (S) Rebuilt.push_back(std::move(S));
+                        }
+                        Sunk.clear();
+                    }
+                }
+            }
+            MBB->Instrs = std::move(Rebuilt);
+            Changed = true;
+        }
+        // Place post-ATEST alpha clamp/CSEL ahead of independent RGB FADD/FMA (matching r54p3).
+        size_t NewAtest = MBB->Instrs.size();
+        size_t NewBlend = MBB->Instrs.size();
+        for (size_t i = 0; i < MBB->Instrs.size(); ++i) {
+            if (!MBB->Instrs[i]) continue;
+            if (NewAtest == MBB->Instrs.size() && MBB->Instrs[i]->Mnemonic == "ATEST") NewAtest = i;
+            else if (NewAtest < MBB->Instrs.size() && MBB->Instrs[i]->Mnemonic.find("BLEND") == 0) { NewBlend = i; break; }
+        }
+        if (NewAtest + 2 < NewBlend) {
+            std::vector<std::unique_ptr<MachineInstr>> AlphaPost;
+            std::vector<std::unique_ptr<MachineInstr>> ColorPost;
+            for (size_t i = NewAtest + 1; i < NewBlend; ++i) {
+                MachineInstr* MI = MBB->Instrs[i].get();
+                if (MI && (!MI->ClampMod.empty() || MI->Mnemonic.find("CSEL") == 0)) {
+                    AlphaPost.push_back(std::move(MBB->Instrs[i]));
+                } else {
+                    ColorPost.push_back(std::move(MBB->Instrs[i]));
+                }
+            }
+            if (!AlphaPost.empty() && !ColorPost.empty()) {
+                size_t pos = NewAtest + 1;
+                for (auto& A : AlphaPost) MBB->Instrs[pos++] = std::move(A);
+                for (auto& C : ColorPost) MBB->Instrs[pos++] = std::move(C);
+                Changed = true;
             }
         }
     }
