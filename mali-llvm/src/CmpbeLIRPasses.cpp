@@ -3820,24 +3820,79 @@ static const cmpbep_pass_table_entry SPIRV_Late_Table[27] = {
     { &desc_spirv_per_stage_caching,                 cmpbep_should_run_per_stage_caching,    0 },
 };
 
+static std::string summarizeLirNode(const cmpbe_node& n) {
+    std::ostringstream oss;
+    oss << "%" << n.id << " = op" << static_cast<int>(n.op)
+        << " c=" << n.num_components << " w=" << n.bit_width;
+    if (!n.sub_pred.empty()) oss << " pred=" << n.sub_pred;
+    for (uint32_t a : n.args) oss << " %" << a;
+    return oss.str();
+}
+
 int cmpbep_run_pass(cmpbep_pass_manager_context* pm_ctx, const cmpbep_pass_desc* desc) {
     if (!pm_ctx || !desc) return 2;
-    pm_ctx->shader_ctx->executed_lir_passes.push_back(desc->name);
+    cmpbe_shader_context* ctx = pm_ctx->shader_ctx;
+    if (ctx->debug_opts.Stopped) return 0;
+
+    std::unordered_map<uint32_t, std::string> preSnap;
+    if (ctx->debug_opts.DebugAttribution) {
+        for (const auto& BB : ctx->lir.blocks) {
+            for (const auto& N : BB.nodes) {
+                if (!N.erased) preSnap[N.id] = summarizeLirNode(N);
+            }
+        }
+    }
+
+    ctx->executed_lir_passes.push_back(desc->name);
     int rc = 0;
     if (desc->fn) {
         rc = desc->fn(pm_ctx);
     }
-    if (pm_ctx->shader_ctx->emit_bisect) {
-        size_t activeNodes = 0;
-        for (const auto& BB : pm_ctx->shader_ctx->lir.blocks) {
-            for (const auto& N : BB.nodes) {
-                if (!N.erased) activeNodes++;
+
+    if (ctx->debug_opts.DebugAttribution) {
+        for (auto& BB : ctx->lir.blocks) {
+            for (auto& N : BB.nodes) {
+                if (N.erased) continue;
+                auto it = preSnap.find(N.id);
+                if (it == preSnap.end()) {
+                    N.attr.recordCreation(ctx->debug_opts.NextLirAttrId++, 'L', desc->name);
+                } else if (it->second != summarizeLirNode(N)) {
+                    N.attr.recordTouch(desc->name);
+                }
             }
         }
-        std::cout << "[BISECT:LIR] step=" << pm_ctx->shader_ctx->executed_lir_passes.size()
+    }
+
+    size_t activeNodes = 0;
+    for (const auto& BB : ctx->lir.blocks) {
+        for (const auto& N : BB.nodes) {
+            if (!N.erased) activeNodes++;
+        }
+    }
+    if (ctx->emit_bisect) {
+        std::cout << "[BISECT:LIR] step=" << ctx->executed_lir_passes.size()
                   << " pass=" << desc->name
-                  << " bbs=" << pm_ctx->shader_ctx->lir.blocks.size()
+                  << " bbs=" << ctx->lir.blocks.size()
                   << " insts=" << activeNodes << "\n";
+    }
+    if (ctx->debug_opts.shouldEmitPass("lir", desc->name)) {
+        std::cout << "=== [CMPBE LIR PASS #" << ctx->executed_lir_passes.size()
+                  << ": " << desc->name << "] BBs=" << ctx->lir.blocks.size()
+                  << " LIRNodes=" << activeNodes << " ===\n";
+        for (const auto& BB : ctx->lir.blocks) {
+            std::cout << BB.name << ":\n";
+            for (const auto& N : BB.nodes) {
+                if (N.erased) continue;
+                std::cout << "  " << summarizeLirNode(N);
+                if (ctx->debug_opts.DebugAttribution) {
+                    std::cout << N.attr.formatComment();
+                }
+                std::cout << "\n";
+            }
+        }
+    }
+    if (ctx->debug_opts.shouldStopAfter(desc->name)) {
+        ctx->debug_opts.Stopped = true;
     }
     return rc;
 }
@@ -4841,12 +4896,31 @@ int lir2llvm(cmpbep_pass_manager_context* pm_ctx) {
 
     populateLLVMModuleFromLIR(ctx, *ctx->llvm_module);
 
-    if (ctx->emit_bisect && !ctx->llvm_module->Functions.empty()) {
-        const auto* F = ctx->llvm_module->Functions.front().get();
-        size_t insts = 0;
-        for (const auto& BB : F->Blocks) insts += BB->InstList.size();
-        std::cout << "[BISECT:LIR2LLVM] step=00 pass=lir2llvm bbs=" << F->Blocks.size()
-                  << " insts=" << insts << "\n";
+    if (!ctx->llvm_module->Functions.empty()) {
+        auto* F = ctx->llvm_module->Functions.front().get();
+        ctx->llvm_module->DebugOpts = &ctx->debug_opts;
+        F->DebugOpts = &ctx->debug_opts;
+        F->getMachineFunction().DebugOpts = &ctx->debug_opts;
+        if (ctx->debug_opts.DebugAttribution) {
+            for (auto& BB : F->Blocks) {
+                for (auto& I : BB->InstList) {
+                    I->Attr.recordCreation(ctx->debug_opts.NextIrAttrId++, 'I', "lir2llvm");
+                }
+            }
+        }
+        if (ctx->emit_bisect) {
+            size_t insts = 0;
+            for (const auto& BB : F->Blocks) insts += BB->InstList.size();
+            std::cout << "[BISECT:LIR2LLVM] step=00 pass=lir2llvm bbs=" << F->Blocks.size()
+                      << " insts=" << insts << "\n";
+        }
+        if (ctx->debug_opts.shouldEmitPass("llvm-ir", "lir2llvm")) {
+            std::cout << "=== [LIR2LLVM PASS: lir2llvm] LLVM IR ===\n"
+                      << F->printIR(ctx->debug_opts.DebugAttribution);
+        }
+        if (ctx->debug_opts.shouldStopAfter("lir2llvm")) {
+            ctx->debug_opts.Stopped = true;
+        }
     }
 
     // Snapshot 1: Vector LLVM IR right after lir2llvm (before MaliScalarizer)
@@ -4898,6 +4972,7 @@ static mali::PassConfig mapStageToPassConfig(const cmpbe_shader_context* ctx) {
 // 0x01c7c140 (r55p0: 0x004dfe10): cmpbep_bfr_run_llvm_backend
 int cmpbep_bfr_run_llvm_backend(cmpbe_shader_context* ctx) {
     if (!ctx || !ctx->llvm_module) return 2;
+    if (ctx->debug_opts.Stopped) return 0;
 
     llvm::Triple TT("valhall-unknown-unknown");
     ctx->llvm_module->setTargetTriple(TT);

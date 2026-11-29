@@ -537,6 +537,7 @@ struct cmpbe_node {
     uint32_t continue_bb = 0;
     uint32_t use_count = 0;
     bool erased = false;
+    mali::PassAttribution attr;
 };
 
 struct cmpbe_lir_bb {
@@ -654,6 +655,7 @@ struct cmpbe_shader_context {
     bool per_stage_cache_hit = false;
     bool reference_r55p0 = true;
     bool emit_bisect = false;
+    mali::PassDebugOptions debug_opts;
     bool denorm_ftz_32 = false;
     uint32_t spirv_version = 0x00010500u;
     uint32_t output_vertices = 0;

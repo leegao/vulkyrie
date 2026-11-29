@@ -152,13 +152,57 @@ PreservedAnalyses SimplifyCFGPass::run(Function& F, FunctionAnalysisManager&) {
                         ++pit;
                     }
                     Changed = true;
-                } else if (TrueBB && FalseBB && TrueBB->InstList.size() <= 2 &&
+                } else if (TrueBB && FalseBB && TrueBB != BB && FalseBB != BB &&
+                    TrueBB->InstList.size() <= 2 &&
                     !TrueBB->InstList.empty() &&
                     (TrueBB->InstList[0]->IntrinsicName == "llvm.mali.discard" ||
                      TrueBB->InstList[0]->IntrinsicName == "llvm.bifrost.2508")) {
+                    Value* CondVal = Term->getOperand(0);
                     TrueBB->InstList[0]->Operands.clear();
-                    TrueBB->InstList[0]->addOperand(Term->getOperand(0));
+                    TrueBB->InstList[0]->addOperand(CondVal);
                     TrueBB->InstList[0]->setMetadataTag("conditional.discard", "folded");
+
+                    // Hoist predicated discard into BB and rewrite condbr -> br FalseBB
+                    // when TrueBB is exclusively reached from BB and unreferenced by PHIs.
+                    bool TrueOnlyPred = (TrueBB->Predecessors.size() == 1 && TrueBB->Predecessors[0] == BB);
+                    bool TruePhiRef = false;
+                    for (const auto& AnyBB : F.Blocks) {
+                        for (const auto& AnyI : AnyBB->InstList) {
+                            if (AnyI->OpcodeName == "phi") {
+                                for (const auto& inc : AnyI->PhiIncoming) {
+                                    if (inc.first == TrueBB) { TruePhiRef = true; break; }
+                                }
+                            }
+                            if (TruePhiRef) break;
+                        }
+                        if (TruePhiRef) break;
+                    }
+                    if (TrueOnlyPred && !TruePhiRef) {
+                        auto DiscInst = std::move(TrueBB->InstList[0]);
+                        TrueBB->InstList.erase(TrueBB->InstList.begin());
+                        BB->insertBeforeTerminator(std::move(DiscInst));
+                        for (Value* op : Term->Operands) {
+                            if (op) op->removeUser(Term);
+                        }
+                        Term->OpcodeName = "br";
+                        Term->Operands.clear();
+                        Term->addOperand(FalseBB);
+                        BB->Successors.clear();
+                        BB->Successors.push_back(FalseBB);
+                        // Remove TrueBB from any successor's Predecessors and erase TrueBB
+                        for (auto& AnyBB : F.Blocks) {
+                            AnyBB->Predecessors.erase(
+                                std::remove(AnyBB->Predecessors.begin(), AnyBB->Predecessors.end(), TrueBB),
+                                AnyBB->Predecessors.end());
+                        }
+                        for (size_t k = 0; k < F.Blocks.size(); ++k) {
+                            if (F.Blocks[k].get() == TrueBB) {
+                                F.Blocks.erase(F.Blocks.begin() + static_cast<long>(k));
+                                if (k < bbi) --bbi;
+                                break;
+                            }
+                        }
+                    }
                     Changed = true;
                 }
             }
@@ -223,9 +267,11 @@ PreservedAnalyses SimplifyCFGPass::run(Function& F, FunctionAnalysisManager&) {
         if (!I) return false;
         const std::string& op = I->OpcodeName;
         if (op == "add" || op == "sub" || op == "mul" || op == "fadd" || op == "fsub" ||
-            op == "fmul" || op == "and" || op == "or" || op == "xor" || op == "shl" ||
+            op == "fmul" || op == "fneg" || op == "and" || op == "or" || op == "xor" || op == "shl" ||
             op == "lshr" || op == "ashr" || op == "fcmp" || op == "icmp" || op == "select" ||
-            op == "bitcast" || op == "sitofp" || op == "uitofp" || op == "fptosi" || op == "fptoui") {
+            op == "bitcast" || op == "sitofp" || op == "uitofp" || op == "fptosi" || op == "fptoui" ||
+            op == "zext" || op == "sext" || op == "trunc" || op == "fptrunc" || op == "fpext" ||
+            op == "extractelement" || op == "insertelement") {
             return true;
         }
         if (op == "call") {
@@ -2343,12 +2389,8 @@ bool DummyModulePass::runOnModule(Module& M) {
                 hist[k]++;
             }
         }
-        for (size_t idx = 0; idx < LastExecutedNewPMPasses.size(); ++idx) {
-            std::cout << "[BISECT:NEWPM] step=" << (idx + 1)
-                      << " pass=" << LastExecutedNewPMPasses[idx]
-                      << " bbs=" << F->Blocks.size() << " insts=" << totalInsts << "\n";
-        }
-        std::cout << "[BISECT:NEWPM_EXIT] bbs=" << F->Blocks.size() << " insts=" << totalInsts << " hist={";
+        std::cout << "[BISECT:NEWPM_EXIT] pass=DummyModulePassExit bbs=" << F->Blocks.size()
+                  << " insts=" << totalInsts << " hist={";
         bool first = true;
         for (const auto& kv : hist) {
             if (!first) std::cout << ", ";
@@ -2358,6 +2400,16 @@ bool DummyModulePass::runOnModule(Module& M) {
         std::cout << "}\n";
     }
 
+    if (M.DebugOpts && !M.DebugOpts->Stopped && !M.Functions.empty()) {
+        const Function* F = M.Functions.front().get();
+        if (M.DebugOpts->shouldEmitPass("llvm-ir", "DummyModulePassExit")) {
+            std::cout << "=== [NewPM PASS: DummyModulePassExit] LLVM IR ===\n"
+                      << F->printIR(M.DebugOpts->DebugAttribution);
+        }
+        if (M.DebugOpts->shouldStopAfter("DummyModulePassExit")) {
+            M.DebugOpts->Stopped = true;
+        }
+    }
     for (auto& F : M.Functions) {
         if (!F->isDeclaration() && !F->IsPilotShader) {
             auto* MD = M.getOrInsertNamedMetadata("mali.ir.snapshot.after_newpm");

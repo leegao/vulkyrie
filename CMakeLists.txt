@@ -66,7 +66,24 @@ if(LLVM21_ZSTD_LIB)
 endif()
 
 add_subdirectory(mali-llvm)
-add_subdirectory(oracles)
+
+# Shortcut: if a prebuilt panthor_r54p3_oracle is present under
+# third_party/prebuilts/oracles/, stage it directly into build/oracles/
+# instead of building the oracles submodule from scratch.
+set(PREBUILT_R54_ORACLE "${REPO_ROOT}/third_party/prebuilts/oracles/panthor_r54p3_oracle")
+if(EXISTS "${PREBUILT_R54_ORACLE}")
+    message(STATUS "Using prebuilt panthor_r54p3_oracle: ${PREBUILT_R54_ORACLE}")
+    file(MAKE_DIRECTORY "${CMAKE_BINARY_DIR}/oracles")
+    file(GLOB _prebuilt_oracle_files "${REPO_ROOT}/third_party/prebuilts/oracles/*")
+    foreach(_oracle_file IN LISTS _prebuilt_oracle_files)
+        get_filename_component(_oracle_name "${_oracle_file}" NAME)
+        file(CREATE_LINK "${_oracle_file}" "${CMAKE_BINARY_DIR}/oracles/${_oracle_name}" SYMBOLIC)
+    endforeach()
+elseif(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/oracles/CMakeLists.txt")
+    add_subdirectory(oracles)
+else()
+    message(WARNING "Neither ${PREBUILT_R54_ORACLE} nor oracles/CMakeLists.txt found; skipping oracles.")
+endif()
 
 find_package(Python3 COMPONENTS Interpreter)
 if(Python3_Interpreter_FOUND)

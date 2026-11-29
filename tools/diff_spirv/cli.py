@@ -20,7 +20,10 @@ from .runners import (
     run_r55_oracle,
 )
 from .sideband import format_sideband_comparison
+from .passes.registry import discover_passes
+from .shrink import shrink_diverging_shader
 from .sweep import run_corpus_sweep, run_tar_sample_sweep
+from .waterfall import format_waterfall_report, run_waterfall_diff, run_waterfall_sweep
 
 
 def _format_opcode_histogram(r54_insts, r55_insts, vm_insts) -> str:
@@ -142,6 +145,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--bisect", action="store_true", help="Run multi-layer pipeline bisection (ddk r54p3 vs mali-llvm)")
     p.add_argument("--pass", dest="pass_filter", default=None, help="Optional pass name for r54p3 IR drill-down in --bisect")
     p.add_argument("--stop-at", dest="stop_at", default=None, help="Stop r54p3 oracle at pass <name> and emit its IR in --bisect")
+    p.add_argument("--waterfall", action="store_true", help="Run first-divergence waterfall across matched passes with side-by-side canonical IR")
+    p.add_argument("--full-waterfall", action="store_true", help="Check all waterfall passes without stopping at first divergence")
+    p.add_argument("--shrink", action="store_true", help="Shrink a diverging shader with spirv-reduce (requires single shader)")
+    p.add_argument("--shrink-out", default=None, help="Output path for shrunk .spv shader (default: <shader>.reduced.spv)")
+    p.add_argument("--list-passes", action="store_true", help="List hookable passes on panthor_r54p3_oracle and mali-valhall-opt")
     p.add_argument("--json-out", default=None, help="Write structured sweep or bisect JSON report to path")
     p.add_argument("--jobs", type=int, default=4, help="Parallel worker threads for sweeps (default: 4)")
     p.add_argument("--timeout", type=int, default=20, help="Per-shader compiler timeout in seconds (default: 20)")
@@ -168,6 +176,76 @@ def main(argv: Optional[List[str]] = None) -> int:
         r55_lib_dir=args.r55_lib_dir,
     )
     stage = args.stage or args.stage_pos or "auto"
+
+    if args.list_passes:
+        o_passes, vm_passes = discover_passes(paths.r54_oracle, paths.mali_llvm)
+        print("=== panthor_r54p3_oracle passes ===")
+        for sec, plist in o_passes.items():
+            print(f"[{sec}] ({len(plist)}): {', '.join(plist)}")
+        print("\n=== mali-valhall-opt passes ===")
+        for sec, plist in vm_passes.items():
+            print(f"[{sec}] ({len(plist)}): {', '.join(plist)}")
+        return 0
+
+    if args.waterfall:
+        if args.spv_dir:
+            spv_files = sorted(str(p) for p in Path(args.spv_dir).rglob("*.spv"))
+            _, report = run_waterfall_sweep(
+                paths,
+                spv_files,
+                jobs=args.jobs,
+                timeout_sec=args.timeout,
+                json_out=args.json_out,
+                stop_on_first=not args.full_waterfall,
+            )
+            print(report)
+            return 0
+        if not args.shader:
+            parser.error("--waterfall requires <shader.spv> or --dir <dir>")
+        wres = run_waterfall_diff(
+            paths,
+            args.shader,
+            stage=stage,
+            timeout_sec=args.timeout,
+            debug_attribution=True,
+            stop_on_first=not args.full_waterfall,
+        )
+        print(format_waterfall_report(wres, max_rows=args.max_rows, show_attribution=True))
+        if args.shrink and wres.first_divergence is not None:
+            out_spv = args.shrink_out or (args.shader + ".reduced.spv")
+            sres = shrink_diverging_shader(
+                repo_root,
+                paths,
+                args.shader,
+                out_spv,
+                target_pass=wres.first_divergence.pass_name,
+                stage=stage,
+            )
+            print(
+                f"\n[SHRINK] ok={sres.ok} | {sres.orig_bytes}B -> {sres.reduced_bytes}B "
+                f"({sres.reduction_pct:.1f}% reduction) | out={sres.output_path}"
+                + (f" | note={sres.error}" if sres.error else "")
+            )
+        return 0
+
+    if args.shrink:
+        if not args.shader:
+            parser.error("--shrink requires <shader.spv>")
+        out_spv = args.shrink_out or (args.shader + ".reduced.spv")
+        sres = shrink_diverging_shader(
+            repo_root,
+            paths,
+            args.shader,
+            out_spv,
+            target_pass=args.pass_filter,
+            stage=stage,
+        )
+        print(
+            f"[SHRINK] ok={sres.ok} | {sres.orig_bytes}B -> {sres.reduced_bytes}B "
+            f"({sres.reduction_pct:.1f}% reduction) | out={sres.output_path}"
+            + (f" | note={sres.error}" if sres.error else "")
+        )
+        return 0 if sres.ok else 1
 
     if args.bisect:
         if args.tar_path:

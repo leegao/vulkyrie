@@ -126,13 +126,14 @@ public:
     uint64_t EncodedMachineWord = 0;
     bool ForceModifier = false;
     bool IsMessagePassing = false;
+    PassAttribution Attr;
 
     explicit MachineInstr(uint32_t Op = 0, std::string M = "NOP")
         : Opcode(Op), Mnemonic(std::move(M)) {}
     unsigned getNumExplicitOperands() const { return static_cast<unsigned>(Operands.size()); }
     void addOperand(const MachineOperand& MO) { Operands.push_back(MO); }
 
-    std::string print() const {
+    std::string print(bool IncludeAttr = false) const {
         std::ostringstream oss;
         oss << Mnemonic << ClampMod << UpdateModeMod;
         if (ForceModifier) oss << ".force";
@@ -149,6 +150,9 @@ public:
         }
         for (size_t i = 0; i < Operands.size(); ++i) {
             oss << (i == 0 ? " " : ", ") << Operands[i].print();
+        }
+        if (IncludeAttr) {
+            oss << Attr.formatComment();
         }
         return oss.str();
     }
@@ -196,6 +200,7 @@ public:
     bool ReferenceR55p0 = true;
     bool DenormFTZ32 = false;
     bool EmitBisect = false;
+    PassDebugOptions* DebugOpts = nullptr;
     bool HasControlBarrier = false;
     bool HasSubgroupOps = false;
     uint32_t SpirvVersion = 0x00010500u;
@@ -212,6 +217,19 @@ public:
     uint32_t createVirtualRegister() {
         NumVirtualRegs++;
         return NextVReg++;
+    }
+
+    std::string printMIR(bool IncludeAttr = false) const {
+        std::ostringstream oss;
+        std::string FnName = IRFunc ? IRFunc->getName().str() : "__start";
+        oss << "# Machine code for function " << FnName << ":\n";
+        for (const auto& MBB : Blocks) {
+            oss << "bb." << MBB->Number << " (" << MBB->Name << "):\n";
+            for (const auto& MI : MBB->Instrs) {
+                oss << "  " << MI->print(IncludeAttr) << "\n";
+            }
+        }
+        return oss.str();
     }
 
     MachineBasicBlock* CreateMachineBasicBlock(const std::string& N = "mbb") {

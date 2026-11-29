@@ -34,19 +34,49 @@ bool MaliFunctionPassManager::runOnFunction(Function& F) {
     if (F.isDeclaration()) return false;
     bool Changed = false;
     for (const auto& Step : Steps) {
+        if (F.DebugOpts && F.DebugOpts->Stopped) break;
         auto& PE = ParentPM.getPassEntry(Step.PassIndex);
         ParentPM.logPassExecution(PE.Argument, Name + "(" + F.getName().str() + ")");
         if (PE.Instance) {
             if (auto* FP = dynamic_cast<FunctionPass*>(PE.Instance.get())) {
+                auto& MF = F.getMachineFunction();
+                std::unordered_map<const MachineInstr*, std::string> PreSnap;
+                if (F.DebugOpts && F.DebugOpts->DebugAttribution && !F.IsPilotShader) {
+                    for (const auto& MBB : MF.Blocks) {
+                        for (const auto& MI : MBB->Instrs) {
+                            PreSnap[MI.get()] = MI->print(false);
+                        }
+                    }
+                }
                 Changed |= FP->runOnFunction(F);
-                if (F.EmitBisect && !F.IsPilotShader) {
-                    const auto& MF = F.getMachineFunction();
-                    if (!MF.Blocks.empty()) {
+                std::string CanonName = canonicalizeOraclePassName(PE.Argument);
+                if (!F.IsPilotShader && !MF.Blocks.empty()) {
+                    if (F.DebugOpts && F.DebugOpts->DebugAttribution) {
+                        for (const auto& MBB : MF.Blocks) {
+                            for (const auto& MI : MBB->Instrs) {
+                                auto It = PreSnap.find(MI.get());
+                                if (It == PreSnap.end()) {
+                                    MI->Attr.recordCreation(F.DebugOpts->NextMirAttrId++, 'M', CanonName);
+                                } else if (It->second != MI->print(false)) {
+                                    MI->Attr.recordTouch(CanonName);
+                                }
+                            }
+                        }
+                    }
+                    if (F.EmitBisect) {
                         size_t miCount = 0;
                         for (const auto& MBB : MF.Blocks) miCount += MBB->Instrs.size();
-                        std::cout << "[BISECT:MIR] pass=" << PE.Argument
+                        std::cout << "[BISECT:MIR] pass=" << CanonName
                                   << " bbs=" << MF.Blocks.size()
                                   << " insts=" << miCount << "\n";
+                    }
+                    if (F.DebugOpts && F.DebugOpts->shouldEmitPass("isa-ir", PE.Argument)) {
+                        std::cout << "=== [PASS: " << CanonName << "] Valhall MachineFunction MIR ===\n"
+                                  << MF.printMIR(F.DebugOpts->DebugAttribution);
+                    }
+                    if (F.DebugOpts && F.DebugOpts->shouldStopAfter(PE.Argument)) {
+                        F.DebugOpts->Stopped = true;
+                        break;
                     }
                 }
             }
@@ -99,6 +129,7 @@ bool MaliModulePassManager::doInitialization(Module& M) {
 bool MaliModulePassManager::runOnModule(Module& M) {
     bool Changed = false;
     for (const auto& Step : Steps) {
+        if (M.DebugOpts && M.DebugOpts->Stopped) break;
         if (Step.IsFPM) {
             MaliFunctionPassManager* FPM = ParentPM.getFPM(Step.Index);
             ParentPM.logPassExecution(FPM->getName(), "MPM_0");
@@ -204,7 +235,7 @@ bool StaticPassManager::run(Module& M) {
     for (Pass* P : CachedAnalysisSlots) {
         if (P) P->releaseMemory();
     }
-    if (M.EmitBisect && !M.Functions.empty()) {
+    if (M.EmitBisect && !(M.DebugOpts && M.DebugOpts->Stopped) && !M.Functions.empty()) {
         const auto& MF = M.Functions.front()->getMachineFunction();
         size_t totalInstrs = 0;
         size_t totalClauses = 0;

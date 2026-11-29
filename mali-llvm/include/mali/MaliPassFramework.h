@@ -177,8 +177,71 @@ public:
 
     PreservedAnalyses run(IRUnitT& IR, AnalysisManagerT& AM, ExtraArgTs... ExtraArgs) {
         for (auto& P : Passes) {
-            ExecutionTrace.push_back(P->name().str());
+            std::string PassName = P->name().str();
+            bool IsAdaptor = (PassName == "ModuleToFunctionPassAdaptor" ||
+                              PassName == "FunctionToLoopPassAdaptor");
+            PassDebugOptions* Opts = nullptr;
+            bool Bisect = false;
+            Function* TargetFn = nullptr;
+            if constexpr (std::is_same_v<IRUnitT, Function>) {
+                Opts = IR.DebugOpts;
+                Bisect = IR.EmitBisect && !IR.IsPilotShader;
+                TargetFn = &IR;
+            } else if constexpr (std::is_same_v<IRUnitT, Module>) {
+                Opts = IR.DebugOpts;
+                Bisect = IR.EmitBisect;
+                if (!IR.Functions.empty() && !IR.Functions.front()->IsPilotShader) {
+                    TargetFn = IR.Functions.front().get();
+                }
+            }
+            if (Opts && Opts->Stopped) {
+                break;
+            }
+
+            std::unordered_map<const Instruction*, std::string> PreSnap;
+            if (!IsAdaptor && TargetFn && Opts && Opts->DebugAttribution) {
+                for (const auto& BB : TargetFn->Blocks) {
+                    for (const auto& I : BB->InstList) {
+                        PreSnap[I.get()] = I->print(false);
+                    }
+                }
+            }
+
+            ExecutionTrace.push_back(PassName);
             P->run(IR, AM, ExtraArgs...);
+
+            if (!IsAdaptor && TargetFn) {
+                std::string CanonName = canonicalizeOraclePassName(PassName);
+                if (Opts && Opts->DebugAttribution) {
+                    for (const auto& BB : TargetFn->Blocks) {
+                        for (const auto& I : BB->InstList) {
+                            auto It = PreSnap.find(I.get());
+                            if (It == PreSnap.end()) {
+                                I->Attr.recordCreation(Opts->NextIrAttrId++, 'I', CanonName);
+                            } else if (It->second != I->print(false)) {
+                                I->Attr.recordTouch(CanonName);
+                            }
+                        }
+                    }
+                }
+                if (Bisect) {
+                    size_t InstCount = 0;
+                    for (const auto& BB : TargetFn->Blocks) InstCount += BB->InstList.size();
+                    uint32_t StepNum = Opts ? ++Opts->NewPMStepCounter : 0;
+                    std::cout << "[BISECT:NEWPM] step=" << StepNum
+                              << " pass=" << CanonName
+                              << " bbs=" << TargetFn->Blocks.size()
+                              << " insts=" << InstCount << "\n";
+                }
+                if (Opts && Opts->shouldEmitPass("llvm-ir", PassName)) {
+                    std::cout << "=== [NewPM PASS: " << CanonName << "] LLVM IR ===\n"
+                              << TargetFn->printIR(Opts->DebugAttribution);
+                }
+                if (Opts && Opts->shouldStopAfter(PassName)) {
+                    Opts->Stopped = true;
+                    break;
+                }
+            }
         }
         return PreservedAnalyses::all();
     }

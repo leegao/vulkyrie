@@ -112,13 +112,116 @@ static void printShaderStageE2EReport(const cmpbe::cmpbe_shader_context& ctx) {
     std::cout << "\n";
 }
 
+
+static void printHookablePasses() {
+    std::cout << "[LIR]\n"
+              << "  alloca2const\n"
+              << "  conditional_select\n"
+              << "  constant_fold_blocks\n"
+              << "  cse_nodes\n"
+              << "  forward_tls_const\n"
+              << "  geometry_static_vertex_count\n"
+              << "  inline_functions\n"
+              << "  legalize_cfg\n"
+              << "  loop_unroll\n"
+              << "  mem2reg\n"
+              << "  mix_fast_path\n"
+              << "  narrow_tl_wl\n"
+              << "  cmpbep_noperspective_interpolation\n"
+              << "  no_index_buffer_variant\n"
+              << "  optimize_basic_block_joins\n"
+              << "  optimize_basic_block_sequences\n"
+              << "  optimize_memcpy\n"
+              << "  optimize_precision\n"
+              << "  pre_expand_optimize\n"
+              << "  program_metadata_pass\n"
+              << "  range_analysis\n"
+              << "  reassociate_nodes\n"
+              << "  remove_dead_code\n"
+              << "  remove_per_vertex_passthroughs\n"
+              << "  remove_redundant_st_tile\n"
+              << "  remove_undefs\n"
+              << "  rewrite_sampler_transform_variant\n"
+              << "  shrink_phis\n"
+              << "  simplify_nodes\n"
+              << "  split_blocks\n"
+              << "  tls2alloca\n"
+              << "  transform_for_multiview\n"
+              << "  split_vector_combine\n"
+              << "  varying_precision\n"
+              << "  vectorizer\n"
+              << "  workgroup2alloca\n"
+              << "  spirv_addr_alloc\n"
+              << "  spirv_per_stage_caching\n"
+              << "  coalesce_fifo_attributes\n"
+              << "  normalize_before_llvm\n\n"
+              << "[LIR2LLVM]\n"
+              << "  lir2llvm\n"
+              << "  DummyModulePass\n\n"
+              << "[NewPM(Module)]\n"
+              << "  ValhallOptimizeFunctionCall\n"
+              << "  MaliIDVSVariants\n"
+              << "  MaliPilotShader\n"
+              << "  ValhallOptimizeFunctionCallArgs\n"
+              << "  MaliIndexAllocation\n"
+              << "  mali-sink-eos-intrinsics\n"
+              << "  mali-expand-lib-calls\n"
+              << "  MaliUniformAllocation\n\n"
+              << "[NewPM(Function)]\n"
+              << "  MaliTexGatherOptimize\n"
+              << "  MaliOptimizeNode\n"
+              << "  MaliScalarizer\n"
+              << "  mali-simplifycfg\n"
+              << "  mali-latesimplifycfg\n"
+              << "  MaliIC\n"
+              << "  mali-loop-schedule\n"
+              << "  MaliOptimizeDiscard\n"
+              << "  MaliDeadVectorElementRemoval\n"
+              << "  MaliLoadStoreVectorizer\n"
+              << "  MaliSplitSelects\n"
+              << "  DCEPass\n"
+              << "  GVNPass\n"
+              << "  SLPVectorizerPass\n"
+              << "  LoopUnrollPass\n"
+              << "  EarlyCSEPass\n"
+              << "  ADCEPass\n"
+              << "  DummyModulePassExit\n\n"
+              << "[Valhall-MIR]\n"
+              << "  ValhallDAGToDAGISel\n"
+              << "  ValhallTexCombine\n"
+              << "  ValhallMachineOptimizeNode\n"
+              << "  ValhallAllocateFAU\n"
+              << "  ValhallConstCSE\n"
+              << "  ValhallOptimizeRegSequence\n"
+              << "  ValhallPropagateOutputModifiers\n"
+              << "  ValhallPropagateInputModifiers\n"
+              << "  ValhallPeepholeOptimizer\n"
+              << "  ValhallSmallConstantPropagation\n"
+              << "  ValhallGlobalConstProp\n"
+              << "  ValhallExpandBlend\n"
+              << "  ValhallBreakLiveRange\n"
+              << "  ValhallCreateImmSequence\n"
+              << "  ValhallUnspiller\n"
+              << "  ValhallSIMDStateSaveRestore\n"
+              << "  ValhallPostRALICM\n"
+              << "  ValhallInstructionPatcher\n"
+              << "  ValhallPostRAOptimizeNode\n"
+              << "  ValhallConvergence\n"
+              << "  ValhallFinalize\n";
+}
+
 int main(int argc, char** argv) {
     std::string cpu = "tTIx.r0p0";
     std::string custom_spirv_path;
     std::string stage_arg;
+    std::string emit_mode;
+    std::string stop_at_pass;
+    std::vector<std::string> pass_filters;
     bool dump_all_gens = false;
     bool ref_r55p0 = true;
     bool emit_bisect = false;
+    bool debug_attribution = false;
+    bool list_passes = false;
     bool explicit_cpu = false;
 
     for (int i = 1; i < argc; ++i) {
@@ -135,6 +238,22 @@ int main(int argc, char** argv) {
             custom_spirv_path = argv[++i];
         } else if (arg == "--stage" && i + 1 < argc) {
             stage_arg = argv[++i];
+        } else if (arg == "--emit" && i + 1 < argc) {
+            emit_mode = argv[++i];
+            if (emit_mode == "bisect") emit_bisect = true;
+        } else if ((arg == "--pass" || arg == "--passes") && i + 1 < argc) {
+            std::string raw = argv[++i];
+            std::stringstream ss(raw);
+            std::string item;
+            while (std::getline(ss, item, ',')) {
+                if (!item.empty()) pass_filters.push_back(item);
+            }
+        } else if (arg == "--stop-at" && i + 1 < argc) {
+            stop_at_pass = argv[++i];
+        } else if (arg == "--debug-attribution") {
+            debug_attribution = true;
+        } else if (arg == "--list-passes") {
+            list_passes = true;
         } else if (arg == "--verify-all-gens") {
             dump_all_gens = true;
         } else if (arg == "--emit-bisect") {
@@ -142,11 +261,19 @@ int main(int argc, char** argv) {
         }
     }
 
-    std::cout << "======================================================================\n";
-    std::cout << " ARM Mali Valhall (r54p3 / r55p0) End-to-End SPIR-V Shader Compiler\n";
-    std::cout << " Full Pipeline: SPIR_Parser -> LIR -> LTO -> lir2llvm ->\n";
-    std::cout << "                MaliScalarizer -> DummyModulePass -> Valhall ISA\n";
-    std::cout << "======================================================================\n\n";
+    if (list_passes) {
+        printHookablePasses();
+        return 0;
+    }
+
+    bool quiet_ir_dump = (!emit_mode.empty() && emit_mode != "isa") || !stop_at_pass.empty();
+    if (!quiet_ir_dump) {
+        std::cout << "======================================================================\n";
+        std::cout << " ARM Mali Valhall (r54p3 / r55p0) End-to-End SPIR-V Shader Compiler\n";
+        std::cout << " Full Pipeline: SPIR_Parser -> LIR -> LTO -> lir2llvm ->\n";
+        std::cout << "                MaliScalarizer -> DummyModulePass -> Valhall ISA\n";
+        std::cout << "======================================================================\n\n";
+    }
 
     if (!custom_spirv_path.empty()) {
         std::ifstream in(custom_spirv_path, std::ios::binary);
@@ -167,6 +294,10 @@ int main(int argc, char** argv) {
         single_ctx.opt_level = 2;
         single_ctx.reference_r55p0 = ref_r55p0;
         single_ctx.emit_bisect = emit_bisect;
+        single_ctx.debug_opts.EmitMode = emit_mode;
+        single_ctx.debug_opts.DebugAttribution = debug_attribution;
+        for (const auto& pf : pass_filters) single_ctx.debug_opts.addPassFilter(pf);
+        if (!stop_at_pass.empty()) single_ctx.debug_opts.setStopAt(stop_at_pass);
         if (stage_arg == "vertex" || stage_arg == "vert") single_ctx.stage = cmpbe::ShaderStage::Vertex;
         else if (stage_arg == "tessellation_control" || stage_arg == "tesc" || stage_arg == "tcs") single_ctx.stage = cmpbe::ShaderStage::TessControl;
         else if (stage_arg == "tessellation_evaluation" || stage_arg == "tese" || stage_arg == "tes") single_ctx.stage = cmpbe::ShaderStage::TessEval;
@@ -183,7 +314,9 @@ int main(int argc, char** argv) {
             std::cerr << "ERROR: cmpbe_v2_compile_multiple_shaders failed with rc=" << rc << "\n";
             return rc;
         }
-        printShaderStageE2EReport(single_ctx);
+        if (!quiet_ir_dump) {
+            printShaderStageE2EReport(single_ctx);
+        }
     } else {
         cmpbe::cmpbe_shader_context vert_ctx;
         vert_ctx.shader_name = "vs_main";

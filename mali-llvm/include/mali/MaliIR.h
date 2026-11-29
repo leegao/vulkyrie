@@ -29,6 +29,7 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
+#include "mali/PassDebug.h"
 
 namespace mali {
 
@@ -321,6 +322,7 @@ public:
     std::vector<std::pair<BasicBlock*, Value*>> PhiIncoming;
     std::vector<Value*> Operands;
     int32_t ByteOffset = 0;
+    PassAttribution Attr;
 
     explicit Instruction(std::string Op, std::string N = "", Type* T = nullptr)
         : Value(std::move(N), T), OpcodeName(std::move(Op)) {}
@@ -405,7 +407,7 @@ public:
         IsExact = Other.IsExact;
     }
 
-    std::string print() const {
+    std::string print(bool IncludeAttr = false) const {
         std::ostringstream oss;
         if (VTy && !VTy->isVoidTy() && !Name.empty()) {
             oss << "%" << Name << " = ";
@@ -436,6 +438,9 @@ public:
         }
         for (const auto& kv : getAllMetadata()) {
             oss << " !" << kv.first;
+        }
+        if (IncludeAttr) {
+            oss << Attr.formatComment();
         }
         return oss.str();
     }
@@ -543,6 +548,7 @@ public:
     bool ReferenceR55p0 = true;
     bool DenormFTZ32 = false;
     bool EmitBisect = false;
+    PassDebugOptions* DebugOpts = nullptr;
     bool HasControlBarrier = false;
     bool HasSubgroupOps = false;
     uint32_t SpirvVersion = 0x00010500u;
@@ -595,13 +601,13 @@ public:
         return Ptr;
     }
 
-    std::string printIR() const {
+    std::string printIR(bool IncludeAttr = false) const {
         std::ostringstream oss;
         oss << "define void @" << Name << "() /* stage=" << StageKind << " */ {\n";
         for (const auto& BB : Blocks) {
             oss << BB->getName().str() << ":\n";
             for (const auto& I : BB->InstList) {
-                oss << "  " << I->print() << "\n";
+                oss << "  " << I->print(IncludeAttr) << "\n";
             }
         }
         oss << "}\n";
@@ -622,6 +628,7 @@ public:
     std::map<std::string, uint64_t> StaticInstrCounters;
 
     bool EmitBisect = false;
+    PassDebugOptions* DebugOpts = nullptr;
     bool HasControlBarrier = false;
     bool HasSubgroupOps = false;
 

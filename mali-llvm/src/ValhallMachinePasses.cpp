@@ -1082,10 +1082,10 @@ bool ValhallDAGToDAGISel::runOnMachineFunction(MachineFunction& MF) {
                                       Intr.find("ceil") != std::string::npos ||
                                       Intr.find("round") != std::string::npos ||
                                       Intr.find("trunc") != std::string::npos);
-                    std::string Mnem = (Intr.find("floor") != std::string::npos) ? "FROUND.f32.floor"
-                                       : (Intr.find("ceil") != std::string::npos) ? "FROUND.f32.ceil"
-                                       : (Intr.find("round") != std::string::npos) ? "FROUND.f32.round"
-                                       : (Intr.find("trunc") != std::string::npos) ? "FROUND.f32.trunc"
+                    std::string Mnem = (Intr.find("floor") != std::string::npos) ? "FROUND.f32.rtn"
+                                       : (Intr.find("ceil") != std::string::npos) ? "FROUND.f32.rtp"
+                                       : (Intr.find("round") != std::string::npos) ? "FROUND.f32.rte"
+                                       : (Intr.find("trunc") != std::string::npos) ? "FROUND.f32.rtz"
                                        : (Intr.find("sqrt") != std::string::npos) ? "FSQRT.f32"
                                        : (Intr.find("frsq") != std::string::npos) ? "FRSQ.f32"
                                        : (Intr.find("exp2") != std::string::npos) ? "FEXP2.f32"
@@ -1597,7 +1597,7 @@ bool ValhallDAGToDAGISel::runOnMachineFunction(MachineFunction& MF) {
                         ATest->addOperand(MachineOperand::CreateFPImm(0.0));
                         ATest->addOperand(MachineOperand::CreateFAU(0, 0));
                         MBB->Instrs.push_back(std::move(ATest));
-                        if (FnHasDiscard && FnLdVarCount > 1) {
+                        if (MF.ReferenceR55p0 && FnHasDiscard && FnLdVarCount > 1) {
                             auto Nop = std::make_unique<MachineInstr>(0x000, "NOP.discard");
                             MBB->Instrs.push_back(std::move(Nop));
                         }
@@ -1613,7 +1613,7 @@ bool ValhallDAGToDAGISel::runOnMachineFunction(MachineFunction& MF) {
                         ATest->addOperand(MachineOperand::CreateFPImm(0.0));
                         ATest->addOperand(MachineOperand::CreateFAU(0, 0));
                         MBB->Instrs.push_back(std::move(ATest));
-                        if (FnHasDiscard && FnLdVarCount > 1) {
+                        if (MF.ReferenceR55p0 && FnHasDiscard && FnLdVarCount > 1) {
                             auto Nop = std::make_unique<MachineInstr>(0x000, "NOP.discard");
                             MBB->Instrs.push_back(std::move(Nop));
                         }
@@ -1804,30 +1804,55 @@ bool ValhallTexCombine::runOnMachineFunction(MachineFunction& MF) {
             }
         }
         {
-            int VarIdx = -1;
-            int TexIdx = -1;
-            bool IsGather = false;
-            bool HasAluBetween = false;
+            // Only fuse LD_VAR_IMM + TEX_SINGLE/TEX_GATHER4 into VAR_TEX_* when the
+            // texture instruction directly consumes LD_VAR_IMM's destination vreg
+            // with no intervening UV transform (CSEL NaN-guard, FMUL, etc.) and no
+            // other uses of that vreg in the block.
             for (size_t i = 0; i < MBB->Instrs.size(); ++i) {
                 const std::string& M = MBB->Instrs[i]->Mnemonic;
-                if (M.find("LD_VAR_IMM.v2") == 0 || M.find("LD_VAR_IMM.v4") == 0) {
-                    VarIdx = static_cast<int>(i);
-                    HasAluBetween = false;
-                } else if (VarIdx >= 0 && (M.find("FMA") == 0 || M.find("FMIN") == 0 || M.find("FMAX") == 0 ||
-                                            M.find("FADD") == 0 || M.find("CUBEFACE") == 0 || M.find("TEX_GRADIENT") == 0)) {
-                    HasAluBetween = true;
-                } else if (VarIdx >= 0 && !HasAluBetween && (M.find("TEX_SINGLE") == 0 || M.find("TEX_GATHER4") == 0)) {
-                    TexIdx = static_cast<int>(i);
-                    IsGather = (M.find("TEX_GATHER4") == 0);
+                if ((M.find("LD_VAR_IMM.v2") != 0 && M.find("LD_VAR_IMM.v4") != 0) ||
+                    MBB->Instrs[i]->Operands.empty() ||
+                    MBB->Instrs[i]->Operands[0].Kind != MachineOperand::MO_Register) {
+                    continue;
+                }
+                uint32_t VarReg = MBB->Instrs[i]->Operands[0].RegNum;
+                int TexIdx = -1;
+                int UseCount = 0;
+                bool Blocked = false;
+                for (size_t j = i + 1; j < MBB->Instrs.size(); ++j) {
+                    const auto& Candidate = MBB->Instrs[j];
+                    const std::string& CM = Candidate->Mnemonic;
+                    bool UsesVarReg = false;
+                    for (size_t opIdx = 1; opIdx < Candidate->Operands.size(); ++opIdx) {
+                        const auto& Op = Candidate->Operands[opIdx];
+                        if (Op.Kind == MachineOperand::MO_Register && Op.RegNum == VarReg) {
+                            UsesVarReg = true;
+                            break;
+                        }
+                    }
+                    if (UsesVarReg) {
+                        UseCount++;
+                        if (TexIdx < 0 && !Blocked &&
+                            (CM.find("TEX_SINGLE") == 0 || CM.find("TEX_GATHER4") == 0)) {
+                            TexIdx = static_cast<int>(j);
+                        }
+                    } else if (TexIdx < 0 &&
+                               (CM.find("CSEL") == 0 || CM.find("FCMP") == 0 ||
+                                CM.find("DISCARD") == 0 || CM.find("BRANCH") == 0 ||
+                                CM.find("LD_VAR_SPECIAL") == 0)) {
+                        Blocked = true;
+                    }
+                }
+                if (TexIdx > static_cast<int>(i) && UseCount == 1 && !Blocked) {
+                    bool IsGather = (MBB->Instrs[TexIdx]->Mnemonic.find("TEX_GATHER4") == 0);
+                    MBB->Instrs[TexIdx]->Mnemonic = IsGather
+                        ? "VAR_TEX_GATHER.skip.sample_store.s.32.2d.gather4_g"
+                        : "VAR_TEX_SINGLE.skip.sample_store.s.32.2d.computed";
+                    MBB->Instrs[TexIdx]->Opcode = IsGather ? 0x68B : 0x689;
+                    MBB->Instrs.erase(MBB->Instrs.begin() + static_cast<long>(i));
+                    Changed = true;
                     break;
                 }
-            }
-            if (VarIdx >= 0 && TexIdx > VarIdx) {
-                MBB->Instrs[TexIdx]->Mnemonic = IsGather ? "VAR_TEX_GATHER.skip.sample_store.s.32.2d.gather4_g"
-                                                         : "VAR_TEX_SINGLE.skip.sample_store.s.32.2d.computed";
-                MBB->Instrs[TexIdx]->Opcode = IsGather ? 0x68B : 0x689;
-                MBB->Instrs.erase(MBB->Instrs.begin() + VarIdx);
-                Changed = true;
             }
         }
     }
@@ -3579,7 +3604,7 @@ bool ValhallFixedWaits::runOnMachineFunction(MachineFunction& MF) {
     // Dependency slot assignment for memory/texture instructions
     for (auto& MBB : MF.Blocks) {
         for (auto& MI : MBB->Instrs) {
-            if (MI->AssignedDepSlot >= 0) continue; // preserve explicit slot1 on second LD_PKA
+            if (MI->AssignedDepSlot >= 0) continue;
             if (MI->Mnemonic.find("BARRIER") == 0) {
                 MI->AssignedDepSlot = 7;
             } else if (MI->Mnemonic.find("LD_ATTR") == 0 || MI->Mnemonic.find("LD_VAR") == 0 ||

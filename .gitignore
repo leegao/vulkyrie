@@ -11,3 +11,7 @@ mkarchive.sh
 unhandled_jit.txt
 mali-llvm/mali-pass-bisect
 mali-llvm/mali-valhall-opt
+third_party/prebuilts/oracles/
+third_party/prebuilts/spirv-tools/*
+!third_party/prebuilts/spirv-tools/spirv-reduce
+!third_party/prebuilts/spirv-tools/spirv-fuzz

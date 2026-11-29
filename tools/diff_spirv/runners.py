@@ -103,6 +103,7 @@ def discover_compilers(
         r54_bin,
         os.environ.get("PANTHOR_R54P3_ORACLE"),
         str(root / "build" / "oracles" / "panthor_r54p3_oracle"),
+        str(root / "third_party" / "prebuilts" / "oracles" / "panthor_r54p3_oracle"),
         str(root / "oracles" / "build" / "panthor_r54p3_oracle"),
         str(root / "oracles" / "panthor_r54p3_oracle"),
         str(root.parent / "oracle_prebuilt" / "panthor_r54p3_oracle"),
