@@ -1,7 +1,7 @@
 """Multi-layer pipeline bisection comparing lifted DDK r54p3 vs mali-llvm.
 
 Parses structured [BISECT:<LAYER>] telemetry emitted by:
-  - panthor_r54p3_oracle --emit bisect
+  - ddk_google_r54p3_compiler --emit bisect
   - mali-valhall-opt --reference-r54p3 --emit-bisect
 
 Aligns matching passes across LIR, LIR2LLVM, NEWPM, MIR, and OBJC layers,
@@ -220,9 +220,9 @@ def run_stop_at_dump(
     timeout_sec: int = 25,
     max_lines: int = 120,
 ) -> Tuple[bool, str]:
-    """Run panthor_r54p3_oracle --stop-at <pass> and return the captured IR dump."""
+    """Run ddk_google_r54p3_compiler --stop-at <pass> and return the captured IR dump."""
     if not paths.r54_oracle:
-        return False, "[ERROR] panthor_r54p3_oracle not found"
+        return False, "[ERROR] ddk_google_r54p3_compiler not found"
     resolved_stage = detect_spirv_stage(spv_path) if stage == "auto" else stage
     try:
         proc = subprocess.run(
@@ -322,11 +322,11 @@ def run_bisection(
     pass_filter: Optional[str] = None,
     stop_at: Optional[str] = None,
 ) -> Tuple[List[LayerDivergence], str]:
-    """Run both panthor_r54p3_oracle and mali-valhall-opt in bisect mode and format report."""
+    """Run both ddk_google_r54p3_compiler and mali-valhall-opt in bisect mode and format report."""
     if not paths.r54_oracle or not paths.mali_llvm:
         missing = []
         if not paths.r54_oracle:
-            missing.append("panthor_r54p3_oracle")
+            missing.append("ddk_google_r54p3_compiler")
         if not paths.mali_llvm:
             missing.append("mali-valhall-opt")
         return [], f"[ERROR] Bisection requires both compilers; missing: {', '.join(missing)}"
@@ -344,7 +344,7 @@ def run_bisection(
             f" WARNING: mali-llvm exited rc={vm_rc} after {last_completed_pass(vm_steps) or '<none>'} ({vm_err})"
         )
     if r54_rc != 0:
-        lines.append(f" WARNING: panthor_r54p3_oracle exited rc={r54_rc}")
+        lines.append(f" WARNING: ddk_google_r54p3_compiler exited rc={r54_rc}")
     lines.append("=" * 84)
     lines.append(
         f"  {'Layer':<10} | {'Matched':>7} | {'First Divergence Pass':<28} | {'r54 (BB/Inst)':>13} | {'vm (BB/Inst)':>13}"
@@ -523,7 +523,7 @@ def run_bisect_sweep(
 ) -> Tuple[List[BisectShaderRecord], str]:
     """Run parallel multi-layer bisection across a list of SPIR-V files."""
     if not paths.r54_oracle or not paths.mali_llvm:
-        return [], "[ERROR] Batch bisection requires both panthor_r54p3_oracle and mali-valhall-opt"
+        return [], "[ERROR] Batch bisection requires both ddk_google_r54p3_compiler and mali-valhall-opt"
 
     records: List[BisectShaderRecord] = []
     with ThreadPoolExecutor(max_workers=max(1, jobs)) as pool:

@@ -67,12 +67,12 @@ endif()
 
 add_subdirectory(mali-llvm)
 
-# Shortcut: if a prebuilt panthor_r54p3_oracle is present under
+# Shortcut: if a prebuilt ddk_google_r54p3_compiler is present under
 # third_party/prebuilts/oracles/, stage it directly into build/oracles/
 # instead of building the oracles submodule from scratch.
-set(PREBUILT_R54_ORACLE "${REPO_ROOT}/third_party/prebuilts/oracles/panthor_r54p3_oracle")
+set(PREBUILT_R54_ORACLE "${REPO_ROOT}/third_party/prebuilts/oracles/ddk_google_r54p3_compiler")
 if(EXISTS "${PREBUILT_R54_ORACLE}")
-    message(STATUS "Using prebuilt panthor_r54p3_oracle: ${PREBUILT_R54_ORACLE}")
+    message(STATUS "Using prebuilt ddk_google_r54p3_compiler: ${PREBUILT_R54_ORACLE}")
     file(MAKE_DIRECTORY "${CMAKE_BINARY_DIR}/oracles")
     file(GLOB _prebuilt_oracle_files "${REPO_ROOT}/third_party/prebuilts/oracles/*")
     foreach(_oracle_file IN LISTS _prebuilt_oracle_files)

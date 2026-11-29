@@ -11,6 +11,8 @@
 #include "mali/MaliMetadata.h"
 #include "mali/StaticPassManager.h"
 #include "mali/MaliNewPMPasses.h"
+#include "mali/MaliIntrinsics.h"
+#include "subpass_mali_scalarizer/MaliScalarizerSubpass.h"
 #include "mali/MaliLegacyPasses.h"
 // ----------------------------------------------------------------------------
 // FILE: src/DummyModulePassNewPM.cpp
@@ -504,12 +506,12 @@ PreservedAnalyses GVNPass::run(Function& F, FunctionAnalysisManager&) {
             if (I->isBinaryOp() || I->OpcodeName == "extractelement" ||
                 I->OpcodeName == "fcmp" || I->OpcodeName == "icmp" ||
                 I->IntrinsicName.find("llvm.mali.ld.uni") == 0 ||
-                I->IntrinsicName.find("llvm.bifrost.2665") == 0 ||
+                mali::intrinsics::isLdUniform(I->IntrinsicName) ||
                 I->IntrinsicName == "llvm.bifrost.2467.i32" ||
-                I->IntrinsicName == "llvm.bifrost.2587" ||
-                I->IntrinsicName == "llvm.bifrost.2588" ||
-                I->IntrinsicName == "llvm.bifrost.2590" ||
-                I->IntrinsicName == "llvm.bifrost.2610" ||
+                mali::intrinsics::isAttrIndex(I->IntrinsicName) ||
+                mali::intrinsics::isBufferOf(I->IntrinsicName) ||
+                mali::intrinsics::isCumulativeCoverage(I->IntrinsicName) ||
+                mali::intrinsics::isSampleCentroidId(I->IntrinsicName) ||
                 I->IntrinsicName == "llvm.fma.f32" ||
                 I->IntrinsicName == "llvm.fma.f16" ||
                 I->IntrinsicName == "llvm.mali.ubfe.i32") {
@@ -677,7 +679,7 @@ MaliTexCombineResult MaliTexCombineAnalysis::run(Module& M, ModuleAnalysisManage
         for (auto& BB : F->Blocks) {
             std::vector<Instruction*> TexCalls;
             for (auto& I : BB->InstList) {
-                if (I->IntrinsicName.find("llvm.mali.tex.2d") != std::string::npos) {
+                if (mali::intrinsics::isTexture2D(I->IntrinsicName)) {
                     TexCalls.push_back(I.get());
                 }
             }
@@ -729,11 +731,11 @@ PreservedAnalyses MaliMemDeps::run(Module& M, ModuleAnalysisManager&) {
                     I->IntrinsicName.find("ld.var") != std::string::npos ||
                     I->IntrinsicName.find("llvm.bifrost.2651") == 0 ||
                     I->IntrinsicName.find("llvm.bifrost.2662") == 0 ||
-                    I->IntrinsicName.find("llvm.bifrost.2667") == 0) {
+                    mali::intrinsics::isLdVar(I->IntrinsicName)) {
                     I->setMetadataTag("tbaa.attribute", "AttributeTbaa");
                 } else if (I->IntrinsicName.find("st.tile") != std::string::npos ||
                            I->IntrinsicName.find("blend") != std::string::npos ||
-                           I->IntrinsicName.find("llvm.bifrost.2479") == 0) {
+                           mali::intrinsics::isBlend(I->IntrinsicName)) {
                     I->setMetadataTag("tbaa.tile", "TBAA Tiles");
                 } else if (I->IntrinsicName.find("tex.") != std::string::npos) {
                     I->setMetadataTag("alias.scope", "Mali Restrict Image Domain");
@@ -1054,14 +1056,14 @@ PreservedAnalyses MaliPerFragmentLate::run(Function& F, FunctionAnalysisManager&
     for (auto& BB : F.Blocks) {
         for (auto& I : BB->InstList) {
             if (I->IntrinsicName.find("llvm.mali.ld.var") != std::string::npos ||
-                I->IntrinsicName.find("llvm.bifrost.2667") == 0) {
+                mali::intrinsics::isLdVar(I->IntrinsicName)) {
                 I->setMetadataTag("PerFragment_LDVar");
                 Changed = true;
-            } else if (I->IntrinsicName == "llvm.mali.tex.2d.v4f32") {
+            } else if (mali::intrinsics::isTexture2D(I->IntrinsicName)) {
                 if (I->getNumOperands() >= 1) {
                     if (auto* UVInst = dynamic_cast<Instruction*>(I->getOperand(0))) {
                         if (UVInst->IntrinsicName.find("llvm.mali.ld.var") != std::string::npos ||
-                            UVInst->IntrinsicName.find("llvm.bifrost.2667") == 0) {
+                            mali::intrinsics::isLdVar(UVInst->IntrinsicName)) {
                             I->setMetadataTag("isPossibleVarTex", "TEXS_2D");
                             Changed = true;
                         }
@@ -1187,18 +1189,19 @@ static bool ShouldScalarizeVectorOp(const Instruction* I) {
     if (!HasVecRes) return false;
 
     if (I->OpcodeName == "call" && !I->IntrinsicName.empty()) {
-        if (I->IntrinsicName.find("llvm.mali.tex") != std::string::npos ||
+        if (mali::intrinsics::isTexture2D(I->IntrinsicName) ||
+            I->IntrinsicName.find("llvm.mali.tex") != std::string::npos ||
             I->IntrinsicName.find("llvm.mali.ld.var") != std::string::npos ||
             I->IntrinsicName.find("llvm.mali.ld.attr") != std::string::npos ||
             I->IntrinsicName.find("llvm.bifrost.2651") != std::string::npos ||
             I->IntrinsicName.find("llvm.bifrost.2662") != std::string::npos ||
             I->IntrinsicName.find("llvm.bifrost.2664") != std::string::npos ||
-            I->IntrinsicName.find("llvm.bifrost.2665.v") != std::string::npos ||
-            I->IntrinsicName.find("llvm.bifrost.2667") != std::string::npos ||
+            (mali::intrinsics::isLdUniform(I->IntrinsicName) && I->getType() && I->getType()->isVectorTy()) ||
+            mali::intrinsics::isLdVar(I->IntrinsicName) ||
             I->IntrinsicName.find("llvm.bifrost.2767") != std::string::npos ||
             I->IntrinsicName.find("llvm.bifrost.2826") != std::string::npos ||
             I->IntrinsicName.find("llvm.bifrost.2827") != std::string::npos ||
-            I->IntrinsicName.find("llvm.bifrost.2479") != std::string::npos ||
+            mali::intrinsics::isBlend(I->IntrinsicName) ||
             I->IntrinsicName.find("llvm.bifrost.2601") != std::string::npos ||
             I->IntrinsicName.find("llvm.mali.st.buf") != std::string::npos ||
             I->IntrinsicName.find("llvm.mali.st.attr") != std::string::npos ||
@@ -1471,8 +1474,7 @@ public:
 } // namespace
 
 PreservedAnalyses MaliScalarizer::run(Function& F, FunctionAnalysisManager&) {
-    MaliScalarizerImpl Impl(F);
-    bool Changed = Impl.run();
+    bool Changed = mali::subpass_mali_scalarizer::runMaliScalarizer(F);
     if (F.getParent()) {
         auto* MD = F.getParent()->getOrInsertNamedMetadata("mali.ir.snapshot.after_scalarizer");
         MD->addOperand(std::make_unique<MDNode>(F.getName().str(), std::vector<std::string>{F.printIR()}));
@@ -1492,14 +1494,14 @@ PreservedAnalyses MaliPRE::run(Function& F, FunctionAnalysisManager& FAM) {
 // 10. 0x0246dc90: llvm::Mali::MaliInvariantContractPass (sz=2,344)
 // ============================================================================
 PreservedAnalyses MaliInvariantContractPass::run(Function& F, FunctionAnalysisManager&) {
+    // Only strip contract on invariant-marked ops; do not blindly enable
+    // FastMathContract on NoContraction or non-FMF instructions.
     bool Changed = false;
     for (auto& BB : F.Blocks) {
         for (auto& I : BB->InstList) {
-            if (I->OpcodeName == "fmul" || I->OpcodeName == "fadd" || I->OpcodeName == "fsub") {
-                if (!I->FastMathContract) {
-                    I->FastMathContract = true;
-                    Changed = true;
-                }
+            if (I->getMetadata("invariant.strict") && I->FastMathContract) {
+                I->FastMathContract = false;
+                Changed = true;
             }
         }
     }
@@ -1876,7 +1878,7 @@ PreservedAnalyses MaliIndexAllocation::run(Module& M, ModuleAnalysisManager&) {
         for (auto& BB : F->Blocks) {
             for (auto it = BB->InstList.begin(); it != BB->InstList.end();) {
                 Instruction* I = it->get();
-                if (I->IntrinsicName == "llvm.bifrost.2587") {
+                if (mali::intrinsics::isAttrIndex(I->IntrinsicName)) {
                     int64_t Idx = (I->getNumOperands() >= 1 && I->getOperand(0)->IsConstant)
                                       ? I->getOperand(0)->ConstInt : 0;
                     I->doRAUW(F->getOrCreateConstInt(Idx, I32));
@@ -1902,7 +1904,7 @@ PreservedAnalyses MaliSinkEOSIntrinsics::run(Module& M, ModuleAnalysisManager&) 
             for (size_t i = 0; i + 2 < BB->InstList.size(); ++i) {
                 if (BB->InstList[i]->IntrinsicName.find("llvm.mali.blend") != std::string::npos ||
                     BB->InstList[i]->IntrinsicName.find("llvm.mali.st.tile") != std::string::npos ||
-                    BB->InstList[i]->IntrinsicName.find("llvm.bifrost.2479") != std::string::npos) {
+                    mali::intrinsics::isBlend(BB->InstList[i]->IntrinsicName)) {
                     auto ptr = std::move(BB->InstList[i]);
                     BB->InstList.erase(BB->InstList.begin() + i);
                     BB->InstList.insert(BB->InstList.end() - 1, std::move(ptr));
@@ -1999,16 +2001,22 @@ PreservedAnalyses MaliUniformAllocation::run(Module& M, ModuleAnalysisManager&) 
         for (auto& BB : F->Blocks) {
             for (auto it = BB->InstList.begin(); it != BB->InstList.end();) {
                 Instruction* I = it->get();
-                if (I->IntrinsicName == "llvm.bifrost.2588") {
-                    int64_t TableIdx = (I->getNumOperands() >= 1 && I->getOperand(0)->IsConstant)
-                                           ? I->getOperand(0)->ConstInt : 4;
+                if (mali::intrinsics::isBufferOf(I->IntrinsicName)) {
+                    int64_t TableIdx = (!F->ReferenceR55p0)
+                                           ? 0
+                                           : ((I->getNumOperands() >= 1 && I->getOperand(0)->IsConstant)
+                                                  ? I->getOperand(0)->ConstInt : 4);
                     I->doRAUW(F->getOrCreateConstInt(TableIdx, I32));
-                    for (Value* Op : I->Operands) if (Op) Op->removeUser(I);
-                    it = BB->InstList.erase(it);
+                    if (F->ReferenceR55p0) {
+                        for (Value* Op : I->Operands) if (Op) Op->removeUser(I);
+                        it = BB->InstList.erase(it);
+                        continue;
+                    }
+                    ++it;
                     continue;
                 }
                 if (I->IntrinsicName.find("llvm.mali.ld.uni") == 0 ||
-                    I->IntrinsicName.find("llvm.bifrost.2665") == 0 ||
+                    mali::intrinsics::isLdUniform(I->IntrinsicName) ||
                     I->IntrinsicName == "llvm.bifrost.2467.i32") {
                     uint32_t WordIdx = static_cast<uint32_t>(std::max(0, I->ByteOffset) / 4);
                     uint32_t FaurIdx = WordIdx / 2;
@@ -2042,7 +2050,7 @@ PreservedAnalyses MaliLoadStoreVectorizer::run(Function& F, FunctionAnalysisMana
     for (auto& BB : F.Blocks) {
         std::vector<Instruction*> ScalarUniLoads;
         for (auto& I : BB->InstList) {
-            if (I->IntrinsicName == "llvm.bifrost.2665.f32" &&
+            if (mali::intrinsics::isLdUniformScalarF32(I->IntrinsicName) &&
                 I->getNumOperands() >= 2 && I->getOperand(1)->IsConstant) {
                 ScalarUniLoads.push_back(I.get());
             }
@@ -2096,7 +2104,7 @@ PreservedAnalyses MaliLoadStoreVectorizer::run(Function& F, FunctionAnalysisMana
         // Also coalesce adjacent <2 x float> @llvm.bifrost.2665.v4f32 loads at (base, base + 8)
         std::vector<Instruction*> Vec2UniLoads;
         for (auto& I : BB->InstList) {
-            if (I->IntrinsicName == "llvm.bifrost.2665.v4f32" &&
+            if (mali::intrinsics::isLdUniformV4F32(I->IntrinsicName) &&
                 I->getType() && I->getType()->isVectorTy() && I->getType()->getNumElements() == 2 &&
                 I->getNumOperands() >= 1) {
                 Vec2UniLoads.push_back(I.get());
@@ -2130,7 +2138,7 @@ PreservedAnalyses MaliLoadStoreVectorizer::run(Function& F, FunctionAnalysisMana
         // Coalesce remaining contiguous pairs of scalar UBO loads at (base, base + 4) into <2 x float>
         std::vector<Instruction*> RemScalarUni;
         for (auto& I : BB->InstList) {
-            if (I->IntrinsicName == "llvm.bifrost.2665.f32" &&
+            if (mali::intrinsics::isLdUniformScalarF32(I->IntrinsicName) &&
                 I->getNumOperands() >= 1 &&
                 I->getType() && !I->getType()->isVectorTy()) {
                 RemScalarUni.push_back(I.get());
@@ -2186,7 +2194,7 @@ PreservedAnalyses MaliIncreaseAlignment::run(Function& F, FunctionAnalysisManage
     for (auto& BB : F.Blocks) {
         for (auto& I : BB->InstList) {
             if ((I->IntrinsicName.find("ld.") != std::string::npos ||
-                 I->IntrinsicName.find("llvm.bifrost.2665") == 0) &&
+                 mali::intrinsics::isLdUniform(I->IntrinsicName)) &&
                 (I->ByteOffset % 16 == 0)) {
                 I->Alignment = 16;
             }
@@ -2255,12 +2263,12 @@ PreservedAnalyses MaliSplitSelects::run(Function& F, FunctionAnalysisManager&) {
                     if (I == T) continue;
                     if (I->OpcodeName == "phi") return false;
                     if (I->OpcodeName == "call") {
-                        if (I->IntrinsicName.find("llvm.bifrost.2479") == 0) {
+                        if (mali::intrinsics::isBlend(I->IntrinsicName)) {
                             if (OutBlend) return false;
                             OutBlend = I;
                             continue;
                         }
-                        if (I->IntrinsicName.find("llvm.bifrost.2598") == 0 ||
+                        if (mali::intrinsics::isBlendDescriptor(I->IntrinsicName) ||
                             I->IntrinsicName.find("llvm.bifrost.2473") == 0 ||
                             I->IntrinsicName.find("llvm.maxnum") == 0 ||
                             I->IntrinsicName.find("llvm.minnum") == 0) {
@@ -2289,7 +2297,7 @@ PreservedAnalyses MaliSplitSelects::run(Function& F, FunctionAnalysisManager&) {
                     Instruction* I = IP.get();
                     if (I->OpcodeName == "ret") continue;
                     if (I == BlendT || I == BlendF) continue;
-                    if (I->IntrinsicName.find("llvm.bifrost.2598") == 0 ||
+                    if (mali::intrinsics::isBlendDescriptor(I->IntrinsicName) ||
                         I->IntrinsicName.find("llvm.bifrost.2473") == 0) continue;
                     ToMove.push_back(I);
                 }
@@ -2309,7 +2317,7 @@ PreservedAnalyses MaliSplitSelects::run(Function& F, FunctionAnalysisManager&) {
             Value* PredCov = nullptr;
             for (auto& B : F.Blocks) {
                 for (auto& IP : B->InstList) {
-                    if (IP->IntrinsicName == "llvm.bifrost.2590") PredCov = IP.get();
+                    if (mali::intrinsics::isCumulativeCoverage(IP->IntrinsicName)) PredCov = IP.get();
                 }
             }
             if (BlendT->getNumOperands() >= 2) {
@@ -2444,7 +2452,6 @@ bool DummyModulePass::runOnModule(Module& M) {
     {
         FunctionPassManager FPM0;
         FPM0.addPass(Valhall::ValhallSIMDSROA());
-        FPM0.addPass(MaliIC());
         MPM.addPass(createModuleToFunctionPassAdaptor(std::move(FPM0)));
     }
 

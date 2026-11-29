@@ -3,6 +3,8 @@
 #include "mali/StaticPassManager.h"
 #include "valhall/ValhallTargetMachine.h"
 #include "valhall/ValhallMachinePasses.h"
+#include "mali/MaliIntrinsics.h"
+#include "subpass_valhall_mir/ValhallMirParitySubpasses.h"
 // ----------------------------------------------------------------------------
 // FILE: src/ValhallMachinePasses.cpp
 // ----------------------------------------------------------------------------
@@ -205,7 +207,7 @@ bool ValhallDAGToDAGISel::runOnMachineFunction(MachineFunction& MF) {
                 FnHasDiscardOrDepth = true;
             }
             if (ScanI->IntrinsicName.find("llvm.mali.ld.var") == 0 ||
-                ScanI->IntrinsicName.find("llvm.bifrost.2667") == 0) {
+                mali::intrinsics::isLdVar(ScanI->IntrinsicName)) {
                 ++FnLdVarCount;
             }
         }
@@ -222,8 +224,8 @@ bool ValhallDAGToDAGISel::runOnMachineFunction(MachineFunction& MF) {
             TotalIRInsts += B->InstList.size();
             for (const auto& Inst : B->InstList) {
                 if (Inst->IntrinsicName.find("llvm.mali.tex.fetch") == 0) HasTexFetch = true;
-                if (Inst->IntrinsicName.find("llvm.mali.tex.2d") == 0) HasTex2D = true;
-                if (Inst->IntrinsicName.find("llvm.bifrost.2667") == 0 ||
+                if (mali::intrinsics::isTexture2D(Inst->IntrinsicName)) HasTex2D = true;
+                if (mali::intrinsics::isLdVar(Inst->IntrinsicName) ||
                     Inst->IntrinsicName.find("llvm.mali.ld.var") == 0) HasVaryings = true;
             }
         }
@@ -323,11 +325,7 @@ bool ValhallDAGToDAGISel::runOnMachineFunction(MachineFunction& MF) {
             }
             // Skip symbolic setup intrinsics that don't emit standalone machine instructions
             if (I->OpcodeName == "call" &&
-                (I->IntrinsicName == "llvm.bifrost.2590" ||
-                 I->IntrinsicName == "llvm.bifrost.2610" ||
-                 I->IntrinsicName == "llvm.bifrost.2598" ||
-                 I->IntrinsicName == "llvm.bifrost.2587" ||
-                 I->IntrinsicName == "llvm.bifrost.2588")) {
+                mali::intrinsics::isResourceHandle(I->IntrinsicName)) {
                 continue;
             }
 
@@ -413,6 +411,9 @@ bool ValhallDAGToDAGISel::runOnMachineFunction(MachineFunction& MF) {
                 uint32_t Dst = MF.createVirtualRegister();
                 VRegMap[I] = Dst;
                 auto MI = std::make_unique<MachineInstr>(IsV2F16 ? 0x396 : 0x394, IsV2F16 ? "V2FMUL.f16" : "FMUL.f32");
+                MI->FastMathNNan = I->FastMathNNan || I->FastMathMaliNNan;
+                MI->FastMathNSZ = I->FastMathNSZ;
+                MI->FastMathContract = I->FastMathContract;
                 MI->addOperand(MachineOperand::CreateReg(Dst, true));
                 MI->addOperand(lowerValueOperand(I->getOperand(0), MF, VRegMap));
                 MI->addOperand(lowerValueOperand(I->getOperand(1), MF, VRegMap));
@@ -549,13 +550,23 @@ bool ValhallDAGToDAGISel::runOnMachineFunction(MachineFunction& MF) {
             } else if (I->OpcodeName == "fneg" && I->getNumOperands() >= 1) {
                 uint32_t Dst = MF.createVirtualRegister();
                 VRegMap[I] = Dst;
-                auto MI = std::make_unique<MachineInstr>(0x380, "FADD.f32");
-                MI->addOperand(MachineOperand::CreateReg(Dst, true));
-                MachineOperand Src = lowerValueOperand(I->getOperand(0), MF, VRegMap);
-                Src.NegMod = !Src.NegMod;
-                MI->addOperand(Src);
-                MI->addOperand(MachineOperand::CreateFPImm(0.0));
-                MBB->Instrs.push_back(std::move(MI));
+                if (!MF.ReferenceR55p0) {
+                    auto MI = std::make_unique<MachineInstr>(0x380, "FNEG.f32");
+                    MI->FastMathNNan = I->FastMathNNan || I->FastMathMaliNNan;
+                    MI->FastMathNSZ = I->FastMathNSZ;
+                    MI->FastMathContract = I->FastMathContract;
+                    MI->addOperand(MachineOperand::CreateReg(Dst, true));
+                    MI->addOperand(lowerValueOperand(I->getOperand(0), MF, VRegMap));
+                    MBB->Instrs.push_back(std::move(MI));
+                } else {
+                    auto MI = std::make_unique<MachineInstr>(0x380, "FADD.f32");
+                    MI->addOperand(MachineOperand::CreateReg(Dst, true));
+                    MachineOperand Src = lowerValueOperand(I->getOperand(0), MF, VRegMap);
+                    Src.NegMod = !Src.NegMod;
+                    MI->addOperand(Src);
+                    MI->addOperand(MachineOperand::CreateFPImm(0.0));
+                    MBB->Instrs.push_back(std::move(MI));
+                }
             } else if (I->isCast() && I->getNumOperands() >= 1) {
                 if (MF.SpirvVersion >= 0x00010600u &&
                     (I->OpcodeName == "fptrunc" || I->OpcodeName == "fpext")) {
@@ -671,13 +682,36 @@ bool ValhallDAGToDAGISel::runOnMachineFunction(MachineFunction& MF) {
                     }
                     auto MI = std::make_unique<MachineInstr>(0x2B8, Mnem);
                     MI->addOperand(MachineOperand::CreateReg(Dst, true));
-                    MI->addOperand(lowerValueOperand(I->getOperand(1), MF, VRegMap));
-                    MI->addOperand(lowerValueOperand(I->getOperand(2), MF, VRegMap));
-                    if (CmpI && (CmpI->OpcodeName == "fcmp" || CmpI->OpcodeName == "icmp") && CmpI->getNumOperands() >= 2) {
-                        MI->addOperand(lowerValueOperand(CmpI->getOperand(0), MF, VRegMap));
-                        MI->addOperand(lowerValueOperand(CmpI->getOperand(1), MF, VRegMap));
+                    if (CmpI && CmpI->OpcodeName == "call" &&
+                        CmpI->IntrinsicName.find("llvm.bifrost.isnan") == 0 &&
+                        CmpI->getNumOperands() >= 1) {
+                        MachineOperand XOp = lowerValueOperand(CmpI->getOperand(0), MF, VRegMap);
+                        if (!MF.ReferenceR55p0) {
+                            uint32_t CmpReg = MF.createVirtualRegister();
+                            auto CmpMI = std::make_unique<MachineInstr>(0x3C0, "FCMP.f32");
+                            CmpMI->addOperand(MachineOperand::CreateReg(CmpReg, true));
+                            CmpMI->addOperand(XOp);
+                            CmpMI->addOperand(XOp);
+                            MBB->Instrs.push_back(std::move(CmpMI));
+                            MI->Mnemonic = "CSEL.u32";
+                            MI->addOperand(MachineOperand::CreateReg(CmpReg));
+                            MI->addOperand(lowerValueOperand(I->getOperand(1), MF, VRegMap));
+                            MI->addOperand(lowerValueOperand(I->getOperand(2), MF, VRegMap));
+                        } else {
+                            MI->addOperand(XOp);
+                            MI->addOperand(XOp);
+                            MI->addOperand(lowerValueOperand(I->getOperand(1), MF, VRegMap));
+                            MI->addOperand(lowerValueOperand(I->getOperand(2), MF, VRegMap));
+                        }
                     } else {
-                        MI->addOperand(lowerValueOperand(I->getOperand(0), MF, VRegMap));
+                        MI->addOperand(lowerValueOperand(I->getOperand(1), MF, VRegMap));
+                        MI->addOperand(lowerValueOperand(I->getOperand(2), MF, VRegMap));
+                        if (CmpI && (CmpI->OpcodeName == "fcmp" || CmpI->OpcodeName == "icmp") && CmpI->getNumOperands() >= 2) {
+                            MI->addOperand(lowerValueOperand(CmpI->getOperand(0), MF, VRegMap));
+                            MI->addOperand(lowerValueOperand(CmpI->getOperand(1), MF, VRegMap));
+                        } else {
+                            MI->addOperand(lowerValueOperand(I->getOperand(0), MF, VRegMap));
+                        }
                     }
                     MBB->Instrs.push_back(std::move(MI));
                 }
@@ -687,6 +721,9 @@ bool ValhallDAGToDAGISel::runOnMachineFunction(MachineFunction& MF) {
                     uint32_t Dst = MF.createVirtualRegister();
                     VRegMap[I] = Dst;
                     auto MI = std::make_unique<MachineInstr>(IsV2F16 ? 0x3A4 : 0x3A2, IsV2F16 ? "V2FMA.f16" : "FMA.f32");
+                    MI->FastMathNNan = I->FastMathNNan || I->FastMathMaliNNan;
+                    MI->FastMathNSZ = I->FastMathNSZ;
+                    MI->FastMathContract = I->FastMathContract;
                     MI->addOperand(MachineOperand::CreateReg(Dst, true));
                     MI->addOperand(lowerValueOperand(I->getOperand(0), MF, VRegMap));
                     MI->addOperand(lowerValueOperand(I->getOperand(1), MF, VRegMap));
@@ -1162,7 +1199,7 @@ bool ValhallDAGToDAGISel::runOnMachineFunction(MachineFunction& MF) {
                             VRegMap[I] = FlushedReg;
                         }
                     }
-                } else if (Intr == "llvm.bifrost.2665.v4f32") {
+                } else if (mali::intrinsics::isLdUniformV4F32(Intr)) {
                     // Coalesced 128-bit uniform load -> LD_PKA.i128.unsigned
                     uint32_t Dst = MF.createVirtualRegister();
                     VRegMap[I] = Dst;
@@ -1171,7 +1208,7 @@ bool ValhallDAGToDAGISel::runOnMachineFunction(MachineFunction& MF) {
                     MI->addOperand(MachineOperand::CreateReg(Dst, true));
                     MI->addOperand(MachineOperand::CreateFAU(0, I->ByteOffset));
                     MBB->Instrs.push_back(std::move(MI));
-                } else if (Intr == "llvm.bifrost.2665.v2f32") {
+                } else if (mali::intrinsics::isLdUniformV2F32(Intr)) {
                     // Coalesced 64-bit uniform load -> LD_PKA.i64.unsigned
                     uint32_t Dst = MF.createVirtualRegister();
                     VRegMap[I] = Dst;
@@ -1180,7 +1217,7 @@ bool ValhallDAGToDAGISel::runOnMachineFunction(MachineFunction& MF) {
                     MI->addOperand(MachineOperand::CreateReg(Dst, true));
                     MI->addOperand(MachineOperand::CreateFAU(0, I->ByteOffset));
                     MBB->Instrs.push_back(std::move(MI));
-                } else if (Intr.find("llvm.mali.ld.uni") == 0 || Intr.find("llvm.bifrost.2665") == 0) {
+                } else if (Intr.find("llvm.mali.ld.uni") == 0 || mali::intrinsics::isLdUniform(Intr)) {
                     uint32_t Dst = MF.createVirtualRegister();
                     VRegMap[I] = Dst;
                     bool HasNoPkaYet = true;
@@ -1194,7 +1231,7 @@ bool ValhallDAGToDAGISel::runOnMachineFunction(MachineFunction& MF) {
                             size_t SameUboLoads = 0;
                             for (const auto& ScanB : F->Blocks) {
                                 for (const auto& ScanI : ScanB->InstList) {
-                                    if (ScanI->IntrinsicName.find("llvm.bifrost.2665") == 0 &&
+                                    if (mali::intrinsics::isLdUniform(ScanI->IntrinsicName) &&
                                         ScanI->getNumOperands() >= 1 && I->getNumOperands() >= 1 &&
                                         ScanI->getOperand(0) == I->getOperand(0)) {
                                         ++SameUboLoads;
@@ -1209,6 +1246,9 @@ bool ValhallDAGToDAGISel::runOnMachineFunction(MachineFunction& MF) {
                         MI->IsMessagePassing = true;
                         MI->addOperand(MachineOperand::CreateReg(Dst, true));
                         MI->addOperand(MachineOperand::CreateFAU(0, I->ByteOffset));
+                        if (!MF.ReferenceR55p0) {
+                            MI->addOperand(MachineOperand::CreateFAU(1, 0));
+                        }
                         MBB->Instrs.push_back(std::move(MI));
                     } else if (MF.SpirvVersion >= 0x00010600u &&
                         (F->StageKind == "vertex" || (F->StageKind == "fragment" && HasNoPkaYet && I->ByteOffset == 32))) {
@@ -1324,7 +1364,7 @@ bool ValhallDAGToDAGISel::runOnMachineFunction(MachineFunction& MF) {
                     MI->addOperand(MachineOperand::CreateReg(61));
                     MI->addOperand(MachineOperand::CreateImm(I->ByteOffset));
                     MBB->Instrs.push_back(std::move(MI));
-                } else if (Intr.find("llvm.mali.ld.var") == 0 || Intr.find("llvm.bifrost.ld.var") == 0 || Intr.find("llvm.bifrost.2667") == 0) {
+                } else if (Intr.find("llvm.mali.ld.var") == 0 || mali::intrinsics::isLdVar(Intr)) {
                     uint32_t Dst = MF.createVirtualRegister();
                     VRegMap[I] = Dst;
                     unsigned Comps = (I->getType() && I->getType()->isVectorTy()) ? I->getType()->getNumElements() : 4;
@@ -1367,6 +1407,9 @@ bool ValhallDAGToDAGISel::runOnMachineFunction(MachineFunction& MF) {
                     MI->IsMessagePassing = true;
                     MI->addOperand(MachineOperand::CreateReg(Dst, true));
                     MI->addOperand(MachineOperand::CreateReg(61));
+                    if (!MF.ReferenceR55p0 && VarMnem.find("LD_VAR_IMM") == 0) {
+                        MI->addOperand(MachineOperand::CreateImm(0xB));
+                    }
                     MI->addOperand(MachineOperand::CreateImm(I->ByteOffset));
                     MBB->Instrs.push_back(std::move(MI));
                 } else if (Intr.find("llvm.mali.texg.2d") == 0) {
@@ -1397,7 +1440,7 @@ bool ValhallDAGToDAGISel::runOnMachineFunction(MachineFunction& MF) {
                     }
                     MI->addOperand(MachineOperand::CreateFAU(1, 0));
                     MBB->Instrs.push_back(std::move(MI));
-                } else if (Intr.find("llvm.mali.tex.2d") == 0 && I->getMetadata("valhall.tex_mode") != nullptr) {
+                } else if (mali::intrinsics::isTexture2D(Intr) && I->getMetadata("valhall.tex_mode") != nullptr) {
                     std::string TM = I->getMetadata("valhall.tex_mode")->Values.empty() ? "" : I->getMetadata("valhall.tex_mode")->Values[0];
                     MachineOperand Coord = (I->getNumOperands() >= 1) ? lowerValueOperand(I->getOperand(0), MF, VRegMap) : MachineOperand::CreateReg(0);
                     if (TM == "tex_cube") {
@@ -1451,12 +1494,12 @@ bool ValhallDAGToDAGISel::runOnMachineFunction(MachineFunction& MF) {
                         Tex->addOperand(MachineOperand::CreateFAU(1, 0));
                         MBB->Instrs.push_back(std::move(Tex));
                     }
-                } else if (Intr.find("llvm.mali.tex.2d") == 0) {
+                } else if (mali::intrinsics::isTexture2D(Intr)) {
                     // Count total tex.2d calls in function to CSE shared bindless descriptor & bias/lod setup on multi-tap shaders (>2 taps)
                     size_t TotalTex2DInFn = 0;
                     for (const auto& ScanB : F->Blocks) {
                         for (const auto& ScanI : ScanB->InstList) {
-                            if (ScanI->IntrinsicName.find("llvm.mali.tex.2d") == 0) TotalTex2DInFn++;
+                            if (mali::intrinsics::isTexture2D(ScanI->IntrinsicName)) TotalTex2DInFn++;
                         }
                     }
                     bool AlreadyEmittedTexSetup = false;
@@ -1767,7 +1810,7 @@ bool ValhallDAGToDAGISel::runOnMachineFunction(MachineFunction& MF) {
                             MBB->Instrs.push_back(std::move(Nop));
                         }
                     }
-                } else if (Intr.find("llvm.bifrost.2479") == 0 ||
+                } else if (mali::intrinsics::isBlend(Intr) ||
                            Intr.find("llvm.mali.st.tile") == 0 ||
                            Intr.find("llvm.mali.blend") == 0) {
                     if (Intr.find("2479") == std::string::npos && FnHasDiscardOrDepth) {
@@ -1865,6 +1908,9 @@ bool ValhallDAGToDAGISel::runOnMachineFunction(MachineFunction& MF) {
                         MI->addOperand(SrcOp);
                         MI->addOperand(MachineOperand::CreateFAU(2, 0));
                         MI->addOperand(MachineOperand::CreateReg(60));
+                        if (!MF.ReferenceR55p0 && I->getNumOperands() <= 3) {
+                            MI->addOperand(MachineOperand::CreateImm(0));
+                        }
                         for (size_t laneIdx = 3; laneIdx < I->getNumOperands(); ++laneIdx) {
                             MI->addOperand(lowerValueOperand(I->getOperand(laneIdx), MF, VRegMap));
                         }
@@ -1920,6 +1966,7 @@ bool ValhallDAGToDAGISel::runOnMachineFunction(MachineFunction& MF) {
             }
         }
     }
+    mali::subpass_valhall_mir::interleaveIndependentMulSelectPairs(MF);
     return true;
 }
 Pass* createValhallISelDAG() { return new ValhallDAGToDAGISel(); }
@@ -2050,14 +2097,7 @@ bool ValhallMachineOptimizeNode::optimizeInstruction(MachineInstr& MI) {
             return true;
         }
     }
-    if (MI.Mnemonic == "FMUL.f32" && MI.Operands.size() == 3) {
-        MI.Mnemonic = "FMA.f32";
-        MI.Opcode = 0x3A2;
-        MachineOperand NegZero = MachineOperand::CreateFPImm(0.0);
-        NegZero.NegMod = true;
-        MI.addOperand(NegZero);
-        return true;
-    }
+    // FMUL.f32 is preserved in MIR through ValhallFinalize and lowered in ValhallAsmPrinter.
     if (MI.Mnemonic == "V2FMUL.f16" && MI.Operands.size() == 3) {
         MI.Mnemonic = "V2FMA.f16";
         MI.Opcode = 0x3A4;
@@ -2168,39 +2208,7 @@ bool ValhallMachineOptimizeNode::runOnMachineFunction(MachineFunction& MF) {
             Changed |= optimizeInstruction(*MI);
         }
     }
-    // Pre-RA SSA hoist of independent fragment LD_PKA (FAU/imm operands only) right after
-    // LD_VAR_IMM so memory latency hides behind varying/texture work without RA collisions.
-    if (MF.getFunction() && MF.getFunction()->StageKind == "fragment") {
-        for (auto& MBB : MF.Blocks) {
-            size_t firstVarImm = MBB->Instrs.size();
-            for (size_t i = 0; i < MBB->Instrs.size(); ++i) {
-                if (MBB->Instrs[i]->Mnemonic.find("LD_VAR_IMM") == 0) {
-                    firstVarImm = i;
-                    break;
-                }
-            }
-            if (firstVarImm == MBB->Instrs.size()) continue;
-            size_t insertPos = firstVarImm + 1;
-            for (size_t i = insertPos; i < MBB->Instrs.size(); ++i) {
-                MachineInstr* MI = MBB->Instrs[i].get();
-                if (MI->Mnemonic.find("LD_PKA") != 0) continue;
-                bool Indep = true;
-                for (size_t k = 1; k < MI->Operands.size(); ++k) {
-                    if (MI->Operands[k].Kind == MachineOperand::MO_Register) {
-                        Indep = false;
-                        break;
-                    }
-                }
-                if (Indep && i > insertPos) {
-                    auto Moved = std::move(MBB->Instrs[i]);
-                    MBB->Instrs.erase(MBB->Instrs.begin() + static_cast<long>(i));
-                    MBB->Instrs.insert(MBB->Instrs.begin() + static_cast<long>(insertPos), std::move(Moved));
-                    ++insertPos;
-                    Changed = true;
-                }
-            }
-        }
-    }
+    Changed |= mali::subpass_valhall_mir::eraseDeadSubregCopies(MF);
     return Changed;
 }
 
@@ -2415,7 +2423,7 @@ bool ValhallGlobalOutputModifiers::runOnMachineFunction(MachineFunction& MF) {
                         if (!Prod->Operands.empty() &&
                             Prod->Operands[0].Kind == MachineOperand::MO_Register &&
                             Prod->Operands[0].RegNum == SrcReg &&
-                            (Prod->Mnemonic.find("FMA") == 0 || Prod->Mnemonic.find("FADD") == 0 ||
+                            (Prod->Mnemonic.find("FMA") == 0 || Prod->Mnemonic.find("FMUL") == 0 || Prod->Mnemonic.find("FADD") == 0 ||
                              Prod->Mnemonic.find("FMUL") == 0 || Prod->Mnemonic.find("V2F") == 0)) {
                             Prod->ClampMod = TargetClamp;
                             Prod->Operands[0].RegNum = ClampedDst;
@@ -2447,7 +2455,7 @@ bool ValhallGlobalOutputModifiers::runOnMachineFunction(MachineFunction& MF) {
 // single-operand FADD(x.neg/abs, 0.0) into consuming FP instructions.
 // ----------------------------------------------------------------------------
 bool ValhallGlobalInputModifiers::runOnMachineFunction(MachineFunction& MF) {
-    bool Changed = false;
+    bool Changed = mali::subpass_valhall_mir::foldFnegInputModifiers(MF);
     std::unordered_map<uint32_t, MachineOperand> ModDefMap;
     for (auto& MBB : MF.Blocks) {
         for (auto& MI : MBB->Instrs) {
@@ -2467,7 +2475,7 @@ bool ValhallGlobalInputModifiers::runOnMachineFunction(MachineFunction& MF) {
             for (size_t k = 1; k < MI->Operands.size(); ++k) {
                 if (MI->Operands[k].Kind == MachineOperand::MO_Register &&
                     ModDefMap.count(MI->Operands[k].RegNum) &&
-                    (MI->Mnemonic.find("FADD") == 0 || MI->Mnemonic.find("FMA") == 0 ||
+                    (MI->Mnemonic.find("FADD") == 0 || MI->Mnemonic.find("FMA") == 0 || MI->Mnemonic.find("FMUL") == 0 ||
                      MI->Mnemonic.find("FCMP") == 0 || MI->Mnemonic.find("FMIN") == 0 ||
                      MI->Mnemonic.find("FMAX") == 0)) {
                     MachineOperand Repl = ModDefMap[MI->Operands[k].RegNum];
@@ -2495,7 +2503,7 @@ bool ValhallGlobalInputModifiers::runOnMachineFunction(MachineFunction& MF) {
 // Eliminates dead MOV.i32 and folded modifier instructions after FAU & modifier propagation.
 // ----------------------------------------------------------------------------
 bool ValhallPeepholeOptimizer::runOnMachineFunction(MachineFunction& MF) {
-    bool Changed = false;
+    bool Changed = mali::subpass_valhall_mir::fuseFcmpCselPeephole(MF);
 
     // Fold double bitwise negation: LSHIFT_XOR(LSHIFT_XOR(x, -1, -1), -1, -1) -> x
     std::unordered_map<uint32_t, uint32_t> XorNotSrc;
@@ -2546,10 +2554,12 @@ bool ValhallPeepholeOptimizer::runOnMachineFunction(MachineFunction& MF) {
                         FmaUseCnt[MI->Operands[k].RegNum]++;
                     }
                 }
-                if (MI->Mnemonic == "FMA.f32" && MI->Operands.size() == 4 && MI->ClampMod.empty() &&
-                    MI->Operands[0].Kind == MachineOperand::MO_Register && MI->Operands[0].RegNum >= 100 &&
-                    MI->Operands[3].Kind == MachineOperand::MO_FPImmediate &&
-                    std::abs(MI->Operands[3].FPImmVal) < 1e-9) {
+                if (((MI->Mnemonic == "FMA.f32" && MI->Operands.size() == 4 &&
+                      MI->Operands[3].Kind == MachineOperand::MO_FPImmediate &&
+                      std::abs(MI->Operands[3].FPImmVal) < 1e-9) ||
+                     (MI->Mnemonic == "FMUL.f32" && MI->Operands.size() == 3)) &&
+                    MI->ClampMod.empty() &&
+                    MI->Operands[0].Kind == MachineOperand::MO_Register && MI->Operands[0].RegNum >= 100) {
                     MulFmaDef[MI->Operands[0].RegNum] = MI.get();
                 }
             }
@@ -2887,6 +2897,7 @@ bool ValhallExpandBlend::runOnMachineFunction(MachineFunction& MF) {
             Changed = true;
         }
     }
+    Changed |= mali::subpass_valhall_mir::expandBlendTrampoline(MF);
     return Changed;
 }
 
@@ -3016,6 +3027,7 @@ Pass* createValhallLateUpdateMode() { return new ValhallLateUpdateMode(); }
 // registers (R0..R59) and computes MF.NumPhysicalRegsUsed & RegMode (32 vs 64).
 // ----------------------------------------------------------------------------
 bool ValhallInstructionPatcher::runOnMachineFunction(MachineFunction& MF) {
+    mali::subpass_valhall_mir::lowerBlendTrampolinePostRA(MF);
     // Compute global instruction indices and [firstDef, lastUse] live intervals for virtual regs
     std::unordered_map<const MachineBasicBlock*, size_t> BBStartIdx;
     std::unordered_map<const MachineBasicBlock*, size_t> BBEndIdx;
@@ -3242,6 +3254,7 @@ bool ValhallPostRAOptimizeNode::runOnMachineFunction(MachineFunction& MF) {
             ++i;
         }
     }
+    Changed |= mali::subpass_valhall_mir::hoistIndependentFragmentLdPkaPostRA(MF);
     // Fix 26a: Fragment Flat-First Varying Scheduler (hoist zero-dependency LD_VAR_FLAT_IMM ahead of LD_VAR_IMM)
     if (MF.getFunction() && MF.getFunction()->StageKind == "fragment") {
         for (auto& MBB : MF.Blocks) {
@@ -3533,7 +3546,7 @@ bool ValhallPostRAOptimizeNode::runOnMachineFunction(MachineFunction& MF) {
             MachineInstr* B = MBB->Instrs[i + 1].get();
             MachineInstr* C = MBB->Instrs[i + 2].get();
             MachineInstr* D = MBB->Instrs[i + 3].get();
-            if (A->Mnemonic == "FMA.f32" && B->Mnemonic == "FMA.f32" &&
+            if ((A->Mnemonic == "FMA.f32" || A->Mnemonic == "FMUL.f32") && (B->Mnemonic == "FMA.f32" || B->Mnemonic == "FMUL.f32") &&
                 C->Mnemonic.find("CSEL.f32") == 0 && D->Mnemonic.find("CSEL.f32") == 0 &&
                 !A->Operands.empty() && A->Operands[0].Kind == MachineOperand::MO_Register &&
                 !B->Operands.empty() && B->Operands[0].Kind == MachineOperand::MO_Register) {
@@ -4219,10 +4232,12 @@ static uint64_t encodeValhallMachineWord(const MachineInstr& MI) {
 }
 
 bool ValhallAsmPrinter::runOnMachineFunction(MachineFunction& MF) {
+    mali::subpass_valhall_mir::lowerFmulToFmaForAsm(MF);
     MF.EmittedBinaryWords.clear();
     MF.EmittedAssemblyLines.clear();
 
     for (const auto& MBB : MF.Blocks) {
+        if (MBB->IsBlendTrampoline) continue;
         MF.EmittedAssemblyLines.push_back(MBB->Name + ":");
         for (const auto& Clause : MBB->Clauses) {
             std::ostringstream Hdr;

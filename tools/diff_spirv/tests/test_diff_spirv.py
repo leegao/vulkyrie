@@ -266,5 +266,75 @@ class BisectTests(unittest.TestCase):
         self.assertIn("LD_VAR_IMM.f32.center.retrieve", r3.stdout)
 
 
+
+    def test_v11_d3563552_lir2llvm_newpm_and_final_isa_parity(self):
+        import subprocess
+        from pathlib import Path
+        from tools.diff_spirv.ir.canonical import parse_llvm_ir_dump
+
+        repo_root = Path(__file__).resolve().parents[3]
+        opt_bin = repo_root / "build" / "mali-llvm" / "mali-valhall-opt"
+        d356 = repo_root / "shaders" / "sweep-200" / "d356355266a545d06f86aff704214234ba6cf163e9568b5fe56237930d6825ab.spv"
+        if not (opt_bin.exists() and d356.exists()):
+            self.skipTest("mali-valhall-opt or d3563552.spv not present")
+
+        # 1. lir2llvm: 49 insts, prologue br, symbolic intrinsics, NoContraction FMF, texture.conv
+        r_lir = subprocess.run(
+            [str(opt_bin), "--reference-r54p3", "--spirv", str(d356), "--stage", "fragment",
+             "--emit", "llvm-ir", "--pass", "lir2llvm"],
+            capture_output=True, text=True, check=True,
+        )
+        p_lir = parse_llvm_ir_dump(r_lir.stdout, compiler="mali-llvm", pass_name="lir2llvm")
+        self.assertEqual(len(p_lir.insts), 49)
+        self.assertIn("br %1", r_lir.stdout)
+        self.assertIn("@llvm.bifrost.get.attribute.index", r_lir.stdout)
+        self.assertIn("@llvm.bifrost.texture.conv.v4f32.f32", r_lir.stdout)
+        self.assertIn("insertelement <1 x float>", r_lir.stdout)
+        self.assertIn("call nsz malinnan float @llvm.fma.f32", r_lir.stdout)
+        self.assertIn("fneg nsz contract malinnan float", r_lir.stdout)
+
+        # 2. MaliScalarizer: 47 insts, no extractelement undef, scalar isnan.i1.f32
+        r_sc = subprocess.run(
+            [str(opt_bin), "--reference-r54p3", "--spirv", str(d356), "--stage", "fragment",
+             "--emit", "llvm-ir", "--stop-at", "MaliScalarizer"],
+            capture_output=True, text=True, check=True,
+        )
+        p_sc = parse_llvm_ir_dump(r_sc.stdout, compiler="mali-llvm", pass_name="MaliScalarizer")
+        self.assertEqual(len(p_sc.insts), 47)
+        self.assertIn("@llvm.bifrost.isnan.i1.f32", p_sc.raw_text)
+        self.assertNotIn("extractelement <4 x float> undef", p_sc.raw_text)
+
+        # 3. DummyModulePassExit: 38 insts, dead get.buffer.of erased by DCEPass
+        r_exit = subprocess.run(
+            [str(opt_bin), "--reference-r54p3", "--spirv", str(d356), "--stage", "fragment",
+             "--emit", "llvm-ir", "--pass", "DummyModulePassExit"],
+            capture_output=True, text=True, check=True,
+        )
+        p_exit = parse_llvm_ir_dump(r_exit.stdout, compiler="mali-llvm", pass_name="DummyModulePassExit")
+        self.assertEqual(len(p_exit.insts), 38)
+        self.assertNotIn("@llvm.bifrost.get.buffer.of", p_exit.raw_text)
+
+        # 4. FinalISA: 5-operand CSEL.f32.ne, 4-operand LD_VAR_IMM, 3-operand LD_PKA, 4-operand BLEND
+        r_isa = subprocess.run(
+            [str(opt_bin), "--reference-r54p3", "--spirv", str(d356), "--stage", "fragment"],
+            capture_output=True, text=True, check=True,
+        )
+        self.assertIn("LD_VAR_IMM.v2.f32.sample.store.slot0 R0, R61, #11, #0", r_isa.stdout)
+        self.assertIn("CSEL.f32.ne R6, R5, R5, #0.0000, R5", r_isa.stdout)
+        self.assertIn("CSEL.f32.ne.discard R0, R5<kill>, R5, #0.0000, R5", r_isa.stdout)
+
+        # 5. MIR ValhallFinalize: 19 insts (15 in bb.0 with FMUL preserved + 4 in bb.1 blend trampoline)
+        r_mir = subprocess.run(
+            [str(opt_bin), "--reference-r54p3", "--spirv", str(d356), "--stage", "fragment",
+             "--emit", "isa-ir", "--pass", "ValhallFinalize"],
+            capture_output=True, text=True, check=True,
+        )
+        from tools.diff_spirv.ir.canonical import parse_mir_dump
+        p_mir = parse_mir_dump(r_mir.stdout, compiler="mali-llvm", pass_name="ValhallFinalize")
+        self.assertEqual(len(p_mir.insts), 19)
+        self.assertIn("CALL_NOSTACK_NORET_BLEND", r_mir.stdout)
+        self.assertIn("BLEND.v4.f32.end.slot0 R0, FAU[slot=2,off=0], R60, #0", r_isa.stdout)
+
+
 if __name__ == "__main__":
     unittest.main()

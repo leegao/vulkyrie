@@ -1,0 +1,169 @@
+#include "Lir2LlvmTextureLowering.h"
+#include "mali/MaliIntrinsics.h"
+
+#include <algorithm>
+#include <cstdint>
+
+namespace mali {
+namespace subpass_lir2llvm {
+
+namespace {
+
+/// Encodes the default r54p3 2D implicit-LOD `texture.conv` descriptor flags word.
+/// Bit layout matches libGLES_mali.so r54p3 `lir2llvm` emission for 2D RGBA32F
+/// normalized-coordinate implicit-LOD sampling (0x04787000 = 75002112).
+constexpr int64_t kDefaultTex2DConvFlags = 75002112;
+
+bool isNodeConstZero(const cmpbe::cmpbe_node* N) {
+    if (!N) return false;
+    if (N->op == cmpbe::cmpbe_op::CONST_FLOAT && !N->const_floats.empty()) {
+        return N->const_floats[0] == 0.0;
+    }
+    if (N->op == cmpbe::cmpbe_op::CONST_INT && !N->const_ints.empty()) {
+        return N->const_ints[0] == 0;
+    }
+    return false;
+}
+
+void attachTextureMetadata(
+    Instruction* I,
+    const cmpbe::cmpbe_shader_context* Ctx,
+    const cmpbe::cmpbe_node& Node) {
+    if (!Node.sub_pred.empty()) {
+        I->setMetadataTag("valhall.tex_mode", Node.sub_pred);
+    }
+    if (Node.sampler_node != 0) {
+        I->setMetadataTag("mali.bindless.sampler", "1");
+    }
+    if (Node.bias_node != 0) {
+        const cmpbe::cmpbe_node* BNode = Ctx->lir.findNode(Node.bias_node);
+        bool IsWideBias = (BNode && BNode->byte_offset >= 1024);
+        I->setMetadataTag("mali.tex.bias", IsWideBias ? "clamp_pos" : "clamp_signed");
+    } else if (Node.lod_node != 0) {
+        const cmpbe::cmpbe_node* LNode = Ctx->lir.findNode(Node.lod_node);
+        if (LNode && !isNodeConstZero(LNode)) {
+            I->setMetadataTag("mali.tex.bias", "clamp_pos");
+        } else {
+            I->setMetadataTag("mali.tex.lod", "explicit");
+        }
+    } else if (Node.is_explicit_lod) {
+        I->setMetadataTag("mali.tex.lod", "explicit");
+    }
+}
+
+} // namespace
+
+Instruction* lowerTextureSample(
+    Function* F,
+    BasicBlock* BB,
+    const cmpbe::cmpbe_shader_context* Ctx,
+    const cmpbe::cmpbe_node& Node,
+    const std::vector<Value*>& Args) {
+    LLVMContext& LC = F->getParent()->getContext();
+    Type* F32 = Type::getFloatTy(LC);
+    Type* I32 = Type::getInt32Ty(LC);
+    Type* I64 = Type::getInt64Ty(LC);
+    Type* V4F32 = Type::getVectorTy(F32, 4);
+
+    bool UseR54ConvForm =
+        !Ctx->reference_r55p0 &&
+        Node.op == cmpbe::cmpbe_op::TEX_2D &&
+        Node.sub_pred.empty() &&
+        Node.bias_node == 0 &&
+        Node.lod_node == 0 &&
+        !Node.is_explicit_lod &&
+        Node.sampler_node == 0 &&
+        !Args.empty() && Args[0] && Args[0]->getType() &&
+        Args[0]->getType()->isVectorTy() &&
+        Args[0]->getType()->getNumElements() == 2;
+
+    if (UseR54ConvForm) {
+        Value* CoordVec = Args[0];
+
+        auto Widen = std::make_unique<Instruction>("shufflevector", Node.name + ".coord4", V4F32);
+        Widen->addOperand(CoordVec);
+        Widen->addOperand(F->getOrCreateUndef(CoordVec->getType()));
+        Widen->ShuffleMask = {0, 1, 0, 0};
+        BB->appendInst(std::move(Widen));
+
+        auto ExtU = std::make_unique<Instruction>("extractelement", Node.name + ".u", F32);
+        ExtU->addOperand(CoordVec);
+        ExtU->addOperand(F->getOrCreateConstInt(0, I32));
+        Value* UVal = BB->appendInst(std::move(ExtU));
+
+        auto ExtV = std::make_unique<Instruction>("extractelement", Node.name + ".v", F32);
+        ExtV->addOperand(CoordVec);
+        ExtV->addOperand(F->getOrCreateConstInt(1, I32));
+        Value* VVal = BB->appendInst(std::move(ExtV));
+
+        int64_t TexIdx = 5;
+        int64_t SmpIdx = 1;
+        if (const cmpbe::cmpbe_symbol* Sym = Ctx->lir.findSymbol(Node.sym_id)) {
+            if (Sym->binding > 0) {
+                SmpIdx = static_cast<int64_t>(Sym->binding);
+            }
+        }
+
+        auto Tex = std::make_unique<Instruction>("call", Node.name, V4F32);
+        Tex->IntrinsicName = intrinsics::textureConv2D(false);
+        Tex->addOperand(UVal);
+        Tex->addOperand(VVal);
+        Tex->addOperand(F->getOrCreateConstInt(kDefaultTex2DConvFlags, I64));
+        Tex->addOperand(F->getOrCreateConstInt(TexIdx, I32));
+        Tex->addOperand(F->getOrCreateConstInt(SmpIdx, I32));
+        attachTextureMetadata(Tex.get(), Ctx, Node);
+        return BB->appendInst(std::move(Tex));
+    }
+
+    auto I = std::make_unique<Instruction>("call", Node.name, V4F32);
+    I->IntrinsicName = (Node.op == cmpbe::cmpbe_op::TEX_FETCH) ? "llvm.mali.tex.fetch.v4f32"
+                                                               : "llvm.mali.tex.2d.v4f32";
+    for (Value* A : Args) {
+        I->addOperand(A);
+    }
+    attachTextureMetadata(I.get(), Ctx, Node);
+    return BB->appendInst(std::move(I));
+}
+
+void sinkSingleUseExtracts(Function* F) {
+    if (!F) return;
+    for (auto& BB : F->Blocks) {
+        bool Moved = true;
+        int Guard = 0;
+        while (Moved && Guard++ < 64) {
+            Moved = false;
+            for (size_t i = 0; i < BB->InstList.size(); ++i) {
+                Instruction* Ext = BB->InstList[i].get();
+                if (Ext->OpcodeName != "extractelement" || Ext->users().size() != 1) {
+                    continue;
+                }
+                Instruction* User = Ext->users()[0];
+                if (!User || User->Parent != BB.get() || User->OpcodeName == "phi") {
+                    continue;
+                }
+                // Keep texture coordinate extracts paired together before texture.conv.
+                if (intrinsics::isTexture2D(User->IntrinsicName)) {
+                    continue;
+                }
+                size_t UserIdx = BB->InstList.size();
+                for (size_t j = i + 1; j < BB->InstList.size(); ++j) {
+                    if (BB->InstList[j].get() == User) {
+                        UserIdx = j;
+                        break;
+                    }
+                }
+                if (UserIdx < BB->InstList.size() && UserIdx > i + 1) {
+                    auto Ptr = std::move(BB->InstList[i]);
+                    BB->InstList.erase(BB->InstList.begin() + static_cast<ptrdiff_t>(i));
+                    BB->InstList.insert(BB->InstList.begin() + static_cast<ptrdiff_t>(UserIdx - 1),
+                                        std::move(Ptr));
+                    Moved = true;
+                    break;
+                }
+            }
+        }
+    }
+}
+
+} // namespace subpass_lir2llvm
+} // namespace mali

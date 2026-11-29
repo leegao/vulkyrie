@@ -1,4 +1,4 @@
-"""Unified canonical IR parser and disassembler for panthor_r54p3_oracle and mali-llvm.
+"""Unified canonical IR parser and disassembler for ddk_google_r54p3_compiler and mali-llvm.
 
 Parses intermediate pass dumps across all four compiler layers (LIR, LLVM-IR,
 Valhall MIR / ISA-IR, and final Valhall ISA) into a single CanonicalProgram
@@ -100,7 +100,7 @@ def _extract_attr(line: str) -> Tuple[str, Optional[AttrInfo]]:
 # ---------------------------------------------------------------------------
 
 # Maps numeric @llvm.bifrost.<id> intrinsics emitted by mali-llvm to the
-# symbolic @llvm.bifrost.<name> intrinsics emitted by panthor_r54p3_oracle.
+# symbolic @llvm.bifrost.<name> intrinsics emitted by ddk_google_r54p3_compiler.
 _BIFROST_INTRINSIC_CANON: Dict[str, str] = {
     "llvm.bifrost.2587": "llvm.bifrost.get.attribute.index",
     "llvm.bifrost.2588": "llvm.bifrost.get.buffer.of",
@@ -174,7 +174,7 @@ def _norm_llvm_const(tok: str) -> str:
 
 def _split_llvm_pass_blocks(raw_text: str) -> List[Tuple[str, str]]:
     """Split multi-pass LLVM IR stdout into (pass_name, body) chunks."""
-    header_re = re.compile(r"^===\s*\[(?:NewPM PASS|LIR2LLVM PASS|STAGE|PASS):\s*([^\]]+)\].*===$")
+    header_re = re.compile(r"^===\s*\[(?:NewPM PASS|LIR2LLVM PASS|STAGE|PASS):\s*([^\]]+)\](.*)===$")
     chunks: List[Tuple[str, List[str]]] = []
     cur_name: Optional[str] = None
     cur_lines: List[str] = []
@@ -183,7 +183,8 @@ def _split_llvm_pass_blocks(raw_text: str) -> List[Tuple[str, str]]:
         if m:
             if cur_name is not None:
                 chunks.append((cur_name, cur_lines))
-            cur_name = m.group(1).strip()
+            ddk_m = re.search(r"\(ddk=([^)]+)\)", m.group(2))
+            cur_name = ddk_m.group(1).strip() if ddk_m else m.group(1).strip()
             cur_lines = []
         elif cur_name is not None:
             cur_lines.append(line)
@@ -203,8 +204,19 @@ def parse_llvm_ir_dump(
     selected_text = raw_text
     selected_pass = pass_name
     if chunks:
-        idx = min(occurrence, len(chunks) - 1)
-        selected_pass, selected_text = chunks[idx]
+        pn_low = (pass_name or "").lower()
+        pn_strip = pn_low[:-4] if pn_low.endswith("pass") and len(pn_low) > 4 else pn_low
+        matched = [
+            c for c in chunks
+            if pn_low and (
+                c[0].lower() == pn_low
+                or pn_low in c[0].lower()
+                or (pn_strip and c[0].lower() == pn_strip)
+            )
+        ]
+        pool = matched if matched else chunks
+        idx = min(occurrence, len(pool) - 1)
+        selected_pass, selected_text = pool[idx]
 
     insts: List[CanonicalInst] = []
     ssa_map: Dict[str, str] = {}
@@ -452,8 +464,14 @@ def parse_mir_dump(
     selected_text = raw_text
     selected_pass = pass_name
     if chunks:
-        idx = min(occurrence, len(chunks) - 1)
-        selected_pass, selected_text = chunks[idx]
+        pn_low = (pass_name or "").lower()
+        matched = [
+            c for c in chunks
+            if pn_low and (c[0].lower() == pn_low or pn_low in c[0].lower())
+        ]
+        pool = matched if matched else chunks
+        idx = min(occurrence, len(pool) - 1)
+        selected_pass, selected_text = pool[idx]
 
     insts: List[CanonicalInst] = []
     vreg_map: Dict[str, str] = {}
@@ -482,15 +500,15 @@ def parse_mir_dump(
     for raw_line in selected_text.splitlines():
         clean_line, attr = _extract_attr(raw_line)
         s = clean_line.strip()
-        if not s or s.startswith("#") or s.startswith("Function Live Ins:") or s.startswith("liveins:") or s.startswith("successors:"):
+        if not s or s.startswith("#") or s.startswith(";") or s.startswith("Function Live Ins:") or s.startswith("liveins:") or s.startswith("successors:"):
             continue
         if re.match(r"^bb\.\d+", s):
             cur_bb = f"bb{bb_count}"
             bb_count += 1
             continue
 
-        # Handle oracle SSA form: `%5:gp64regs = nnan nsz OP args...`
-        body = s
+        # Handle oracle SSA and post-RA forms: `%5:gp64regs = ...` or `renamable $r0 = ...`
+        body = re.sub(r"^(?:(?:renamable|early-clobber|dead|undef)\s+)+", "", s)
         dst_tok: Optional[str] = None
         if "=" in body and (body.startswith("%") or body.startswith("$")):
             lhs, rhs = body.split("=", 1)

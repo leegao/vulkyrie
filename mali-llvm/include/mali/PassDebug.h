@@ -21,7 +21,7 @@ struct DdkPassTag {
     const char* DdkName = "";
     const char* Layer = "";
     const char* Kind = "transform"; // "transform" or "analysis"
-    uint64_t SlotRva = 0;           // r54p3 slot_rva from panthor_r54p3_oracle --list-passes
+    uint64_t SlotRva = 0;           // r54p3 slot_rva from ddk_google_r54p3_compiler --list-passes
 };
 
 /// Debug-mode provenance record attached to an IR node or machine instruction.
@@ -75,7 +75,7 @@ struct PassAttribution {
 };
 
 /// Normalizes a pass name for case/punctuation-insensitive matching across
-/// mali-llvm and panthor_r54p3_oracle naming conventions.
+/// mali-llvm and ddk_google_r54p3_compiler naming conventions.
 inline std::string normalizePassKey(const std::string& Name) {
     std::string Out;
     Out.reserve(Name.size());
@@ -86,7 +86,7 @@ inline std::string normalizePassKey(const std::string& Name) {
     return Out;
 }
 
-/// Maps known mali-llvm pass names to their canonical panthor_r54p3_oracle
+/// Maps known mali-llvm pass names to their canonical ddk_google_r54p3_compiler
 /// equivalents so --pass, --stop-at, and --traces accept either spelling.
 inline std::string canonicalizeOraclePassName(const std::string& Name) {
     std::string K = normalizePassKey(Name);

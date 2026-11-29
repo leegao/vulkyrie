@@ -55,7 +55,7 @@ def shrink_diverging_shader(
 
     The interestingness test checks that:
       1. The candidate shader passes spirv-val (or is accepted by both compilers),
-      2. Both panthor_r54p3_oracle and mali-valhall-opt compile it cleanly (rc == 0),
+      2. Both ddk_google_r54p3_compiler and mali-valhall-opt compile it cleanly (rc == 0),
       3. The divergence still reproduces (nonzero IED at target_pass if given, or
          nonzero final ISA IED otherwise).
     """
@@ -64,7 +64,7 @@ def shrink_diverging_shader(
     if not spv_tools:
         return ShrinkResult(False, spv_path, output_path, orig_bytes, orig_bytes, "third_party/prebuilts/spirv-tools/spirv-reduce not found")
     if not paths.r54_oracle or not paths.mali_llvm:
-        return ShrinkResult(False, spv_path, output_path, orig_bytes, orig_bytes, "Both panthor_r54p3_oracle and mali-valhall-opt are required")
+        return ShrinkResult(False, spv_path, output_path, orig_bytes, orig_bytes, "Both ddk_google_r54p3_compiler and mali-valhall-opt are required")
 
     resolved_stage = detect_spirv_stage(spv_path) if stage == "auto" else stage
     spirv_reduce = str(spv_tools / "spirv-reduce")

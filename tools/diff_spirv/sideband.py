@@ -1,7 +1,7 @@
 """Sideband execution context extraction and 3-way comparison.
 
 Extracts and compares non-ISA shader execution metadata across:
-  - panthor_r54p3_oracle (MBS2 C struct or equiv-bundle JSON)
+  - ddk_google_r54p3_compiler (MBS2 C struct or equiv-bundle JSON)
   - mali_r55p0_pass_runner (MBS2 C struct)
   - mali-valhall-opt (E2E compiler report: physical regs, RegMode, FAU slots,
     .rodata tables, SPIR-V OpVariable storage classes)
@@ -168,7 +168,7 @@ def parse_mbs2_c_struct(text: str, compiler: str, stage: str = "unknown") -> Sid
 
 
 def parse_equiv_bundle_json(text: str, compiler: str = "r54p3") -> Optional[SidebandContext]:
-    """Parse panthor_r54p3_oracle --emit equiv-bundle JSON output."""
+    """Parse ddk_google_r54p3_compiler --emit equiv-bundle JSON output."""
     start = text.find("{")
     if start < 0:
         return None

@@ -1,4 +1,4 @@
-"""Canonical pass registry and alignment between panthor_r54p3_oracle and mali-llvm."""
+"""Canonical pass registry and alignment between ddk_google_r54p3_compiler and mali-llvm."""
 
 from __future__ import annotations
 
@@ -11,11 +11,11 @@ from ..runners import _build_r54_env
 
 @dataclass(frozen=True)
 class PassSpec:
-    """A single compiler pass paired across panthor_r54p3_oracle and mali-llvm."""
+    """A single compiler pass paired across ddk_google_r54p3_compiler and mali-llvm."""
 
     layer: str          # "LIR", "LIR2LLVM", "NEWPM", "MIR", "ISA"
-    canonical: str      # Canonical name (matches panthor_r54p3_oracle --list-passes)
-    oracle_name: str    # Name accepted by panthor_r54p3_oracle --pass / --stop-at
+    canonical: str      # Canonical name (matches ddk_google_r54p3_compiler --list-passes)
+    oracle_name: str    # Name accepted by ddk_google_r54p3_compiler --pass / --stop-at
     vm_name: str        # Name accepted by mali-valhall-opt --pass / --stop-at
     emit_mode: str      # "lir", "llvm-ir", "isa-ir", or "isa"
 
@@ -33,7 +33,7 @@ class MatchedPass:
 
 
 # Bidirectional alias map between mali-llvm internal pass names and
-# panthor_r54p3_oracle canonical pass names.
+# ddk_google_r54p3_compiler canonical pass names.
 _VM_TO_ORACLE: Dict[str, str] = {
     "isel": "ValhallDAGToDAGISel",
     "ValhallGlobalOutputModifiers": "ValhallPropagateOutputModifiers",
@@ -52,7 +52,7 @@ _VM_TO_ORACLE: Dict[str, str] = {
 _ORACLE_TO_VM: Dict[str, str] = {v: k for k, v in _VM_TO_ORACLE.items()}
 
 # Ordered waterfall checkpoints covering every major IR boundary and key
-# optimization/lowering pass shared by panthor_r54p3_oracle and mali-llvm.
+# optimization/lowering pass shared by ddk_google_r54p3_compiler and mali-llvm.
 DEFAULT_WATERFALL_CHECKPOINTS: List[PassSpec] = [
     # Layer 1: LIR -> LLVM IR boundary
     PassSpec("LIR2LLVM", "DummyModulePass", "DummyModulePass", "lir2llvm", "llvm-ir"),
@@ -93,12 +93,12 @@ _NORM_ORACLE_TO_VM: Dict[str, str] = {norm_pass_key(k): v for k, v in _ORACLE_TO
 
 
 def vm_to_oracle_pass(name: str) -> str:
-    """Convert a mali-llvm pass name to its canonical panthor_r54p3_oracle name."""
+    """Convert a mali-llvm pass name to its canonical ddk_google_r54p3_compiler name."""
     return _NORM_VM_TO_ORACLE.get(norm_pass_key(name), name)
 
 
 def oracle_to_vm_pass(name: str) -> str:
-    """Convert a panthor_r54p3_oracle pass name to its native mali-llvm name."""
+    """Convert a ddk_google_r54p3_compiler pass name to its native mali-llvm name."""
     return _NORM_ORACLE_TO_VM.get(norm_pass_key(name), name)
 
 
@@ -128,7 +128,7 @@ def discover_passes(
     oracle_bin: Optional[str] = None,
     opt_bin: Optional[str] = None,
 ) -> Tuple[Dict[str, List[str]], Dict[str, List[str]]]:
-    """Query --list-passes on panthor_r54p3_oracle and mali-valhall-opt."""
+    """Query --list-passes on ddk_google_r54p3_compiler and mali-valhall-opt."""
     oracle_passes: Dict[str, List[str]] = {}
     vm_passes: Dict[str, List[str]] = {}
 

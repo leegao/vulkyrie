@@ -1,4 +1,4 @@
-"""Pass matching and canonical registry between panthor_r54p3_oracle and mali-llvm."""
+"""Pass matching and canonical registry between ddk_google_r54p3_compiler and mali-llvm."""
 
 from .registry import (
     DEFAULT_WATERFALL_CHECKPOINTS,

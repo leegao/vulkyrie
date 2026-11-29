@@ -271,6 +271,7 @@ enum StorageClass : uint32_t {
 
 enum Decoration : uint32_t {
     Dec_RelaxedPrecision = 0,
+    Dec_NoContraction = 42,
     Dec_SpecId = 1,
     Dec_Block = 2,
     Dec_BufferBlock = 3,
@@ -518,6 +519,7 @@ struct cmpbe_node {
     bool is_float = true;
     bool is_signed = true;
     bool relaxed_precision = false;
+    bool no_contraction = false;
     std::vector<uint32_t> args; // IDs of operand cmpbe_nodes
     std::vector<std::pair<uint32_t, uint32_t>> phi_incomings; // (pred_label_id, val_node_id)
     std::vector<double> const_floats;

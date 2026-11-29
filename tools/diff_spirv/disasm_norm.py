@@ -1,7 +1,7 @@
 """Canonical Valhall disassembly parser and normalizer.
 
 Normalizes disassembly produced by:
-  - panthor_r54p3_oracle (libGLES_mali.so r54p3, Mesa Valhall disassembler)
+  - ddk_google_r54p3_compiler (libGLES_mali.so r54p3, Mesa Valhall disassembler)
   - mali_r55p0_pass_runner (libMali-Gxx_r55p0, Mesa Valhall disassembler)
   - mali-valhall-opt (mali-llvm clean-room ValhallAsmPrinter)
 
@@ -216,7 +216,7 @@ def build_inst(raw_hex: str, raw_mnemonic: str, raw_operands: str) -> ValhallIns
 
 
 def parse_oracle_disasm(stdout_text: str) -> List[ValhallInst]:
-    """Parse Valhall ISA disassembly from panthor_r54p3_oracle or mali_r55p0_pass_runner."""
+    """Parse Valhall ISA disassembly from ddk_google_r54p3_compiler or mali_r55p0_pass_runner."""
     insts: List[ValhallInst] = []
     for line in stdout_text.splitlines():
         m = ORACLE_LINE_RE.match(line)

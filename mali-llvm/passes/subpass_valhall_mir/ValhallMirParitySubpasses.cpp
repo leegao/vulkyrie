@@ -1,0 +1,368 @@
+#include "ValhallMirParitySubpasses.h"
+
+#include <unordered_map>
+#include <unordered_set>
+
+namespace mali {
+namespace subpass_valhall_mir {
+
+namespace {
+
+bool isFpInputModConsumer(const std::string& Mnem) {
+    return Mnem.find("FMUL") == 0 || Mnem.find("FMA") == 0 ||
+           Mnem.find("FADD") == 0 || Mnem.find("FCMP") == 0 ||
+           Mnem.find("FMIN") == 0 || Mnem.find("FMAX") == 0;
+}
+
+bool usesReg(const MachineInstr& MI, uint32_t Reg) {
+    for (size_t k = 1; k < MI.Operands.size(); ++k) {
+        if (MI.Operands[k].Kind == MachineOperand::MO_Register &&
+            MI.Operands[k].RegNum == Reg) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool touchesReg(const MachineInstr& MI, uint32_t Reg) {
+    for (size_t k = 0; k < MI.Operands.size(); ++k) {
+        if (MI.Operands[k].Kind == MachineOperand::MO_Register &&
+            MI.Operands[k].RegNum == Reg) {
+            return true;
+        }
+    }
+    return false;
+}
+
+} // namespace
+
+bool interleaveIndependentMulSelectPairs(MachineFunction& MF) {
+    bool Changed = false;
+    for (auto& MBB : MF.Blocks) {
+        if (MBB->IsBlendTrampoline || MBB->Instrs.size() < 6) continue;
+        for (size_t i = 0; i + 5 < MBB->Instrs.size(); ++i) {
+            MachineInstr* M0 = MBB->Instrs[i].get();
+            MachineInstr* M1 = MBB->Instrs[i + 1].get();
+            MachineInstr* Cmp0 = MBB->Instrs[i + 2].get();
+            MachineInstr* Sel0 = MBB->Instrs[i + 3].get();
+            MachineInstr* Cmp1 = MBB->Instrs[i + 4].get();
+            MachineInstr* Sel1 = MBB->Instrs[i + 5].get();
+            if (!M0 || !M1 || !Cmp0 || !Sel0 || !Cmp1 || !Sel1) continue;
+            if (M0->Mnemonic != "FMUL.f32" || M1->Mnemonic != "FMUL.f32" ||
+                Cmp0->Mnemonic != "FCMP.f32" || Sel0->Mnemonic != "CSEL.u32" ||
+                Cmp1->Mnemonic != "FCMP.f32" || Sel1->Mnemonic != "CSEL.u32") {
+                continue;
+            }
+            if (M0->Operands.empty() || M1->Operands.empty() ||
+                Cmp0->Operands.empty() || Sel0->Operands.empty()) {
+                continue;
+            }
+            uint32_t R0 = M0->Operands[0].RegNum;
+            uint32_t R1 = M1->Operands[0].RegNum;
+            uint32_t RCmp0 = Cmp0->Operands[0].RegNum;
+            uint32_t RSel0 = Sel0->Operands[0].RegNum;
+            if (!usesReg(*Cmp0, R0) || !usesReg(*Sel0, RCmp0) ||
+                !usesReg(*Cmp1, R1)) {
+                continue;
+            }
+            // Verify M1 is independent of (R0, RCmp0, RSel0) and (Cmp0, Sel0) do not use R1.
+            if (usesReg(*M1, R0) || usesReg(*M1, RCmp0) || usesReg(*M1, RSel0) ||
+                usesReg(*Cmp0, R1) || usesReg(*Sel0, R1)) {
+                continue;
+            }
+            auto SavedM1 = std::move(MBB->Instrs[i + 1]);
+            MBB->Instrs[i + 1] = std::move(MBB->Instrs[i + 2]);
+            MBB->Instrs[i + 2] = std::move(MBB->Instrs[i + 3]);
+            MBB->Instrs[i + 3] = std::move(SavedM1);
+            Changed = true;
+            i += 5;
+        }
+    }
+    return Changed;
+}
+
+bool eraseDeadSubregCopies(MachineFunction& MF) {
+    bool Changed = false;
+    for (auto& MBB : MF.Blocks) {
+        if (MBB->IsBlendTrampoline) continue;
+        std::unordered_set<uint32_t> UsedRegs;
+        for (const auto& MI : MBB->Instrs) {
+            if (!MI) continue;
+            for (size_t k = 1; k < MI->Operands.size(); ++k) {
+                if (MI->Operands[k].Kind == MachineOperand::MO_Register) {
+                    UsedRegs.insert(MI->Operands[k].RegNum);
+                }
+            }
+        }
+        for (auto It = MBB->Instrs.begin(); It != MBB->Instrs.end();) {
+            MachineInstr* MI = It->get();
+            if (MI && MI->Mnemonic == "MOV.i32" && MI->Operands.size() == 2 &&
+                MI->Operands[0].Kind == MachineOperand::MO_Register &&
+                MI->Operands[1].Kind == MachineOperand::MO_Register &&
+                MI->Operands[1].SubReg != 0xFFFFFFFFu &&
+                !UsedRegs.count(MI->Operands[0].RegNum)) {
+                It = MBB->Instrs.erase(It);
+                Changed = true;
+            } else {
+                ++It;
+            }
+        }
+    }
+    return Changed;
+}
+
+bool hoistIndependentFragmentLdPkaPostRA(MachineFunction& MF) {
+    if (!MF.getFunction() || MF.getFunction()->StageKind != "fragment") {
+        return false;
+    }
+    bool Changed = false;
+    for (auto& MBB : MF.Blocks) {
+        if (MBB->IsBlendTrampoline) continue;
+        size_t FirstVarImm = MBB->Instrs.size();
+        for (size_t i = 0; i < MBB->Instrs.size(); ++i) {
+            if (MBB->Instrs[i] && MBB->Instrs[i]->Mnemonic.find("LD_VAR_IMM") == 0) {
+                FirstVarImm = i;
+                break;
+            }
+        }
+        if (FirstVarImm == MBB->Instrs.size()) continue;
+        size_t InsertPos = FirstVarImm + 1;
+        for (size_t i = InsertPos; i < MBB->Instrs.size(); ++i) {
+            MachineInstr* MI = MBB->Instrs[i].get();
+            if (!MI || MI->Mnemonic.find("LD_PKA") != 0 || MI->Operands.empty() ||
+                MI->Operands[0].Kind != MachineOperand::MO_Register) {
+                continue;
+            }
+            bool Indep = true;
+            for (size_t k = 1; k < MI->Operands.size(); ++k) {
+                if (MI->Operands[k].Kind == MachineOperand::MO_Register) {
+                    Indep = false;
+                    break;
+                }
+            }
+            if (!Indep || i <= InsertPos) continue;
+            uint32_t DstReg = MI->Operands[0].RegNum;
+            bool HasHazard = false;
+            for (size_t j = InsertPos; j < i; ++j) {
+                if (MBB->Instrs[j] && touchesReg(*MBB->Instrs[j], DstReg)) {
+                    HasHazard = true;
+                    break;
+                }
+            }
+            if (HasHazard) continue;
+            auto Moved = std::move(MBB->Instrs[i]);
+            MBB->Instrs.erase(MBB->Instrs.begin() + static_cast<long>(i));
+            MBB->Instrs.insert(MBB->Instrs.begin() + static_cast<long>(InsertPos), std::move(Moved));
+            ++InsertPos;
+            Changed = true;
+        }
+    }
+    return Changed;
+}
+
+bool foldFnegInputModifiers(MachineFunction& MF) {
+    bool Changed = false;
+    for (auto& MBB : MF.Blocks) {
+        std::unordered_map<uint32_t, MachineOperand> FnegSrcMap;
+        std::unordered_set<uint32_t> FnegRegs;
+        for (const auto& MI : MBB->Instrs) {
+            if (MI && MI->Mnemonic == "FNEG.f32" && MI->Operands.size() == 2 &&
+                MI->Operands[0].Kind == MachineOperand::MO_Register &&
+                (MI->Operands[1].Kind == MachineOperand::MO_Register ||
+                 MI->Operands[1].Kind == MachineOperand::MO_FAU)) {
+                MachineOperand NegOp = MI->Operands[1];
+                NegOp.NegMod = !NegOp.NegMod;
+                FnegSrcMap[MI->Operands[0].RegNum] = NegOp;
+                FnegRegs.insert(MI->Operands[0].RegNum);
+            }
+        }
+        if (FnegSrcMap.empty()) continue;
+
+        for (auto& MI : MBB->Instrs) {
+            if (!MI || !isFpInputModConsumer(MI->Mnemonic)) continue;
+            bool InstHasFAU = false;
+            for (size_t k = 1; k < MI->Operands.size(); ++k) {
+                if (MI->Operands[k].Kind == MachineOperand::MO_FAU) InstHasFAU = true;
+            }
+            for (size_t k = 1; k < MI->Operands.size(); ++k) {
+                if (MI->Operands[k].Kind == MachineOperand::MO_Register &&
+                    FnegSrcMap.count(MI->Operands[k].RegNum)) {
+                    MachineOperand Repl = FnegSrcMap[MI->Operands[k].RegNum];
+                    if (Repl.Kind == MachineOperand::MO_FAU && InstHasFAU) continue;
+                    if (MI->Operands[k].NegMod) Repl.NegMod = !Repl.NegMod;
+                    if (MI->Operands[k].AbsMod) Repl.AbsMod = true;
+                    MI->Operands[k] = Repl;
+                    MI->ModifierBits |= (1ULL << k);
+                    if (Repl.Kind == MachineOperand::MO_FAU) InstHasFAU = true;
+                    Changed = true;
+                }
+            }
+        }
+
+        // Erase any FNEG.f32 whose destination register has no remaining uses.
+        std::unordered_set<uint32_t> UsedRegs;
+        for (const auto& MI : MBB->Instrs) {
+            if (!MI) continue;
+            for (size_t k = 1; k < MI->Operands.size(); ++k) {
+                if (MI->Operands[k].Kind == MachineOperand::MO_Register) {
+                    UsedRegs.insert(MI->Operands[k].RegNum);
+                }
+            }
+        }
+        for (auto It = MBB->Instrs.begin(); It != MBB->Instrs.end();) {
+            MachineInstr* MI = It->get();
+            if (MI && MI->Mnemonic == "FNEG.f32" && !MI->Operands.empty() &&
+                MI->Operands[0].Kind == MachineOperand::MO_Register &&
+                FnegRegs.count(MI->Operands[0].RegNum) &&
+                !UsedRegs.count(MI->Operands[0].RegNum)) {
+                It = MBB->Instrs.erase(It);
+                Changed = true;
+            } else {
+                ++It;
+            }
+        }
+    }
+    return Changed;
+}
+
+bool fuseFcmpCselPeephole(MachineFunction& MF) {
+    bool Changed = false;
+    for (auto& MBB : MF.Blocks) {
+        std::unordered_map<uint32_t, MachineInstr*> FcmpDefs;
+        for (const auto& MI : MBB->Instrs) {
+            if (MI && MI->Mnemonic == "FCMP.f32" && MI->Operands.size() == 3 &&
+                MI->Operands[0].Kind == MachineOperand::MO_Register) {
+                FcmpDefs[MI->Operands[0].RegNum] = MI.get();
+            }
+        }
+        if (FcmpDefs.empty()) continue;
+
+        std::unordered_set<MachineInstr*> DeadFcmps;
+        for (auto& MI : MBB->Instrs) {
+            if (!MI || MI->Mnemonic != "CSEL.u32" || MI->Operands.size() != 4 ||
+                MI->Operands[1].Kind != MachineOperand::MO_Register) {
+                continue;
+            }
+            auto It = FcmpDefs.find(MI->Operands[1].RegNum);
+            if (It == FcmpDefs.end()) continue;
+            MachineInstr* Cmp = It->second;
+            MachineOperand DstOp = MI->Operands[0];
+            MachineOperand TrueOp = MI->Operands[2];
+            MachineOperand FalseOp = MI->Operands[3];
+            MI->Mnemonic = "CSEL.f32.ne";
+            MI->Opcode = 0x2B8;
+            MI->Operands.clear();
+            MI->Operands.push_back(DstOp);
+            MI->Operands.push_back(Cmp->Operands[1]);
+            MI->Operands.push_back(Cmp->Operands[2]);
+            MI->Operands.push_back(TrueOp);
+            MI->Operands.push_back(FalseOp);
+            DeadFcmps.insert(Cmp);
+            Changed = true;
+        }
+
+        if (!DeadFcmps.empty()) {
+            for (auto It = MBB->Instrs.begin(); It != MBB->Instrs.end();) {
+                if (DeadFcmps.count(It->get())) {
+                    It = MBB->Instrs.erase(It);
+                } else {
+                    ++It;
+                }
+            }
+        }
+    }
+    return Changed;
+}
+
+bool expandBlendTrampoline(MachineFunction& MF) {
+    if (MF.ReferenceR55p0 || MF.Blocks.size() != 1) return false;
+    MachineBasicBlock* EntryMBB = MF.Blocks[0].get();
+    bool HasTermBlend = false;
+    for (const auto& MI : EntryMBB->Instrs) {
+        if (MI && MI->Mnemonic.find("BLEND.v4.f32.end") == 0) {
+            HasTermBlend = true;
+            break;
+        }
+    }
+    if (!HasTermBlend) return false;
+
+    auto Trampoline = std::make_unique<MachineBasicBlock>(1, "bb.1");
+    Trampoline->IsBlendTrampoline = true;
+
+    auto Cp0 = std::make_unique<MachineInstr>(0x122, "COPY");
+    Cp0->addOperand(MachineOperand::CreateReg(0, true));
+    Cp0->addOperand(MachineOperand::CreateReg(0));
+    Trampoline->Instrs.push_back(std::move(Cp0));
+
+    auto Cp1 = std::make_unique<MachineInstr>(0x122, "COPY");
+    Cp1->addOperand(MachineOperand::CreateReg(60, true));
+    Cp1->addOperand(MachineOperand::CreateReg(60));
+    Trampoline->Instrs.push_back(std::move(Cp1));
+
+    auto Cp2 = std::make_unique<MachineInstr>(0x122, "COPY");
+    Cp2->addOperand(MachineOperand::CreateReg(61, true));
+    Cp2->addOperand(MachineOperand::CreateReg(61));
+    Trampoline->Instrs.push_back(std::move(Cp2));
+
+    auto CallBlend = std::make_unique<MachineInstr>(0x7F1, "PSEUDO_CALL_BLEND_IND_NORET_i32");
+    CallBlend->addOperand(MachineOperand::CreateFAU(2, 4));
+    Trampoline->Instrs.push_back(std::move(CallBlend));
+
+    MachineBasicBlock* TrampPtr = Trampoline.get();
+    EntryMBB->Successors.push_back(TrampPtr);
+    TrampPtr->Predecessors.push_back(EntryMBB);
+    MF.Blocks.push_back(std::move(Trampoline));
+    return true;
+}
+
+bool lowerBlendTrampolinePostRA(MachineFunction& MF) {
+    bool Changed = false;
+    for (auto& MBB : MF.Blocks) {
+        if (!MBB->IsBlendTrampoline) continue;
+        MBB->Instrs.clear();
+
+        auto Mov0 = std::make_unique<MachineInstr>(0x122, "MOV.i32");
+        Mov0->addOperand(MachineOperand::CreateReg(52, true));
+        Mov0->addOperand(MachineOperand::CreateFAU(3, 0));
+        MBB->Instrs.push_back(std::move(Mov0));
+
+        auto Mov1 = std::make_unique<MachineInstr>(0x122, "MOV.i32");
+        Mov1->addOperand(MachineOperand::CreateReg(53, true));
+        Mov1->addOperand(MachineOperand::CreateFAU(3, 4));
+        MBB->Instrs.push_back(std::move(Mov1));
+
+        auto MovImm = std::make_unique<MachineInstr>(0x122, "MOV_IMM.i32");
+        MovImm->addOperand(MachineOperand::CreateReg(54, true));
+        MovImm->addOperand(MachineOperand::CreateImm(0));
+        MBB->Instrs.push_back(std::move(MovImm));
+
+        auto CallBlend = std::make_unique<MachineInstr>(0x7F1, "CALL_NOSTACK_NORET_BLEND");
+        CallBlend->addOperand(MachineOperand::CreateFAU(2, 4));
+        MBB->Instrs.push_back(std::move(CallBlend));
+
+        Changed = true;
+    }
+    return Changed;
+}
+
+bool lowerFmulToFmaForAsm(MachineFunction& MF) {
+    bool Changed = false;
+    for (auto& MBB : MF.Blocks) {
+        if (MBB->IsBlendTrampoline) continue;
+        for (auto& MI : MBB->Instrs) {
+            if (!MI) continue;
+            if (MI->Mnemonic == "FMUL.f32" && MI->Operands.size() == 3) {
+                MI->Mnemonic = "FMA.f32";
+                MI->Opcode = 0x3A2;
+                MachineOperand NegZero = MachineOperand::CreateFPImm(0.0);
+                NegZero.NegMod = true;
+                MI->Operands.push_back(NegZero);
+                Changed = true;
+            }
+        }
+    }
+    return Changed;
+}
+
+} // namespace subpass_valhall_mir
+} // namespace mali

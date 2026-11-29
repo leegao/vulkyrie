@@ -1,4 +1,4 @@
-"""First-divergence waterfall harness comparing panthor_r54p3_oracle and mali-llvm.
+"""First-divergence waterfall harness comparing ddk_google_r54p3_compiler and mali-llvm.
 
 Walks matched passes in pipeline order (LIR2LLVM -> NewPM -> Valhall MIR -> Final ISA),
 extracts intermediate IR in a single canonical disassembly format, stops at the
@@ -145,7 +145,7 @@ def check_single_pass_divergence(
     debug_attribution: bool = True,
     keep_rows: bool = True,
 ) -> Optional[PassCheckOutcome]:
-    """Compare panthor_r54p3_oracle and mali-llvm at one specific pass checkpoint."""
+    """Compare ddk_google_r54p3_compiler and mali-llvm at one specific pass checkpoint."""
     spec = _find_spec_by_name(pass_name)
     if spec is None or not paths.r54_oracle or not paths.mali_llvm:
         return None

@@ -88,7 +88,7 @@ def discover_compilers(
     opt_bin: Optional[str] = None,
     r55_lib_dir: Optional[str] = None,
 ) -> CompilerPaths:
-    """Locate panthor_r54p3_oracle, mali_r55p0_pass_runner, and mali-valhall-opt."""
+    """Locate ddk_google_r54p3_compiler, mali_r55p0_pass_runner, and mali-valhall-opt."""
     root = Path(repo_root).resolve()
 
     resolved_opt = _first_executable([
@@ -101,12 +101,12 @@ def discover_compilers(
 
     resolved_r54 = _first_executable([
         r54_bin,
-        os.environ.get("PANTHOR_R54P3_ORACLE"),
-        str(root / "build" / "oracles" / "panthor_r54p3_oracle"),
-        str(root / "third_party" / "prebuilts" / "oracles" / "panthor_r54p3_oracle"),
-        str(root / "oracles" / "build" / "panthor_r54p3_oracle"),
-        str(root / "oracles" / "panthor_r54p3_oracle"),
-        str(root.parent / "oracle_prebuilt" / "panthor_r54p3_oracle"),
+        os.environ.get("DDK_GOOGLE_R54P3_COMPILER"),
+        str(root / "build" / "oracles" / "ddk_google_r54p3_compiler"),
+        str(root / "third_party" / "prebuilts" / "oracles" / "ddk_google_r54p3_compiler"),
+        str(root / "oracles" / "build" / "ddk_google_r54p3_compiler"),
+        str(root / "oracles" / "ddk_google_r54p3_compiler"),
+        str(root.parent / "oracle_prebuilt" / "ddk_google_r54p3_compiler"),
     ])
 
     resolved_r55 = _first_executable([
@@ -138,7 +138,7 @@ def discover_compilers(
 
 
 def _build_r54_env(oracle_bin: str) -> Dict[str, str]:
-    """Build environment variables so panthor_r54p3_oracle finds guest .so and libmali_jit.so."""
+    """Build environment variables so ddk_google_r54p3_compiler finds guest .so and libmali_jit.so."""
     env = os.environ.copy()
     odir = str(Path(oracle_bin).resolve().parent)
 
@@ -193,7 +193,7 @@ def run_r54_oracle(
     timeout_sec: int = 20,
     include_mbs2: bool = True,
 ) -> CompilerRunResult:
-    """Invoke panthor_r54p3_oracle and parse normalized ISA + MBS2 sideband context."""
+    """Invoke ddk_google_r54p3_compiler and parse normalized ISA + MBS2 sideband context."""
     resolved_stage = detect_spirv_stage(spv_path) if stage == "auto" else stage
     cmd = [
         oracle_bin,

@@ -150,7 +150,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--full-waterfall", action="store_true", help="Check all waterfall passes without stopping at first divergence")
     p.add_argument("--shrink", action="store_true", help="Shrink a diverging shader with spirv-reduce (requires single shader)")
     p.add_argument("--shrink-out", default=None, help="Output path for shrunk .spv shader (default: <shader>.reduced.spv)")
-    p.add_argument("--list-passes", action="store_true", help="List hookable passes on panthor_r54p3_oracle and mali-valhall-opt")
+    p.add_argument("--list-passes", action="store_true", help="List hookable passes on ddk_google_r54p3_compiler and mali-valhall-opt")
     p.add_argument("--pass-gaps", action="store_true", help="Measure per-pass IR edit-distance gaps across all pipeline layers")
     p.add_argument("--traces", action="store_true", help="Compare pass & analysis execution trace shape between oracle and mali-llvm")
     p.add_argument("--json-out", default=None, help="Write structured sweep or bisect JSON report to path")
@@ -159,7 +159,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--max-rows", type=int, default=60, help="Max aligned diff rows to display (default: 60)")
     p.add_argument("--show-raw", action="store_true", help="Display raw unnormalized disassembly in structural diff")
     p.add_argument("--repo-root", default=None, help="Repository root for binary discovery")
-    p.add_argument("--r54-bin", default=None, help="Explicit path to panthor_r54p3_oracle")
+    p.add_argument("--r54-bin", default=None, help="Explicit path to ddk_google_r54p3_compiler")
     p.add_argument("--r55-bin", default=None, help="Explicit path to mali_r55p0_pass_runner")
     p.add_argument("--opt-bin", default=None, help="Explicit path to mali-valhall-opt")
     p.add_argument("--r55-lib-dir", default=None, help="Directory containing libMali-Gxx_r55p0-00rel0.so")
@@ -182,7 +182,7 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     if args.list_passes:
         o_passes, vm_passes = discover_passes(paths.r54_oracle, paths.mali_llvm)
-        print("=== panthor_r54p3_oracle passes ===")
+        print("=== ddk_google_r54p3_compiler passes ===")
         for sec, plist in o_passes.items():
             print(f"[{sec}] ({len(plist)}): {', '.join(plist)}")
         print("\n=== mali-valhall-opt passes ===")

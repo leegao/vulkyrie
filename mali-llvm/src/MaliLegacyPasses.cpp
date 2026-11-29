@@ -2,6 +2,7 @@
 #include "mali/MaliMetadata.h"
 #include "mali/StaticPassManager.h"
 #include "mali/MaliLegacyPasses.h"
+#include "mali/MaliIntrinsics.h"
 #include "valhall/ValhallTargetMachine.h"
 // ----------------------------------------------------------------------------
 // FILE: src/MaliLegacyPasses.cpp
@@ -97,7 +98,7 @@ bool MaliSinkEOSIntrinsicsLegacy::runOnModule(Module& M) {
                            (UP->IntrinsicName.find("llvm.mali.st.attr") == 0 ||
                             UP->IntrinsicName.find("llvm.mali.st.tile") == 0 ||
                             UP->IntrinsicName.find("llvm.mali.blend") == 0 ||
-                            UP->IntrinsicName.find("llvm.bifrost.2479") == 0 ||
+                            mali::intrinsics::isBlend(UP->IntrinsicName) ||
                             UP->IntrinsicName.find("llvm.bifrost.2826") == 0 ||
                             UP->IntrinsicName.find("llvm.bifrost.2827") == 0)) {
                     SunkEOS.push_back(std::move(UP));
@@ -234,12 +235,12 @@ bool MaliFeaturePresenceLegacy::runOnModule(Module& M) {
                 if (I->IntrinsicName.find("llvm.mali.tex") == 0) HasTex = true;
                 if (I->IntrinsicName.find("llvm.mali.ld.var") == 0 ||
                     I->IntrinsicName.find("llvm.mali.st.attr") == 0 ||
-                    I->IntrinsicName.find("llvm.bifrost.2667") == 0 ||
+                    mali::intrinsics::isLdVar(I->IntrinsicName) ||
                     I->IntrinsicName.find("llvm.bifrost.2826") == 0 ||
                     I->IntrinsicName.find("llvm.bifrost.2827") == 0) HasVar = true;
                 if (I->IntrinsicName.find("llvm.mali.st.tile") == 0 ||
                     I->IntrinsicName.find("llvm.mali.blend") == 0 ||
-                    I->IntrinsicName.find("llvm.bifrost.2479") == 0) HasBlend = true;
+                    mali::intrinsics::isBlend(I->IntrinsicName)) HasBlend = true;
                 if (I->IntrinsicName.find("llvm.fma") == 0) HasFMA = true;
                 if (I->IntrinsicName.find("llvm.mali.discard") == 0 ||
                     I->IntrinsicName == "llvm.bifrost.2508") HasDiscard = true;
@@ -283,7 +284,7 @@ bool MaliGlobalVarAllocLegacy::runOnModule(Module& M) {
         for (auto& BB : F->Blocks) {
             for (auto& I : BB->InstList) {
                 if (I->IntrinsicName.find("llvm.mali.ld.uni") == 0 ||
-                    I->IntrinsicName.find("llvm.bifrost.2665") == 0 ||
+                    mali::intrinsics::isLdUniform(I->IntrinsicName) ||
                     I->IntrinsicName == "llvm.bifrost.2467.i32") {
                     uint32_t FAUSlot = static_cast<uint32_t>(std::max(0, I->ByteOffset) / 4);
                     I->setMetadataTag("mali.fau.slot", std::to_string(FAUSlot));
@@ -357,7 +358,7 @@ bool MaliVectorTransformLegacy::runOnFunction(Function& F) {
                 (I->IntrinsicName.find("llvm.mali.st.attr") == 0 ||
                  I->IntrinsicName.find("llvm.mali.st.tile") == 0 ||
                  I->IntrinsicName.find("llvm.mali.blend") == 0 ||
-                 I->IntrinsicName.find("llvm.bifrost.2479") == 0 ||
+                 mali::intrinsics::isBlend(I->IntrinsicName) ||
                  I->IntrinsicName.find("llvm.bifrost.2826") == 0 ||
                  I->IntrinsicName.find("llvm.bifrost.2827") == 0 ||
                  I->IntrinsicName.find("llvm.bifrost.2767") == 0) &&

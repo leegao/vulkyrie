@@ -131,6 +131,7 @@ public:
     static Type* getInt64Ty(LLVMContext& C);
     static Type* getIntNTy(LLVMContext& C, unsigned N);
     static Type* getVectorTy(Type* ElemTy, unsigned NumElems);
+    static Type* getFixedVectorTy(Type* ElemTy, unsigned NumElems);
     static Type* getPointerTy(Type* ElemTy, unsigned AddrSpace = 0);
 };
 
@@ -195,6 +196,18 @@ inline Type* Type::getVectorTy(Type* ElemTy, unsigned NumElems) {
     VecPool.push_back(
         std::make_unique<Type>(Type::FixedVectorTyID, ElemTy->getScalarSizeInBits(), NumElems, ElemTy));
     return VecPool.back().get();
+}
+
+inline Type* Type::getFixedVectorTy(Type* ElemTy, unsigned NumElems) {
+    if (!ElemTy || NumElems == 0) return ElemTy;
+    if (NumElems > 1) return getVectorTy(ElemTy, NumElems);
+    static std::vector<std::unique_ptr<Type>> Vec1Pool;
+    for (auto& T : Vec1Pool) {
+        if (T->getElementType() == ElemTy) return T.get();
+    }
+    Vec1Pool.push_back(
+        std::make_unique<Type>(Type::FixedVectorTyID, ElemTy->getScalarSizeInBits(), 1, ElemTy));
+    return Vec1Pool.back().get();
 }
 inline Type* Type::getPointerTy(Type* ElemTy, unsigned AddrSpace) {
     static std::vector<std::unique_ptr<Type>> PtrPool;
@@ -282,6 +295,16 @@ public:
         if (IsUndef) return "undef";
         if (IsConstant) {
             if (!ConstVecElems.empty()) {
+                bool AllZero = true;
+                for (const Value* E : ConstVecElems) {
+                    if (!E || !E->IsConstant) { AllZero = false; break; }
+                    if (E->getType() && E->getType()->isFloatingPointTy()) {
+                        if (E->ConstFP != 0.0) { AllZero = false; break; }
+                    } else if (E->ConstInt != 0) {
+                        AllZero = false; break;
+                    }
+                }
+                if (AllZero) return "zeroinitializer";
                 std::ostringstream oss;
                 oss << "<";
                 for (size_t i = 0; i < ConstVecElems.size(); ++i) {
@@ -313,6 +336,7 @@ public:
     bool FastMathNSZ = false;
     bool FastMathContract = false;
     bool FastMathNNan = false;
+    bool FastMathMaliNNan = false;
     bool FastMathNInf = false;
     bool NoSignedWrap = false;
     bool IsExact = false;
@@ -379,7 +403,7 @@ public:
     }
     bool mayWriteToMemory() const {
         return OpcodeName == "store" ||
-               IntrinsicName.find("st.") != std::string::npos ||
+               IntrinsicName.find(".st.") != std::string::npos ||
                IntrinsicName.find("blend") != std::string::npos ||
                IntrinsicName.find("barrier") != std::string::npos ||
                IntrinsicName.find("discard") != std::string::npos ||
@@ -388,7 +412,8 @@ public:
                IntrinsicName.find("2767") != std::string::npos ||
                IntrinsicName.find("2826") != std::string::npos ||
                IntrinsicName.find("2827") != std::string::npos ||
-               IntrinsicName.find("2479") != std::string::npos;
+               IntrinsicName.find("2479") != std::string::npos ||
+               IntrinsicName.find("2508") != std::string::npos;
     }
     bool mayHaveSideEffects() const {
         return isTerminator() || mayWriteToMemory();
@@ -404,6 +429,7 @@ public:
         FastMathNSZ = Other.FastMathNSZ;
         FastMathContract = Other.FastMathContract;
         FastMathNNan = Other.FastMathNNan;
+        FastMathMaliNNan = Other.FastMathMaliNNan;
         FastMathNInf = Other.FastMathNInf;
         NoSignedWrap = Other.NoSignedWrap;
         IsExact = Other.IsExact;
@@ -417,11 +443,19 @@ public:
         oss << OpcodeName;
         if (FastMathNSZ) oss << " nsz";
         if (FastMathContract) oss << " contract";
-        if (FastMathNNan) oss << " nnan";
+        if (FastMathMaliNNan) oss << " malinnan";
+        else if (FastMathNNan) oss << " nnan";
         if (NoSignedWrap) oss << " nsw";
         if (IsExact) oss << " exact";
         if (!CmpPredicate.empty()) oss << " " << CmpPredicate;
-        if (VTy && !VTy->isVoidTy()) oss << " " << VTy->str();
+        if (OpcodeName == "ret" && Operands.empty()) {
+            oss << " void";
+        } else if ((OpcodeName == "shufflevector" || OpcodeName == "extractelement" || OpcodeName == "select") &&
+                   !Operands.empty() && Operands[0] && Operands[0]->getType()) {
+            oss << " " << Operands[0]->getType()->str();
+        } else if (VTy && !VTy->isVoidTy()) {
+            oss << " " << VTy->str();
+        }
         if (!IntrinsicName.empty()) oss << " @" << IntrinsicName;
         for (size_t i = 0; i < Operands.size(); ++i) {
             oss << (i == 0 ? " " : ", ");
@@ -429,12 +463,23 @@ public:
             else oss << "null";
         }
         if (!ShuffleMask.empty()) {
-            oss << ", mask=[";
-            for (size_t i = 0; i < ShuffleMask.size(); ++i) {
-                if (i) oss << ",";
-                oss << ShuffleMask[i];
+            bool AllZero = true;
+            for (int m : ShuffleMask) {
+                if (m != 0) { AllZero = false; break; }
             }
-            oss << "]";
+            oss << ", <" << ShuffleMask.size() << " x i32> ";
+            if (AllZero) {
+                oss << "zeroinitializer";
+            } else {
+                oss << "<";
+                for (size_t i = 0; i < ShuffleMask.size(); ++i) {
+                    if (i) oss << ", ";
+                    oss << "i32 ";
+                    if (ShuffleMask[i] < 0) oss << "undef";
+                    else oss << ShuffleMask[i];
+                }
+                oss << ">";
+            }
         }
         if (ByteOffset != 0) {
             oss << " [offset=" << ByteOffset << "]";
@@ -607,8 +652,11 @@ public:
     std::string printIR(bool IncludeAttr = false) const {
         std::ostringstream oss;
         oss << "define void @" << Name << "() /* stage=" << StageKind << " */ {\n";
-        for (const auto& BB : Blocks) {
-            oss << BB->getName().str() << ":\n";
+        for (size_t bbi = 0; bbi < Blocks.size(); ++bbi) {
+            const auto& BB = Blocks[bbi];
+            if (!(bbi == 0 && BB->getName().str() == "0")) {
+                oss << BB->getName().str() << ":\n";
+            }
             for (const auto& I : BB->InstList) {
                 oss << "  " << I->print(IncludeAttr) << "\n";
             }

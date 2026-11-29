@@ -126,6 +126,9 @@ public:
     uint64_t EncodedMachineWord = 0;
     bool ForceModifier = false;
     bool IsMessagePassing = false;
+    bool FastMathNNan = false;
+    bool FastMathNSZ = false;
+    bool FastMathContract = false;
     PassAttribution Attr;
 
     explicit MachineInstr(uint32_t Op = 0, std::string M = "NOP")
@@ -133,8 +136,13 @@ public:
     unsigned getNumExplicitOperands() const { return static_cast<unsigned>(Operands.size()); }
     void addOperand(const MachineOperand& MO) { Operands.push_back(MO); }
 
-    std::string print(bool IncludeAttr = false) const {
+    std::string print(bool IncludeAttr = false, bool IncludeFMF = false) const {
         std::ostringstream oss;
+        if (IncludeFMF) {
+            if (FastMathNNan) oss << "nnan ";
+            if (FastMathNSZ) oss << "nsz ";
+            if (FastMathContract) oss << "contract ";
+        }
         oss << Mnemonic << ClampMod << UpdateModeMod;
         if (ForceModifier) oss << ".force";
         if (AssignedDepSlot >= 0) oss << ".slot" << static_cast<int>(AssignedDepSlot);
@@ -177,6 +185,7 @@ public:
     std::vector<MachineBasicBlock*> Successors;
     std::vector<MachineBasicBlock*> Predecessors;
     std::vector<uint32_t> LiveIns;
+    bool IsBlendTrampoline = false;
 
     explicit MachineBasicBlock(int Num = 0, std::string N = "bb")
         : Number(Num), Name(std::move(N)) {}
@@ -226,7 +235,7 @@ public:
         for (const auto& MBB : Blocks) {
             oss << "bb." << MBB->Number << " (" << MBB->Name << "):\n";
             for (const auto& MI : MBB->Instrs) {
-                oss << "  " << MI->print(IncludeAttr) << "\n";
+                oss << "  " << MI->print(IncludeAttr, /*IncludeFMF=*/true) << "\n";
             }
         }
         return oss.str();

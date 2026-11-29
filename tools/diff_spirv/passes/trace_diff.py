@@ -166,7 +166,7 @@ def run_trace_shape_comparison(
 ) -> Tuple[List[LayerShapeSimilarity], str]:
     """Run --traces on mali-llvm and --traces/--emit bisect on oracle, and format shape similarity."""
     if not paths.r54_oracle or not paths.mali_llvm:
-        return [], "[ERROR] Trace comparison requires both panthor_r54p3_oracle and mali-valhall-opt"
+        return [], "[ERROR] Trace comparison requires both ddk_google_r54p3_compiler and mali-valhall-opt"
 
     resolved_stage = detect_spirv_stage(spv_path) if stage == "auto" else stage
 

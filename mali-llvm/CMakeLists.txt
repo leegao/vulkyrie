@@ -48,6 +48,9 @@ if(NOT LLVM21_SYS_LIBS)
 endif()
 
 set(MALI_CORE_SOURCES
+    passes/subpass_lir2llvm/Lir2LlvmTextureLowering.cpp
+    passes/subpass_mali_scalarizer/MaliScalarizerSubpass.cpp
+    passes/subpass_valhall_mir/ValhallMirParitySubpasses.cpp
     src/CmpbeLIRPasses.cpp
     src/DummyModulePassNewPM.cpp
     src/MaliLegacyPasses.cpp
@@ -60,6 +63,7 @@ add_library(mali_llvm_core STATIC ${MALI_CORE_SOURCES})
 target_include_directories(mali_llvm_core
     PUBLIC
         ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/passes
         ${CMAKE_CURRENT_SOURCE_DIR}/include/mali
         ${CMAKE_CURRENT_SOURCE_DIR}/include/valhall
         ${CMAKE_CURRENT_SOURCE_DIR}/include/cmpbe
