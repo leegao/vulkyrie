@@ -427,5 +427,32 @@ class BisectTests(unittest.TestCase):
         self.assertEqual(insts[43].op, "BRANCHZ")
         self.assertEqual(insts[45].op, "BLEND")
 
+    def test_v14_d9793c43_parity(self):
+        """Regression test for v14 d9793c43 order-independent UBO vectorization, zero-LOD texture, vertex LEA_ATTR_IMM, and .end placement."""
+        import subprocess
+        from pathlib import Path
+        repo = Path(__file__).resolve().parents[3]
+        opt_bin = repo / "build" / "mali-llvm" / "mali-valhall-opt"
+        d979 = repo / "shaders" / "sweep-200" / "d9793c43f9f3f91b989c8d71bcd34c1b3610438725a87f0caf23c95b9beaa99d.spv"
+        if not opt_bin.exists() or not d979.exists():
+            self.skipTest("mali-valhall-opt or d9793c43.spv not built")
+        from tools.diff_spirv.runners import parse_mali_llvm_disasm
+        r_isa = subprocess.run(
+            [str(opt_bin), "--reference-r54p3", "--spirv", str(d979), "--stage", "vertex"],
+            capture_output=True, text=True, check=True,
+        )
+        insts = parse_mali_llvm_disasm(r_isa.stdout)
+        # Order-independent MaliLoadStoreVectorizer produces all 7 LD_PKA loads (1x i32, 2x i64, 1x i96, 3x i128)
+        self.assertEqual(sum(1 for ins in insts if ins.op == "LD_PKA"), 7)
+        # Constant-0.0 explicit LOD uses .zero mode with no FMIN or F32_TO_S32 conversion ALU
+        self.assertEqual(sum(1 for ins in insts if ins.op == "FMIN"), 0)
+        self.assertEqual(sum(1 for ins in insts if ins.op == "F32_TO_S32"), 0)
+        self.assertEqual(sum(1 for ins in insts if ins.op == "TEX_SINGLE"), 1)
+        self.assertIn("TEX_SINGLE.s.32.rg.2d.zero", r_isa.stdout)
+        # .end placed on the final instruction only
+        self.assertIn("end", insts[-1].flows)
+        for ins in insts[:-1]:
+            self.assertNotIn("end", ins.flows)
+
 if __name__ == "__main__":
     unittest.main()

@@ -130,8 +130,11 @@ Instruction* lowerTextureSample(
     if (UseR54ExplicitLodForm) {
         Value* CoordVec = Args[0];
         Value* LodVal = Args[1];
+        bool IsZeroLod = (LodVal && LodVal->IsConstant && std::abs(LodVal->ConstFP) < 1e-7);
 
-        auto MulLod = std::make_unique<Instruction>("fmul", Node.name + ".lod_scale", F32);
+        Value* LodBits = nullptr;
+        if (!IsZeroLod) {
+            auto MulLod = std::make_unique<Instruction>("fmul", Node.name + ".lod_scale", F32);
         MulLod->addOperand(LodVal);
         MulLod->addOperand(F->getOrCreateConstFloat(256.0, F32));
         Value* ScaledLod = BB->appendInst(std::move(MulLod));
@@ -153,9 +156,10 @@ Instruction* lowerTextureSample(
         Fptosi->addOperand(ClampedLod);
         Value* LodI32 = BB->appendInst(std::move(Fptosi));
 
-        auto CastLod = std::make_unique<Instruction>("bitcast", Node.name + ".lod_f32", F32);
-        CastLod->addOperand(LodI32);
-        Value* LodBits = BB->appendInst(std::move(CastLod));
+            auto CastLod = std::make_unique<Instruction>("bitcast", Node.name + ".lod_f32", F32);
+            CastLod->addOperand(LodI32);
+            LodBits = BB->appendInst(std::move(CastLod));
+        }
 
         auto ExtU = std::make_unique<Instruction>("extractelement", Node.name + ".u", F32);
         ExtU->addOperand(CoordVec);
@@ -180,7 +184,11 @@ Instruction* lowerTextureSample(
         Tex->addOperand(F->getOrCreateConstInt(kDefaultTex2DConvFlags, I64));
         Tex->addOperand(F->getOrCreateConstInt(TexIdx, I32));
         Tex->addOperand(F->getOrCreateConstInt(SmpIdx, I32));
-        Tex->addOperand(LodBits);
+        if (LodBits) {
+            Tex->addOperand(LodBits);
+        } else {
+            Tex->setMetadataTag("mali.tex.lod_zero", "1");
+        }
         attachTextureMetadata(Tex.get(), Ctx, Node);
         return BB->appendInst(std::move(Tex));
     }

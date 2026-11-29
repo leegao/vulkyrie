@@ -1317,15 +1317,15 @@ bool ValhallDAGToDAGISel::runOnMachineFunction(MachineFunction& MF) {
                     }
                     bool UboUsesVecPka = false;
                     if (!MF.ReferenceR55p0 && F->StageKind == "fragment") {
+                        size_t TotalUboLoads = 0;
+                        bool HasV3Pka = false;
                         for (const auto& ScanB : F->Blocks) {
                             for (const auto& ScanI : ScanB->InstList) {
-                                if (mali::intrinsics::isLdUniformV3F32(ScanI->IntrinsicName)) {
-                                    UboUsesVecPka = true;
-                                    break;
-                                }
+                                if (mali::intrinsics::isLdUniform(ScanI->IntrinsicName)) ++TotalUboLoads;
+                                if (mali::intrinsics::isLdUniformV3F32(ScanI->IntrinsicName)) HasV3Pka = true;
                             }
-                            if (UboUsesVecPka) break;
                         }
+                        if (HasV3Pka && TotalUboLoads <= 10) UboUsesVecPka = true;
                     }
                     if (UseLargeUboPka || UboUsesVecPka) {
                         auto MI = std::make_unique<MachineInstr>(0x66A, "LD_PKA.i32.unsigned");
@@ -1718,14 +1718,17 @@ bool ValhallDAGToDAGISel::runOnMachineFunction(MachineFunction& MF) {
                             }
                         }
                         if (Intr.find("llvm.bifrost.texture.v4f32") == 0) {
+                            bool ZeroLod = (I->getMetadata("mali.tex.lod_zero") != nullptr);
+                            const char* LodMode = ZeroLod ? "2d.zero" : "2d.explicit";
+                            const char* Prefix = ZeroLod ? "TEX_SINGLE.s.32." : "TEX_SINGLE.skip.s.32.";
                             if (OnlyConstExt && LaneMask == 0x7u) {
-                                Mnem = "TEX_SINGLE.skip.s.32.rgb.2d.explicit";
+                                Mnem = std::string(Prefix) + "rgb." + LodMode;
                             } else if (OnlyConstExt && LaneMask == 0x3u) {
-                                Mnem = "TEX_SINGLE.skip.s.32.rg.2d.explicit";
+                                Mnem = std::string(Prefix) + "rg." + LodMode;
                             } else if (OnlyConstExt && LaneMask == 0x1u) {
-                                Mnem = "TEX_SINGLE.skip.s.32.r.2d.explicit";
+                                Mnem = std::string(Prefix) + "r." + LodMode;
                             } else {
-                                Mnem = "TEX_SINGLE.skip.s.32.2d.explicit";
+                                Mnem = std::string(Prefix) + LodMode;
                             }
                         } else if (OnlyConstExt && LaneMask == 0x1u) {
                             Mnem = "TEX_SINGLE.skip.s.32.r.2d.computed";
@@ -3932,6 +3935,7 @@ bool ValhallExpandViewportTransform::runOnMachineFunction(MachineFunction& MF) {
             }
         }
     }
+    Changed |= mali::subpass_valhall_mir::fixVertexEndPlacement(MF);
     return Changed;
 }
 

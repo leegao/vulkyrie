@@ -830,6 +830,25 @@ PreservedAnalyses MaliIC::run(Function& F, FunctionAnalysisManager& FAM) {
                         DeadIc.push_back(I);
                         Changed = true;
                     }
+                } else if (I->OpcodeName == "select" && I->getNumOperands() >= 3 &&
+                           I->getOperand(0) && I->getOperand(0)->IsConstant &&
+                           I->getOperand(0)->getType() && I->getOperand(0)->getType()->isIntegerTy(1)) {
+                    Value* Chosen = (I->getOperand(0)->ConstInt != 0) ? I->getOperand(1) : I->getOperand(2);
+                    if (Chosen) {
+                        I->doRAUW(Chosen);
+                        DeadIc.push_back(I);
+                        Changed = true;
+                    }
+                } else if (I->OpcodeName == "call" && I->IntrinsicName == "llvm.fma.f32" &&
+                           I->getNumOperands() >= 3 &&
+                           I->getOperand(0) && I->getOperand(0)->IsConstant &&
+                           I->getOperand(1) && I->getOperand(1)->IsConstant &&
+                           I->getOperand(2) && I->getOperand(2)->IsConstant &&
+                           I->getType() && I->getType()->isFloatingPointTy()) {
+                    double Res = I->getOperand(0)->ConstFP * I->getOperand(1)->ConstFP + I->getOperand(2)->ConstFP;
+                    I->doRAUW(F.getOrCreateConstFloat(Res, I->getType()));
+                    DeadIc.push_back(I);
+                    Changed = true;
                 }
             }
             for (Instruction* D : DeadIc) BB->eraseInstruction(D);
@@ -2140,58 +2159,101 @@ PreservedAnalyses MaliLoadStoreVectorizer::run(Function& F, FunctionAnalysisMana
     Type* I64 = Type::getInt64Ty(Ctx);
 
     for (auto& BB : F.Blocks) {
-        std::vector<Instruction*> ScalarUniLoads;
+        // Order-independent UBO scalar load coalescing: group by (TableVal, ByteOffset)
+        // so interleaved matrix/struct uniform loads coalesce into v4/v3/v2 LD_PKA bursts.
+        struct ScalarLoadEntry {
+            Instruction* Inst;
+            size_t OrderIdx;
+        };
+        std::vector<ScalarLoadEntry> ScalarUniLoads;
+        size_t InstPos = 0;
         for (auto& I : BB->InstList) {
             if (mali::intrinsics::isLdUniformScalarF32(I->IntrinsicName) &&
-                I->getNumOperands() >= 2 && I->getOperand(1)->IsConstant) {
-                ScalarUniLoads.push_back(I.get());
+                I->getNumOperands() >= 2 && I->getOperand(1)->IsConstant &&
+                I->getType() && !I->getType()->isVectorTy()) {
+                ScalarUniLoads.push_back({I.get(), InstPos});
             }
+            ++InstPos;
         }
-        for (size_t i = 0; i + 3 < ScalarUniLoads.size();) {
-            Instruction* L0 = ScalarUniLoads[i];
-            Instruction* L1 = ScalarUniLoads[i + 1];
-            Instruction* L2 = ScalarUniLoads[i + 2];
-            Instruction* L3 = ScalarUniLoads[i + 3];
-            int32_t BaseOff = L0->ByteOffset;
-            if ((BaseOff % 16 == 0) &&
-                L0->getOperand(0) == L1->getOperand(0) &&
-                L0->getOperand(0) == L2->getOperand(0) &&
-                L0->getOperand(0) == L3->getOperand(0) &&
-                L1->ByteOffset == BaseOff + 4 &&
-                L2->ByteOffset == BaseOff + 8 &&
-                L3->ByteOffset == BaseOff + 12) {
-                Value* TableVal = L0->getOperand(0);
-                auto VecLd = std::make_unique<Instruction>("call", F.nextName("ld.uni.v4"), V4F32);
-                VecLd->IntrinsicName = "llvm.bifrost.2665.v4f32";
+        std::sort(ScalarUniLoads.begin(), ScalarUniLoads.end(),
+                  [](const ScalarLoadEntry& A, const ScalarLoadEntry& B) {
+                      if (A.Inst->getOperand(0) != B.Inst->getOperand(0))
+                          return A.Inst->getOperand(0) < B.Inst->getOperand(0);
+                      if (A.Inst->ByteOffset != B.Inst->ByteOffset)
+                          return A.Inst->ByteOffset < B.Inst->ByteOffset;
+                      return A.OrderIdx < B.OrderIdx;
+                  });
+        // Deduplicate same (TableVal, ByteOffset) entries so only one representative per offset enters coalescing.
+        std::vector<ScalarLoadEntry> UniqueLoads;
+        for (const auto& E : ScalarUniLoads) {
+            if (!UniqueLoads.empty() &&
+                UniqueLoads.back().Inst->getOperand(0) == E.Inst->getOperand(0) &&
+                UniqueLoads.back().Inst->ByteOffset == E.Inst->ByteOffset) {
+                continue;
+            }
+            UniqueLoads.push_back(E);
+        }
+        std::unordered_set<Instruction*> Consumed;
+        auto coalesceRun = [&](int Width, int AlignBytes, Type* VecTy, const char* R55Name, const char* R54Name) {
+            for (size_t i = 0; i + static_cast<size_t>(Width) <= UniqueLoads.size();) {
+                if (Consumed.count(UniqueLoads[i].Inst)) {
+                    ++i;
+                    continue;
+                }
+                bool Ok = true;
+                int32_t BaseOff = UniqueLoads[i].Inst->ByteOffset;
+                Value* TableVal = UniqueLoads[i].Inst->getOperand(0);
+                if (BaseOff % AlignBytes != 0) Ok = false;
+                for (int k = 0; k < Width && Ok; ++k) {
+                    Instruction* Lk = UniqueLoads[i + k].Inst;
+                    if (Consumed.count(Lk) || Lk->getOperand(0) != TableVal ||
+                        Lk->ByteOffset != BaseOff + k * 4) {
+                        Ok = false;
+                    }
+                }
+                if (!Ok) {
+                    ++i;
+                    continue;
+                }
+                Instruction* Earliest = UniqueLoads[i].Inst;
+                size_t EarliestOrd = UniqueLoads[i].OrderIdx;
+                for (int k = 1; k < Width; ++k) {
+                    if (UniqueLoads[i + k].OrderIdx < EarliestOrd) {
+                        EarliestOrd = UniqueLoads[i + k].OrderIdx;
+                        Earliest = UniqueLoads[i + k].Inst;
+                    }
+                }
+                auto VecLd = std::make_unique<Instruction>("call", F.nextName("ld.uni.v" + std::to_string(Width)), VecTy);
+                VecLd->IntrinsicName = F.ReferenceR55p0 ? R55Name : R54Name;
                 VecLd->FastMathContract = true;
                 VecLd->FastMathNNan = true;
                 VecLd->ByteOffset = BaseOff;
-                if (L0->getMetadata("mali.ubo.large")) {
+                if (UniqueLoads[i].Inst->getMetadata("mali.ubo.large")) {
                     VecLd->setMetadata("mali.ubo.large", std::make_shared<MDNode>(MDNode{"mali.ubo.large", {"1"}}));
                 }
                 VecLd->addOperand(TableVal);
                 VecLd->addOperand(F.getOrCreateConstInt(BaseOff, I32));
-                VecLd->addOperand(F.getOrCreateConstInt(4, I32));
-                Instruction* VecLdPtr = BB->insertBefore(L0, std::move(VecLd));
-
-                Instruction* Lanes[4] = {L0, L1, L2, L3};
-                for (int lane = 3; lane >= 0; --lane) {
+                VecLd->addOperand(F.getOrCreateConstInt(Width, I32));
+                Instruction* VecLdPtr = BB->insertBefore(Earliest, std::move(VecLd));
+                for (int k = Width - 1; k >= 0; --k) {
+                    Instruction* Lk = UniqueLoads[i + k].Inst;
                     auto Ext = std::make_unique<Instruction>(
-                        "extractelement",
-                        F.nextName("uni.ext" + std::to_string(lane)),
-                        F32);
+                        "extractelement", F.nextName("uni.ext" + std::to_string(k)), F32);
                     Ext->addOperand(VecLdPtr);
-                    Ext->addOperand(F.getOrCreateConstInt(lane, I64));
-                    Instruction* ExtPtr = BB->insertBefore(Lanes[lane], std::move(Ext));
-                    Lanes[lane]->doRAUW(ExtPtr);
-                    BB->eraseInstruction(Lanes[lane]);
+                    Ext->addOperand(F.getOrCreateConstInt(k, I64));
+                    Instruction* ExtPtr = BB->insertBefore(Lk, std::move(Ext));
+                    Lk->doRAUW(ExtPtr);
+                    BB->eraseInstruction(Lk);
+                    Consumed.insert(Lk);
                 }
                 Changed = true;
-                i += 4;
-            } else {
-                ++i;
+                i += static_cast<size_t>(Width);
             }
-        }
+        };
+        Type* V3F32 = Type::getVectorTy(F32, 3);
+        coalesceRun(4, 16, V4F32, "llvm.bifrost.2665.v4f32", "llvm.bifrost.2665.v4f32");
+        coalesceRun(3, 4,  V3F32, "llvm.bifrost.2665.v3f32", "llvm.bifrost.ld.uniform.v3f32");
+        coalesceRun(2, 8,  V2F32, "llvm.bifrost.2665.v2f32", "llvm.bifrost.2665.v2f32");
 
         // Also coalesce adjacent <2 x float> @llvm.bifrost.2665.v4f32 loads at (base, base + 8)
         std::vector<Instruction*> Vec2UniLoads;

@@ -59,5 +59,10 @@ bool mergeTrailingBlendExits(MachineFunction& MF);
 /// matching DDK r54p3 scheduling of reciprocal denominators after independent RGB math.
 bool sinkFrcpBeforeConsumers(MachineFunction& MF);
 
+/// Ensures the `.end` flow-control terminator in a vertex shader is placed on the final
+/// instruction of the exit block rather than an earlier `ST_CVT` when additional output
+/// stores follow `gl_Position`.
+bool fixVertexEndPlacement(MachineFunction& MF);
+
 } // namespace subpass_valhall_mir
 } // namespace mali

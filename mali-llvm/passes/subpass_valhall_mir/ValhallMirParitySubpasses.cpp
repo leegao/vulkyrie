@@ -594,5 +594,28 @@ bool sinkFrcpBeforeConsumers(MachineFunction& MF) {
     return Changed;
 }
 
+bool fixVertexEndPlacement(MachineFunction& MF) {
+    if (!MF.getFunction() || MF.getFunction()->StageKind != "vertex" || MF.Blocks.empty()) {
+        return false;
+    }
+    bool Changed = false;
+    MachineBasicBlock* LastBB = MF.Blocks.back().get();
+    if (!LastBB || LastBB->Instrs.size() < 2) return false;
+    size_t LastIdx = LastBB->Instrs.size() - 1;
+    for (size_t i = 0; i < LastIdx; ++i) {
+        MachineInstr* MI = LastBB->Instrs[i].get();
+        if (!MI) continue;
+        size_t Pos = MI->Mnemonic.find(".end");
+        if (Pos != std::string::npos) {
+            MI->Mnemonic.erase(Pos, 4);
+            if (LastBB->Instrs[LastIdx]->Mnemonic.find(".end") == std::string::npos) {
+                LastBB->Instrs[LastIdx]->Mnemonic += ".end";
+            }
+            Changed = true;
+        }
+    }
+    return Changed;
+}
+
 } // namespace subpass_valhall_mir
 } // namespace mali
