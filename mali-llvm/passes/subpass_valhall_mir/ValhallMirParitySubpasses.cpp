@@ -617,5 +617,59 @@ bool fixVertexEndPlacement(MachineFunction& MF) {
     return Changed;
 }
 
+bool pruneEmptyAndDuplicateBranches(MachineFunction& MF) {
+    bool AnyChanged = false;
+    bool Changed = true;
+    while (Changed) {
+        Changed = false;
+        for (size_t bbi = 0; bbi + 1 < MF.Blocks.size(); ++bbi) {
+            auto& B0 = MF.Blocks[bbi];
+            if (!B0 || B0->Instrs.empty() || B0->IsBlendTrampoline) continue;
+            MachineInstr* T0 = B0->Instrs.back().get();
+            if (!T0 || T0->Mnemonic.find("BRANCHZ.eq") != 0) continue;
+
+            // Find the next non-empty block after B0.
+            size_t NextIdx = bbi + 1;
+            while (NextIdx < MF.Blocks.size() && MF.Blocks[NextIdx] &&
+                   MF.Blocks[NextIdx]->Instrs.empty()) {
+                ++NextIdx;
+            }
+            // If the immediate fallthrough block B0+1 is empty, T0 jumps over 0 instructions.
+            if (NextIdx > bbi + 1) {
+                B0->Instrs.pop_back();
+                Changed = true;
+                AnyChanged = true;
+                continue;
+            }
+            if (NextIdx >= MF.Blocks.size() || !MF.Blocks[NextIdx]) continue;
+            auto& B1 = MF.Blocks[NextIdx];
+            MachineInstr* T1 = B1->Instrs.back().get();
+            if (T1 && T1->Mnemonic == T0->Mnemonic &&
+                !T0->Operands.empty() && !T1->Operands.empty() &&
+                T0->Operands[0].Kind == MachineOperand::MO_Register &&
+                T1->Operands[0].Kind == MachineOperand::MO_Register &&
+                T0->Operands[0].RegNum == T1->Operands[0].RegNum) {
+                uint32_t CondReg = T0->Operands[0].RegNum;
+                bool RedefCond = false;
+                for (size_t k = 0; k + 1 < B1->Instrs.size(); ++k) {
+                    auto& MI = B1->Instrs[k];
+                    if (MI && !MI->Operands.empty() &&
+                        MI->Operands[0].Kind == MachineOperand::MO_Register &&
+                        MI->Operands[0].RegNum == CondReg) {
+                        RedefCond = true;
+                        break;
+                    }
+                }
+                if (!RedefCond) {
+                    B0->Instrs.pop_back();
+                    Changed = true;
+                    AnyChanged = true;
+                }
+            }
+        }
+    }
+    return AnyChanged;
+}
+
 } // namespace subpass_valhall_mir
 } // namespace mali

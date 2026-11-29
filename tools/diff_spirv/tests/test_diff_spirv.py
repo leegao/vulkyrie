@@ -442,8 +442,9 @@ class BisectTests(unittest.TestCase):
             capture_output=True, text=True, check=True,
         )
         insts = parse_mali_llvm_disasm(r_isa.stdout)
-        # Order-independent MaliLoadStoreVectorizer produces all 7 LD_PKA loads (1x i32, 2x i64, 1x i96, 3x i128)
-        self.assertEqual(sum(1 for ins in insts if ins.op == "LD_PKA"), 7)
+        # Order-independent MaliLoadStoreVectorizer + SSBO Dec_BufferBlock produce all 8 LD_PKA + 1 LOAD (exact r54p3 counts)
+        self.assertEqual(sum(1 for ins in insts if ins.op == "LD_PKA"), 8)
+        self.assertEqual(sum(1 for ins in insts if ins.op == "LOAD"), 1)
         # Constant-0.0 explicit LOD uses .zero mode with no FMIN or F32_TO_S32 conversion ALU
         self.assertEqual(sum(1 for ins in insts if ins.op == "FMIN"), 0)
         self.assertEqual(sum(1 for ins in insts if ins.op == "F32_TO_S32"), 0)

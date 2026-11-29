@@ -64,5 +64,10 @@ bool sinkFrcpBeforeConsumers(MachineFunction& MF);
 /// stores follow `gl_Position`.
 bool fixVertexEndPlacement(MachineFunction& MF);
 
+/// Prunes dead `BRANCHZ` instructions targeting empty fallthrough blocks and removes
+/// redundant back-to-back `BRANCHZ` instructions testing the same unmodified condition
+/// register across empty or non-clobbering blocks.
+bool pruneEmptyAndDuplicateBranches(MachineFunction& MF);
+
 } // namespace subpass_valhall_mir
 } // namespace mali

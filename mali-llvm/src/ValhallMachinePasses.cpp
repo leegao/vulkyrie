@@ -1397,15 +1397,42 @@ bool ValhallDAGToDAGISel::runOnMachineFunction(MachineFunction& MF) {
                     }
                 } else if (Intr.find("llvm.bifrost.2664") == 0 || Intr.find("llvm.bifrost.2467") == 0 ||
                            Intr.find("llvm.mali.ld.rodata") == 0) {
+                    bool UseValhallLoad = (F->StageKind == "compute" || !MF.ReferenceR55p0);
+                    uint32_t BasePtrReg = 0;
+                    if (UseValhallLoad && F->StageKind != "compute") {
+                        bool HasPtrPka = false;
+                        for (const auto& ExI : MBB->Instrs) {
+                            if (ExI && ExI->Mnemonic == "LD_PKA.i64.unsigned" &&
+                                ExI->Operands.size() >= 2 &&
+                                ExI->Operands[1].Kind == MachineOperand::MO_FAU &&
+                                ExI->Operands[1].FAUSlot == 7) {
+                                BasePtrReg = ExI->Operands[0].RegNum;
+                                HasPtrPka = true;
+                                break;
+                            }
+                        }
+                        if (!HasPtrPka) {
+                            BasePtrReg = MF.createVirtualRegister();
+                            auto PtrMI = std::make_unique<MachineInstr>(0x66A, "LD_PKA.i64.unsigned");
+                            PtrMI->IsMessagePassing = true;
+                            PtrMI->addOperand(MachineOperand::CreateReg(BasePtrReg, true));
+                            PtrMI->addOperand(MachineOperand::CreateFAU(7, 0));
+                            MBB->Instrs.push_back(std::move(PtrMI));
+                        }
+                    }
                     uint32_t Dst = MF.createVirtualRegister();
                     VRegMap[I] = Dst;
                     std::string Mnem = (Intr.find("2664") != std::string::npos)
-                                           ? (F->StageKind == "compute" ? "LOAD.i128.unsigned" : "LD_BUFFER.i128.unsigned")
-                                           : (F->StageKind == "compute" ? "LOAD.i32.unsigned"  : "LD_BUFFER.i32.unsigned");
+                                           ? (UseValhallLoad ? "LOAD.i128.unsigned" : "LD_BUFFER.i128.unsigned")
+                                           : (UseValhallLoad ? "LOAD.i32.unsigned"  : "LD_BUFFER.i32.unsigned");
                     auto MI = std::make_unique<MachineInstr>(0x654, Mnem);
                     MI->IsMessagePassing = true;
                     MI->addOperand(MachineOperand::CreateReg(Dst, true));
-                    if (I->getNumOperands() >= 1) MI->addOperand(lowerValueOperand(I->getOperand(0), MF, VRegMap));
+                    if (BasePtrReg != 0) {
+                        MI->addOperand(MachineOperand::CreateReg(BasePtrReg));
+                    } else if (I->getNumOperands() >= 1) {
+                        MI->addOperand(lowerValueOperand(I->getOperand(0), MF, VRegMap));
+                    }
                     MI->addOperand(MachineOperand::CreateImm(I->ByteOffset));
                     MBB->Instrs.push_back(std::move(MI));
                 } else if (Intr.find("llvm.mali.ld.attr") == 0 ||
@@ -3687,7 +3714,9 @@ bool ValhallPostRAOptimizeNode::runOnMachineFunction(MachineFunction& MF) {
             std::unordered_set<uint32_t> ClobberedRegs;
             for (size_t i = 0; i < MBB->Instrs.size(); ++i) {
                 MachineInstr* MI = MBB->Instrs[i].get();
-                if (i > insertPos && MI->Mnemonic.find("LD_PKA") == 0 && !MI->Operands.empty() &&
+                if (i > insertPos && MI->Mnemonic.find("LD_PKA") == 0 &&
+                    (IsFragStage || MI->Mnemonic.find("LD_PKA.i128") != 0) &&
+                    !MI->Operands.empty() &&
                     MI->Operands[0].Kind == MachineOperand::MO_Register) {
                     bool Indep = true;
                     for (size_t k = 1; k < MI->Operands.size(); ++k) {
@@ -3935,6 +3964,7 @@ bool ValhallExpandViewportTransform::runOnMachineFunction(MachineFunction& MF) {
             }
         }
     }
+    Changed |= mali::subpass_valhall_mir::pruneEmptyAndDuplicateBranches(MF);
     Changed |= mali::subpass_valhall_mir::fixVertexEndPlacement(MF);
     return Changed;
 }

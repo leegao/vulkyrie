@@ -996,6 +996,8 @@ int spirv_compile_shader(cmpbe_shader_context* ctx) {
     std::unordered_set<uint32_t> NoPerspectiveIds;
     std::unordered_set<uint32_t> FlatIds;
     std::unordered_set<uint32_t> BufferBlockTypes;
+    std::unordered_set<uint32_t> SsboBufferBlockTypes;
+    std::unordered_set<uint32_t> IdIsSsboVar;
     std::unordered_set<uint32_t> SpecConstBoolIds;
     std::unordered_map<uint64_t, uint32_t> MemberOffsets; // (struct_type_id << 32 | member_idx) -> byte_offset
     std::unordered_map<uint64_t, uint32_t> StructMemberTypes; // (struct_type_id << 32 | member_idx) -> type_id
@@ -1129,7 +1131,8 @@ int spirv_compile_shader(cmpbe_shader_context* ctx) {
             else if (Dec == Dec_NoContraction) NoContractionIds.insert(Target);
             else if (Dec == Dec_NoPerspective) NoPerspectiveIds.insert(Target);
             else if (Dec == Dec_Flat) FlatIds.insert(Target);
-            else if (Dec == Dec_BufferBlock || Dec == Dec_Block) BufferBlockTypes.insert(Target);
+            else if (Dec == Dec_BufferBlock) { BufferBlockTypes.insert(Target); SsboBufferBlockTypes.insert(Target); }
+            else if (Dec == Dec_Block) BufferBlockTypes.insert(Target);
             break;
         }
         case OpMemberDecorate: {
@@ -1439,7 +1442,10 @@ int spirv_compile_shader(cmpbe_shader_context* ctx) {
             Sym.flat = (FlatIds.count(Id) > 0);
             ctx->lir.symbols.push_back(Sym);
 
-            if (SC == SC_StorageBuffer) {
+            if (SC == SC_StorageBuffer || (ctx->stage != ShaderStage::Compute && SC == SC_Uniform && SsboBufferBlockTypes.count(PointeeTyId) > 0)) {
+                IdIsSsboVar.insert(Id);
+            }
+            if (SC == SC_StorageBuffer || IdIsSsboVar.count(Id) > 0) {
                 const auto& PTD = getTypeDesc(PointeeTyId);
                 if (PTD.is_array) SsboArrayVars.insert(Id);
                 ctx->has_structured_buffers = true;
@@ -1603,7 +1609,7 @@ int spirv_compile_shader(cmpbe_shader_context* ctx) {
                     CurBB->nodes.back().byte_offset = static_cast<int32_t>(IdLocations[BaseVarId] * 16) + ByteOff;
                 }
                 SpvToNode[ResId] = NId;
-            } else if (SC == SC_StorageBuffer) {
+            } else if (SC == SC_StorageBuffer || IdIsSsboVar.count(BaseVarId) > 0) {
                 std::vector<uint32_t> Args;
                 if (SpvToNode.count(PtrId)) Args.push_back(SpvToNode[PtrId]);
                 else if (DynIdxNode != 0) Args.push_back(DynIdxNode);
