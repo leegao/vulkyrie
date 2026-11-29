@@ -295,9 +295,15 @@ bool ValhallDAGToDAGISel::runOnMachineFunction(MachineFunction& MF) {
                 (I->IntrinsicName == "llvm.bifrost.2508" || I->IntrinsicName == "llvm.mali.discard") &&
                 I->getNumOperands() >= 1) {
                 if (const auto* CmpI = dynamic_cast<const Instruction*>(I->getOperand(0))) {
-                    if ((CmpI->OpcodeName == "fcmp" || CmpI->OpcodeName == "icmp") &&
-                        CmpI->getNumUses() == 1) {
-                        FusedIntoDiscard.insert(CmpI);
+                    if (CmpI->OpcodeName == "fcmp" || CmpI->OpcodeName == "icmp") {
+                        bool OnlyDiscardOrSelect = true;
+                        for (const Instruction* U : CmpI->users()) {
+                            if (U == I) continue;
+                            if (U->OpcodeName == "select" && U->getNumOperands() >= 1 && U->getOperand(0) == CmpI) continue;
+                            OnlyDiscardOrSelect = false;
+                            break;
+                        }
+                        if (OnlyDiscardOrSelect) FusedIntoDiscard.insert(CmpI);
                     }
                 }
             }
@@ -1341,10 +1347,11 @@ bool ValhallDAGToDAGISel::runOnMachineFunction(MachineFunction& MF) {
                                 }
                             }
                         }
-                        if (AllConstExt && MaxLane >= 0 && MaxLane < 2) Comps = 2;
+                        if (AllConstExt && MaxLane == 0) Comps = 1;
+                        else if (AllConstExt && MaxLane == 1) Comps = 2;
                         else if (AllConstExt && MaxLane == 2) Comps = 3;
                     }
-                    std::string VecStr = (Comps == 2) ? ".v2" : (Comps == 3) ? ".v3" : ".v4";
+                    std::string VecStr = (Comps == 1) ? "" : (Comps == 2) ? ".v2" : (Comps == 3) ? ".v3" : ".v4";
                     std::string VarMnem;
                     if (MDNode* VM = I->getMetadata("valhall.var_mode")) {
                         if (!VM->Values.empty() && VM->Values[0] == "var_flat_dyn") VarMnem = "LD_VAR_FLAT" + VecStr + ".f32";
@@ -1416,6 +1423,15 @@ bool ValhallDAGToDAGISel::runOnMachineFunction(MachineFunction& MF) {
                         Tex->addOperand(MachineOperand::CreateReg(Dst, true));
                         Tex->addOperand(MachineOperand::CreateReg(sc));
                         Tex->addOperand(MachineOperand::CreateReg(tc));
+                        Tex->addOperand(MachineOperand::CreateFAU(1, 0));
+                        MBB->Instrs.push_back(std::move(Tex));
+                    } else if (TM == "tex_2d_array") {
+                        uint32_t Dst = MF.createVirtualRegister();
+                        VRegMap[I] = Dst;
+                        auto Tex = std::make_unique<MachineInstr>(0x688, "TEX_SINGLE.skip.s.32.rgb.2d.array_enable.reserved");
+                        Tex->IsMessagePassing = true;
+                        Tex->addOperand(MachineOperand::CreateReg(Dst, true));
+                        Tex->addOperand(Coord);
                         Tex->addOperand(MachineOperand::CreateFAU(1, 0));
                         MBB->Instrs.push_back(std::move(Tex));
                     } else if (TM == "tex_grad") {
@@ -1573,6 +1589,8 @@ bool ValhallDAGToDAGISel::runOnMachineFunction(MachineFunction& MF) {
                         }
                         if (OnlyConstExt && LaneMask == 0x3u) {
                             Mnem = "TEX_SINGLE.skip.s.32.rg.2d.reserved";
+                        } else if (OnlyConstExt && LaneMask == 0xFu) {
+                            Mnem = "TEX_SINGLE.skip.s.32.2d.reserved";
                         }
                     }
                     auto MI = std::make_unique<MachineInstr>(0x688, Mnem);
@@ -1582,13 +1600,25 @@ bool ValhallDAGToDAGISel::runOnMachineFunction(MachineFunction& MF) {
                     MI->addOperand(MachineOperand::CreateFAU(1, 0));
                     MBB->Instrs.push_back(std::move(MI));
                 } else if (Intr.find("llvm.mali.discard") == 0 || Intr == "llvm.bifrost.2508") {
-                    auto MI = std::make_unique<MachineInstr>(0x608, "DISCARD.f32.lt");
+                    std::string DiscMnem = "DISCARD.f32.lt";
+                    if (I->getNumOperands() >= 1) {
+                        if (auto* CmpI = dynamic_cast<Instruction*>(I->getOperand(0))) {
+                            if (FusedIntoDiscard.count(CmpI)) {
+                                if (CmpI->CmpPredicate == "ole" || CmpI->CmpPredicate == "ule") DiscMnem = "DISCARD.f32.le";
+                                else if (CmpI->CmpPredicate == "oge" || CmpI->CmpPredicate == "uge") DiscMnem = "DISCARD.f32.ge";
+                                else if (CmpI->CmpPredicate == "ogt" || CmpI->CmpPredicate == "ugt") DiscMnem = "DISCARD.f32.gt";
+                                else if (CmpI->CmpPredicate == "oeq" || CmpI->CmpPredicate == "ueq") DiscMnem = "DISCARD.f32.eq";
+                                else if (CmpI->CmpPredicate == "one" || CmpI->CmpPredicate == "une") DiscMnem = "DISCARD.f32.ne";
+                            }
+                        }
+                    }
+                    auto MI = std::make_unique<MachineInstr>(0x608, DiscMnem);
                     MI->IsMessagePassing = true;
                     if (I->getNumOperands() >= 1) {
                         if (auto* CmpI = dynamic_cast<Instruction*>(I->getOperand(0))) {
                             if (FusedIntoDiscard.count(CmpI) && CmpI->getNumOperands() >= 2) {
                                 MI->addOperand(lowerValueOperand(CmpI->getOperand(0), MF, VRegMap));
-                                MI->addOperand(MachineOperand::CreateFAU(1, 8));
+                                MI->addOperand(lowerValueOperand(CmpI->getOperand(1), MF, VRegMap));
                             } else {
                                 MI->addOperand(lowerValueOperand(I->getOperand(0), MF, VRegMap));
                                 MI->addOperand(MachineOperand::CreateImm(0));

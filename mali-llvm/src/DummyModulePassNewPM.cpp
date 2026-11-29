@@ -1607,14 +1607,51 @@ PreservedAnalyses MaliAlphaInfo::run(Module& M, ModuleAnalysisManager&) {
 // 16. 0x024896f0: llvm::Mali::MaliOptimizeDiscard (sz=1,620)
 // ============================================================================
 PreservedAnalyses MaliOptimizeDiscard::run(Function& F, FunctionAnalysisManager&) {
+    bool Changed = false;
+    std::unordered_set<BasicBlock*> DeadBlocks;
     for (auto& BB : F.Blocks) {
+        Value* DiscardCond = nullptr;
         for (auto& I : BB->InstList) {
             if (I->IntrinsicName == "llvm.mali.discard" || I->IntrinsicName == "llvm.bifrost.2508") {
                 I->setMetadataTag("discard.optimized");
+                if (I->getNumOperands() >= 1) DiscardCond = I->getOperand(0);
+            }
+        }
+        Instruction* Term = BB->getTerminator();
+        if (DiscardCond && Term && Term->OpcodeName == "condbr" && Term->getNumOperands() >= 3 &&
+            Term->getOperand(0) == DiscardCond) {
+            auto* BT = dynamic_cast<BasicBlock*>(Term->getOperand(1));
+            auto* BF = dynamic_cast<BasicBlock*>(Term->getOperand(2));
+            if (BT && BF && BT != BF) {
+                int BtPreds = 0;
+                for (auto& ScanB : F.Blocks) {
+                    Instruction* T2 = ScanB->getTerminator();
+                    if (!T2) continue;
+                    for (unsigned oi = 0; oi < T2->getNumOperands(); ++oi) {
+                        if (T2->getOperand(oi) == BT) BtPreds++;
+                    }
+                }
+                if (BtPreds == 1) {
+                    BB->eraseInstruction(Term);
+                    auto Br = std::make_unique<Instruction>("br", "", nullptr);
+                    Br->addOperand(BF);
+                    BB->appendInst(std::move(Br));
+                    DeadBlocks.insert(BT);
+                    Changed = true;
+                }
             }
         }
     }
-    return PreservedAnalyses::all();
+    if (!DeadBlocks.empty()) {
+        for (size_t k = 0; k < F.Blocks.size();) {
+            if (DeadBlocks.count(F.Blocks[k].get())) {
+                F.Blocks.erase(F.Blocks.begin() + static_cast<long>(k));
+            } else {
+                ++k;
+            }
+        }
+    }
+    return Changed ? PreservedAnalyses::none() : PreservedAnalyses::all();
 }
 
 // ============================================================================
@@ -2188,6 +2225,151 @@ PreservedAnalyses ValhallSIMDConv::run(Function& F, FunctionAnalysisManager&) {
 // ============================================================================
 PreservedAnalyses MaliSplitSelects::run(Function& F, FunctionAnalysisManager&) {
     bool Changed = false;
+    // Tail-merge diamond/fork condbr -> (BB_then ending in BLEND+ret, BB_else ending in BLEND+ret)
+    // when neither branch has side effects other than its terminal BLEND.
+    if (F.StageKind == "fragment" && F.Blocks.size() >= 3) {
+        std::unordered_map<BasicBlock*, int> PredCount;
+        for (auto& B : F.Blocks) {
+            Instruction* Term = B->getTerminator();
+            if (!Term) continue;
+            if (Term->OpcodeName == "br" && Term->getNumOperands() >= 1) {
+                if (auto* Tgt = dynamic_cast<BasicBlock*>(Term->getOperand(0))) PredCount[Tgt]++;
+            } else if (Term->OpcodeName == "condbr" && Term->getNumOperands() >= 3) {
+                if (auto* T1 = dynamic_cast<BasicBlock*>(Term->getOperand(1))) PredCount[T1]++;
+                if (auto* T2 = dynamic_cast<BasicBlock*>(Term->getOperand(2))) PredCount[T2]++;
+            }
+        }
+        for (size_t bi = 0; bi < F.Blocks.size(); ++bi) {
+            BasicBlock* Pred = F.Blocks[bi].get();
+            Instruction* Term = Pred->getTerminator();
+            if (!Term || Term->OpcodeName != "condbr" || Term->getNumOperands() < 3) continue;
+            auto* BT = dynamic_cast<BasicBlock*>(Term->getOperand(1));
+            auto* BF = dynamic_cast<BasicBlock*>(Term->getOperand(2));
+            if (!BT || !BF || BT == BF || PredCount[BT] != 1 || PredCount[BF] != 1) continue;
+            auto isPureBlendTail = [](BasicBlock* B, Instruction*& OutBlend) -> bool {
+                OutBlend = nullptr;
+                Instruction* T = B->getTerminator();
+                if (!T || T->OpcodeName != "ret") return false;
+                for (auto& IP : B->InstList) {
+                    Instruction* I = IP.get();
+                    if (I == T) continue;
+                    if (I->OpcodeName == "phi") return false;
+                    if (I->OpcodeName == "call") {
+                        if (I->IntrinsicName.find("llvm.bifrost.2479") == 0) {
+                            if (OutBlend) return false;
+                            OutBlend = I;
+                            continue;
+                        }
+                        if (I->IntrinsicName.find("llvm.bifrost.2598") == 0 ||
+                            I->IntrinsicName.find("llvm.bifrost.2473") == 0 ||
+                            I->IntrinsicName.find("llvm.maxnum") == 0 ||
+                            I->IntrinsicName.find("llvm.minnum") == 0) {
+                            continue;
+                        }
+                        return false;
+                    }
+                    if (I->OpcodeName != "fadd" && I->OpcodeName != "fsub" && I->OpcodeName != "fmul" &&
+                        I->OpcodeName != "fneg" && I->OpcodeName != "bitcast" &&
+                        I->OpcodeName != "insertelement" && I->OpcodeName != "shufflevector" &&
+                        I->OpcodeName != "extractelement" && I->OpcodeName != "select") {
+                        return false;
+                    }
+                }
+                return OutBlend != nullptr;
+            };
+            Instruction *BlendT = nullptr, *BlendF = nullptr;
+            if (!isPureBlendTail(BT, BlendT) || !isPureBlendTail(BF, BlendF)) continue;
+            if (BlendT->getNumOperands() != BlendF->getNumOperands()) continue;
+
+            Value* Cond = Term->getOperand(0);
+            Pred->eraseInstruction(Term);
+            for (BasicBlock* SrcB : {BT, BF}) {
+                std::vector<Instruction*> ToMove;
+                for (auto& IP : SrcB->InstList) {
+                    Instruction* I = IP.get();
+                    if (I->OpcodeName == "ret") continue;
+                    if (I == BlendT || I == BlendF) continue;
+                    if (I->IntrinsicName.find("llvm.bifrost.2598") == 0 ||
+                        I->IntrinsicName.find("llvm.bifrost.2473") == 0) continue;
+                    ToMove.push_back(I);
+                }
+                for (Instruction* MI : ToMove) {
+                    auto Clone = std::make_unique<Instruction>(MI->OpcodeName, MI->getName().str(), MI->getType());
+                    Clone->IntrinsicName = MI->IntrinsicName;
+                    Clone->CmpPredicate = MI->CmpPredicate;
+                    Clone->ByteOffset = MI->ByteOffset;
+                    Clone->ShuffleMask = MI->ShuffleMask;
+                    Clone->FastMathNSZ = MI->FastMathNSZ; Clone->FastMathContract = MI->FastMathContract; Clone->FastMathNNan = MI->FastMathNNan;
+                    for (unsigned oi = 0; oi < MI->getNumOperands(); ++oi) Clone->addOperand(MI->getOperand(oi));
+                    Instruction* ClonedPtr = Pred->appendInst(std::move(Clone));
+                    MI->doRAUW(ClonedPtr);
+                }
+            }
+            Value* PredBDesc = nullptr;
+            Value* PredCov = nullptr;
+            for (auto& B : F.Blocks) {
+                for (auto& IP : B->InstList) {
+                    if (IP->IntrinsicName == "llvm.bifrost.2590") PredCov = IP.get();
+                }
+            }
+            if (BlendT->getNumOperands() >= 2) {
+                if (auto* BD = dynamic_cast<Instruction*>(BlendT->getOperand(1))) {
+                    auto NewBD = std::make_unique<Instruction>("call", F.nextName("blend_desc"), BD->getType());
+                    NewBD->IntrinsicName = BD->IntrinsicName;
+                    for (unsigned k = 0; k < BD->getNumOperands(); ++k) NewBD->addOperand(BD->getOperand(k));
+                    PredBDesc = Pred->appendInst(std::move(NewBD));
+                }
+            }
+            bool HasAtest = false;
+            for (auto& IP : BT->InstList) {
+                if (IP->IntrinsicName.find("llvm.bifrost.2473") == 0) HasAtest = true;
+            }
+            if (HasAtest && PredCov) {
+                auto Atest = std::make_unique<Instruction>("call", F.nextName("atest_cov"), PredCov->getType());
+                Atest->IntrinsicName = "llvm.bifrost.2473.f16";
+                Atest->addOperand(F.getOrCreateConstFloat(0.0, PredCov->getType()));
+                Atest->addOperand(PredCov);
+                PredCov = Pred->appendInst(std::move(Atest));
+            }
+            if (!PredCov && BlendT->getNumOperands() >= 3) PredCov = BlendT->getOperand(2);
+
+            std::vector<Value*> MergedOps;
+            for (unsigned oi = 0; oi < BlendT->getNumOperands(); ++oi) {
+                Value* VT = BlendT->getOperand(oi);
+                Value* VF = BlendF->getOperand(oi);
+                if (oi == 1 && PredBDesc) {
+                    MergedOps.push_back(PredBDesc);
+                } else if (oi == 2 && PredCov) {
+                    MergedOps.push_back(PredCov);
+                } else if (VT == VF) {
+                    MergedOps.push_back(VT);
+                } else {
+                    auto Sel = std::make_unique<Instruction>("select", F.nextName("blend.sel"), VT->getType());
+                    Sel->addOperand(Cond);
+                    Sel->addOperand(VT);
+                    Sel->addOperand(VF);
+                    MergedOps.push_back(Pred->appendInst(std::move(Sel)));
+                }
+            }
+            auto NewBlend = std::make_unique<Instruction>("call", "", BlendT->getType());
+            NewBlend->IntrinsicName = BlendT->IntrinsicName;
+            NewBlend->ByteOffset = BlendT->ByteOffset;
+            for (Value* MO : MergedOps) NewBlend->addOperand(MO);
+            Pred->appendInst(std::move(NewBlend));
+            auto Ret = std::make_unique<Instruction>("ret", "", nullptr);
+            Pred->appendInst(std::move(Ret));
+
+            for (size_t k = 0; k < F.Blocks.size();) {
+                if (F.Blocks[k].get() == BT || F.Blocks[k].get() == BF) {
+                    F.Blocks.erase(F.Blocks.begin() + static_cast<long>(k));
+                } else {
+                    ++k;
+                }
+            }
+            Changed = true;
+            break;
+        }
+    }
     for (auto& BB : F.Blocks) {
         for (auto& I : BB->InstList) {
             if (I->OpcodeName == "select" && I->getNumOperands() >= 3) {

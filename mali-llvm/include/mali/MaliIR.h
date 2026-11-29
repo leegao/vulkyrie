@@ -310,6 +310,7 @@ public:
     std::string OpcodeName;
     std::string IntrinsicName;
     uint32_t IntrinsicID = 0;
+    bool FastMathNSZ = false;
     bool FastMathContract = false;
     bool FastMathNNan = false;
     bool FastMathNInf = false;
@@ -400,6 +401,7 @@ public:
         for (const auto& kv : Other.getAllMetadata()) {
             setMetadata(kv.first, kv.second);
         }
+        FastMathNSZ = Other.FastMathNSZ;
         FastMathContract = Other.FastMathContract;
         FastMathNNan = Other.FastMathNNan;
         FastMathNInf = Other.FastMathNInf;
@@ -413,6 +415,7 @@ public:
             oss << "%" << Name << " = ";
         }
         oss << OpcodeName;
+        if (FastMathNSZ) oss << " nsz";
         if (FastMathContract) oss << " contract";
         if (FastMathNNan) oss << " nnan";
         if (NoSignedWrap) oss << " nsw";

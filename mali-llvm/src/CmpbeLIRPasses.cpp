@@ -1006,6 +1006,7 @@ int spirv_compile_shader(cmpbe_shader_context* ctx) {
     std::unordered_map<uint32_t, int64_t> ConstIntVals;
     std::unordered_map<uint32_t, double> ConstFloatVals;
     std::unordered_map<uint32_t, uint32_t> SampledImageSamplerNode;
+    std::unordered_map<uint32_t, std::pair<uint32_t, uint32_t>> ImageDimArrayed;
     std::unordered_map<uint32_t, uint32_t> ImgHandleDynIdx;
     std::unordered_set<uint32_t> SsboArrayVars;
 
@@ -1202,6 +1203,21 @@ int spirv_compile_shader(cmpbe_shader_context* ctx) {
             TypeMap[ArrTyId] = TD;
             break;
         }
+        case 25 /* OpTypeImage */: {
+            if (WC >= 6) {
+                uint32_t ImgTyId = Words[PC + 1];
+                uint32_t Dim = Words[PC + 3];
+                uint32_t Arrayed = Words[PC + 5];
+                ImageDimArrayed[ImgTyId] = {Dim, Arrayed};
+            }
+            break;
+        }
+        case 27 /* OpTypeSampledImage */: {
+            if (WC >= 3 && ImageDimArrayed.count(Words[PC + 2])) {
+                ImageDimArrayed[Words[PC + 1]] = ImageDimArrayed[Words[PC + 2]];
+            }
+            break;
+        }
         case OpTypeStruct: {
             uint32_t StructTyId = Words[PC + 1];
             SpvTypeDesc TD;
@@ -1217,6 +1233,9 @@ int spirv_compile_shader(cmpbe_shader_context* ctx) {
             break;
         }
         case OpTypePointer: {
+            if (WC >= 4 && ImageDimArrayed.count(Words[PC + 3])) {
+                ImageDimArrayed[Words[PC + 1]] = ImageDimArrayed[Words[PC + 3]];
+            }
             SpvTypeDesc Pointee = getTypeDesc(Words[PC + 3]);
             SpvTypeDesc TD = Pointee;
             TD.is_pointer = true;
@@ -1372,6 +1391,9 @@ int spirv_compile_shader(cmpbe_shader_context* ctx) {
             break;
         }
         case OpVariable: {
+            if (WC >= 4 && ImageDimArrayed.count(Words[PC + 1])) {
+                ImageDimArrayed[Words[PC + 2]] = ImageDimArrayed[Words[PC + 1]];
+            }
             uint32_t PtrTyId = Words[PC + 1];
             uint32_t Id = Words[PC + 2];
             StorageClass SC = static_cast<StorageClass>(Words[PC + 3]);
@@ -1518,6 +1540,10 @@ int spirv_compile_shader(cmpbe_shader_context* ctx) {
             break;
         }
         case OpLoad: {
+            if (WC >= 4) {
+                if (ImageDimArrayed.count(Words[PC + 1])) ImageDimArrayed[Words[PC + 2]] = ImageDimArrayed[Words[PC + 1]];
+                else if (ImageDimArrayed.count(Words[PC + 3])) ImageDimArrayed[Words[PC + 2]] = ImageDimArrayed[Words[PC + 3]];
+            }
             uint32_t ResTyId = Words[PC + 1];
             uint32_t ResId = Words[PC + 2];
             uint32_t PtrId = Words[PC + 3];
@@ -1644,6 +1670,10 @@ int spirv_compile_shader(cmpbe_shader_context* ctx) {
             break;
         }
         case OpSampledImage:
+            if (WC >= 4) {
+                if (ImageDimArrayed.count(Words[PC + 1])) ImageDimArrayed[Words[PC + 2]] = ImageDimArrayed[Words[PC + 1]];
+                else if (ImageDimArrayed.count(Words[PC + 3])) ImageDimArrayed[Words[PC + 2]] = ImageDimArrayed[Words[PC + 3]];
+            }
         case OpImage:
         case OpCopyObject: {
             uint32_t ResId = Words[PC + 2];
@@ -1697,11 +1727,20 @@ int spirv_compile_shader(cmpbe_shader_context* ctx) {
             if (WC > MaskIdx + 1 && (Words[PC + MaskIdx] & 0x4u)) {
                 CurBB->nodes.back().sub_pred = "tex_grad";
             } else {
-                for (const auto& BBScan : ctx->lir.blocks) {
-                    for (const auto& NScan : BBScan.nodes) {
-                        if (NScan.id == CoordNode && NScan.num_components == 3) {
-                            CurBB->nodes.back().sub_pred = "tex_cube";
-                            break;
+                auto ItDim = ImageDimArrayed.find(SampId);
+                if (ItDim != ImageDimArrayed.end()) {
+                    if (ItDim->second.first == 3 /* Cube */) {
+                        CurBB->nodes.back().sub_pred = "tex_cube";
+                    } else if (ItDim->second.first == 1 /* 2D */ && ItDim->second.second == 1 /* Arrayed */) {
+                        CurBB->nodes.back().sub_pred = "tex_2d_array";
+                    }
+                } else {
+                    for (const auto& BBScan : ctx->lir.blocks) {
+                        for (const auto& NScan : BBScan.nodes) {
+                            if (NScan.id == CoordNode && NScan.num_components == 3) {
+                                CurBB->nodes.back().sub_pred = "tex_cube";
+                                break;
+                            }
                         }
                     }
                 }
@@ -4182,7 +4221,38 @@ static void populateLLVMModuleFromLIR(const cmpbe_shader_context* ctx, mali::Mod
         BasicBlock* BB = F->Blocks[bbi].get();
 
         std::unordered_map<uint32_t, Instruction*> RtBlendInBB;
+        std::unordered_map<uint32_t, std::array<Value*, 4>> RtBlendLanesInBB;
         std::unordered_map<uint32_t, Instruction*> OutAttrInBB;
+        std::unordered_set<uint32_t> NoPerspVecDeferNodes;
+        std::unordered_map<uint32_t, uint32_t> LirNodeUseCount;
+        for (const auto& ScanBB : ctx->lir.blocks) {
+            for (const auto& ScanN : ScanBB.nodes) {
+                if (ScanN.erased) continue;
+                for (uint32_t a : ScanN.args) LirNodeUseCount[a]++;
+            }
+        }
+        if (!ctx->reference_r55p0) {
+            for (const auto& ScanBB : ctx->lir.blocks) {
+                for (const auto& ScanN : ScanBB.nodes) {
+                    if (!ScanN.erased && ScanN.op == cmpbe_op::VECTOR_COMBINE && ScanN.args.size() == 2) {
+                        const cmpbe_node* A0 = ctx->lir.findNode(ScanN.args[0]);
+                        const cmpbe_node* A1 = ctx->lir.findNode(ScanN.args[1]);
+                        if (A0 && A1 &&
+                            A0->op == cmpbe_op::LD_VAR_INTERP && A1->op == cmpbe_op::LD_VAR_INTERP &&
+                            A0->num_components == 1 && A1->num_components == 1 &&
+                            A0->sym_id == A1->sym_id &&
+                            (A0->byte_offset / 16) == (A1->byte_offset / 16) &&
+                            LirNodeUseCount[A0->id] == 1 && LirNodeUseCount[A1->id] == 1) {
+                            const cmpbe_symbol* Sym = ctx->lir.findSymbol(A0->sym_id);
+                            if (Sym && Sym->no_perspective) {
+                                NoPerspVecDeferNodes.insert(A0->id);
+                                NoPerspVecDeferNodes.insert(A1->id);
+                            }
+                        }
+                    }
+                }
+            }
+        }
         std::unordered_map<uint64_t, Value*> InAttrInBB;
         std::unordered_map<std::string, Value*> InVarInBB;
         std::unordered_map<uint64_t, Instruction*> InUni128InBB;
@@ -4203,6 +4273,53 @@ static void populateLLVMModuleFromLIR(const cmpbe_shader_context* ctx, mali::Mod
             }
             case cmpbe_op::CONST_VEC:
             case cmpbe_op::VECTOR_COMBINE: {
+                if (!ctx->reference_r55p0 && N.args.size() == 2 &&
+                    NoPerspVecDeferNodes.count(N.args[0]) && NoPerspVecDeferNodes.count(N.args[1])) {
+                    const cmpbe_node* A0 = ctx->lir.findNode(N.args[0]);
+                    const cmpbe_node* A1 = ctx->lir.findNode(N.args[1]);
+                    std::string VarKey = std::to_string(A0->sym_id) + ":" + std::to_string(A0->byte_offset / 16u) + ":" + A0->sub_pred;
+                    Value* BaseVarVec = InVarInBB.count(VarKey) ? InVarInBB[VarKey] : getValOrDefault(N.args[0]);
+                    std::string WKey = "__nopersp_w__";
+                    Value* WVal = nullptr;
+                    auto WIt = InVarInBB.find(WKey);
+                    if (WIt != InVarInBB.end()) {
+                        WVal = WIt->second;
+                    } else {
+                        auto SysW = std::make_unique<Instruction>("call", "frag_w", F32);
+                        SysW->IntrinsicName = "llvm.bifrost.ld.var.sys.center.f32";
+                        SysW->addOperand(F->getOrCreateConstInt(65536, I64));
+                        WVal = BB->appendInst(std::move(SysW));
+                        InVarInBB[WKey] = WVal;
+                    }
+                    Type* V1F32 = Type::getVectorTy(F32, 1);
+                    Type* V2F32 = Type::getVectorTy(F32, 2);
+                    auto InsW = std::make_unique<Instruction>("insertelement", N.name + ".w.ins", V1F32);
+                    InsW->addOperand(F->getOrCreateUndef(V1F32));
+                    InsW->addOperand(WVal);
+                    InsW->addOperand(F->getOrCreateConstInt(0, I32));
+                    Value* W1 = BB->appendInst(std::move(InsW));
+
+                    auto ShufW = std::make_unique<Instruction>("shufflevector", N.name + ".w.splat", V2F32);
+                    ShufW->addOperand(W1);
+                    ShufW->addOperand(F->getOrCreateUndef(V1F32));
+                    ShufW->ShuffleMask = {0, 0};
+                    Value* WSplat = BB->appendInst(std::move(ShufW));
+
+                    auto ShufVar = std::make_unique<Instruction>("shufflevector", N.name + ".var.v2", V2F32);
+                    ShufVar->addOperand(BaseVarVec);
+                    ShufVar->addOperand(F->getOrCreateUndef(V4F32));
+                    ShufVar->ShuffleMask = {
+                        static_cast<int>((static_cast<uint32_t>(std::max(0, A0->byte_offset)) % 16u) / 4u),
+                        static_cast<int>((static_cast<uint32_t>(std::max(0, A1->byte_offset)) % 16u) / 4u)
+                    };
+                    Value* VarV2 = BB->appendInst(std::move(ShufVar));
+
+                    auto MulV2 = std::make_unique<Instruction>("fmul", N.name, V2F32);
+                    MulV2->addOperand(VarV2);
+                    MulV2->addOperand(WSplat);
+                    NodeToVal[N.id] = BB->appendInst(std::move(MulV2));
+                    break;
+                }
                 if (!N.args.empty()) {
                     // Emit r55p0 lir2llvm canonical vector construction (insertelement + shufflevector tree)
                     Value* Acc = F->getOrCreateUndef(ResTy);
@@ -4325,6 +4442,10 @@ static void populateLLVMModuleFromLIR(const cmpbe_shader_context* ctx, mali::Mod
                     }
                 }
 
+                if (NoPerspVecDeferNodes.count(N.id)) {
+                    NodeToVal[N.id] = BaseVarVal;
+                    break;
+                }
                 Value* OutVarVal = BaseVarVal;
                 if (!ctx->reference_r55p0 && N.num_components == 1 &&
                     BaseVarVal->getType() && BaseVarVal->getType()->isVectorTy()) {
@@ -4501,6 +4622,7 @@ static void populateLLVMModuleFromLIR(const cmpbe_shader_context* ctx, mali::Mod
                                     : (N.op == cmpbe_op::FSUB) ? "fsub"
                                     : (N.op == cmpbe_op::FMUL) ? "fmul" : "fdiv";
                 auto I = std::make_unique<Instruction>(OpStr, N.name, ResTy);
+                if (!ctx->reference_r55p0) I->FastMathNSZ = true;
                 I->FastMathContract = true;
                 I->FastMathNNan = true;
                 if (N.relaxed_precision) I->setMetadataTag("mali.relaxed_precision", "half");
@@ -4558,6 +4680,7 @@ static void populateLLVMModuleFromLIR(const cmpbe_shader_context* ctx, mali::Mod
             case cmpbe_op::FCOS: {
                 if (N.op == cmpbe_op::FNEG && !ctx->reference_r55p0 && !N.args.empty()) {
                     auto I = std::make_unique<Instruction>("fneg", N.name, ResTy);
+                    I->FastMathNSZ = true;
                     I->FastMathContract = true;
                     I->FastMathNNan = true;
                     I->addOperand(getValOrDefault(N.args[0], ResTy));
@@ -4699,6 +4822,7 @@ static void populateLLVMModuleFromLIR(const cmpbe_shader_context* ctx, mali::Mod
                 else if (N.op == cmpbe_op::FMA)    Intr = "llvm.fma.f32";
                 auto I = std::make_unique<Instruction>("call", N.name, ResTy);
                 I->IntrinsicName = Intr;
+                if (!ctx->reference_r55p0) I->FastMathNSZ = true;
                 I->FastMathContract = true;
                 I->FastMathNNan = true;
                 for (uint32_t A : N.args) I->addOperand(getValOrDefault(A, ResTy));
@@ -4744,16 +4868,35 @@ static void populateLLVMModuleFromLIR(const cmpbe_shader_context* ctx, mali::Mod
                 break;
             }
             case cmpbe_op::LOGICAL_OP: {
-                auto I = std::make_unique<Instruction>("call", N.name, I1);
-                I->IntrinsicName = "llvm.mali." + N.sub_pred;
-                if (!N.args.empty()) I->addOperand(getValOrDefault(N.args[0]));
+                Value* Arg0 = !N.args.empty() ? getValOrDefault(N.args[0]) : nullptr;
+                Type* BoolTy = I1;
+                std::string Intr = "llvm.mali." + N.sub_pred;
+                if (!ctx->reference_r55p0 && Arg0 && Arg0->getType() && Arg0->getType()->isVectorTy()) {
+                    unsigned NElems = Arg0->getType()->getNumElements();
+                    BoolTy = Type::getVectorTy(I1, NElems);
+                    if (N.sub_pred == "isnan") {
+                        Intr = "llvm.bifrost.isnan.v" + std::to_string(NElems) + "i1.v" + std::to_string(NElems) + "f32";
+                    }
+                }
+                auto I = std::make_unique<Instruction>("call", N.name, BoolTy);
+                I->IntrinsicName = Intr;
+                if (Arg0) I->addOperand(Arg0);
                 NodeToVal[N.id] = BB->appendInst(std::move(I));
                 break;
             }
             case cmpbe_op::SELECT: {
                 auto I = std::make_unique<Instruction>("select", N.name, ResTy);
+                if (!ctx->reference_r55p0 && ResTy->getScalarType()->isFloatingPointTy()) {
+                    I->FastMathNSZ = true;
+                    I->FastMathContract = true;
+                    I->FastMathNNan = true;
+                }
                 if (N.args.size() >= 3) {
-                    I->addOperand(getValOrDefault(N.args[0], I1));
+                    Value* CondV = getValOrDefault(N.args[0]);
+                    if (!CondV->getType() || !CondV->getType()->isVectorTy()) {
+                        CondV = getValOrDefault(N.args[0], I1);
+                    }
+                    I->addOperand(CondV);
                     I->addOperand(getValOrDefault(N.args[1], ResTy));
                     I->addOperand(getValOrDefault(N.args[2], ResTy));
                 }
@@ -4859,11 +5002,68 @@ static void populateLLVMModuleFromLIR(const cmpbe_shader_context* ctx, mali::Mod
             }
             case cmpbe_op::ST_TILE: {
                 uint32_t RtIdx = N.byte_offset / 16u;
+                uint32_t LaneIdx = (N.byte_offset % 16u) / 4u;
                 auto RtIt = RtBlendInBB.find(RtIdx);
                 if (RtIt != RtBlendInBB.end()) {
                     Instruction* ExistingBlend = RtIt->second;
                     if (!N.args.empty()) {
-                        ExistingBlend->addOperand(getValOrDefault(N.args[0]));
+                        Value* LaneVal = getValOrDefault(N.args[0], F32);
+                        if (!ctx->reference_r55p0 && LaneIdx < 4) {
+                            RtBlendLanesInBB[RtIdx][LaneIdx] = LaneVal;
+                            auto& Lanes = RtBlendLanesInBB[RtIdx];
+                            if (Lanes[0] && Lanes[1] && Lanes[2] && Lanes[3]) {
+                                Type* V1F32 = Type::getVectorTy(F32, 1);
+                                Value* Parts[4] = {nullptr, nullptr, nullptr, nullptr};
+                                for (int k = 0; k < 4; ++k) {
+                                    auto Ins1 = std::make_unique<Instruction>("insertelement", "blend.ins." + std::to_string(k), V1F32);
+                                    Ins1->addOperand(F->getOrCreateUndef(V1F32));
+                                    Ins1->addOperand(Lanes[k]);
+                                    Ins1->addOperand(F->getOrCreateConstInt(0, I32));
+                                    Value* V1P = BB->insertBefore(ExistingBlend, std::move(Ins1));
+
+                                    auto Shuf4 = std::make_unique<Instruction>("shufflevector", "blend.widen." + std::to_string(k), V4F32);
+                                    Shuf4->addOperand(V1P);
+                                    Shuf4->addOperand(F->getOrCreateUndef(V1F32));
+                                    Shuf4->ShuffleMask = {
+                                        (k == 0) ? 0 : -1,
+                                        (k == 1) ? 0 : -1,
+                                        (k == 2) ? 0 : -1,
+                                        (k == 3) ? 0 : -1
+                                    };
+                                    Parts[k] = BB->insertBefore(ExistingBlend, std::move(Shuf4));
+                                }
+                                auto M01 = std::make_unique<Instruction>("shufflevector", "blend.m01", V4F32);
+                                M01->addOperand(Parts[0]);
+                                M01->addOperand(Parts[1]);
+                                M01->ShuffleMask = {0, 5, -1, -1};
+                                Value* P01 = BB->insertBefore(ExistingBlend, std::move(M01));
+
+                                auto M012 = std::make_unique<Instruction>("shufflevector", "blend.m012", V4F32);
+                                M012->addOperand(P01);
+                                M012->addOperand(Parts[2]);
+                                M012->ShuffleMask = {0, 1, 6, -1};
+                                Value* P012 = BB->insertBefore(ExistingBlend, std::move(M012));
+
+                                auto M0123 = std::make_unique<Instruction>("shufflevector", "blend.vec", V4F32);
+                                M0123->addOperand(P012);
+                                M0123->addOperand(Parts[3]);
+                                M0123->ShuffleMask = {0, 1, 2, 7};
+                                Value* Packed = BB->insertBefore(ExistingBlend, std::move(M0123));
+                                ExistingBlend->setOperand(0, Packed);
+                                if (ExistingBlend->getNumOperands() >= 2) {
+                                    if (auto* BDescInst = dynamic_cast<Instruction*>(ExistingBlend->getOperand(1))) {
+                                        auto NewBD = std::make_unique<Instruction>("call", "blend_desc", I64);
+                                        NewBD->IntrinsicName = "llvm.bifrost.2598";
+                                        NewBD->addOperand(F->getOrCreateConstInt(0, I32));
+                                        Value* NewBDVal = BB->insertBefore(ExistingBlend, std::move(NewBD));
+                                        ExistingBlend->setOperand(1, NewBDVal);
+                                        BB->eraseInstruction(BDescInst);
+                                    }
+                                }
+                            }
+                        } else {
+                            ExistingBlend->addOperand(LaneVal);
+                        }
                     }
                     ExistingBlend->removeMetadata("mali.scalar.blend");
                     break;
@@ -4924,7 +5124,14 @@ static void populateLLVMModuleFromLIR(const cmpbe_shader_context* ctx, mali::Mod
                     }
                 }
                 I->ByteOffset = N.byte_offset;
-                if (!N.args.empty()) I->addOperand(getValOrDefault(N.args[0]));
+                if (!N.args.empty()) {
+                    Value* FirstV = getValOrDefault(N.args[0]);
+                    I->addOperand(FirstV);
+                    if (!ctx->reference_r55p0 && IsScalarBlend && LaneIdx < 4) {
+                        RtBlendLanesInBB[RtIdx] = {nullptr, nullptr, nullptr, nullptr};
+                        RtBlendLanesInBB[RtIdx][LaneIdx] = FirstV;
+                    }
+                }
                 I->addOperand(BDescVal);
                 I->addOperand(CoverageAfterAtest);
                 RtBlendInBB[RtIdx] = BB->appendInst(std::move(I));

@@ -241,5 +241,30 @@ class BisectTests(unittest.TestCase):
             self.assertIn(expected, out)
 
 
+    def test_v10_d3563552_lir2llvm_and_dc4477db_2d_array(self):
+        import subprocess
+        from pathlib import Path
+
+        repo_root = Path(__file__).resolve().parents[3]
+        opt_bin = repo_root / "build" / "mali-llvm" / "mali-valhall-opt"
+        d356 = repo_root / "shaders" / "sweep-200" / "d356355266a545d06f86aff704214234ba6cf163e9568b5fe56237930d6825ab.spv"
+        dc44 = repo_root / "shaders" / "sweep-200" / "dc4477db3d07d092bcc773f0c32b7858197eae7955ef88893e2ccbd9610173a9.spv"
+        d70f = repo_root / "shaders" / "sweep-200" / "d70ff3aba4f52982376c2ab67cc8df9f941856805ae7fb6b560e0d9a6083ec94.spv"
+        if not (opt_bin.exists() and d356.exists() and dc44.exists() and d70f.exists()):
+            self.skipTest("mali-valhall-opt or sweep-200 shaders not present")
+
+        r1 = subprocess.run([str(opt_bin), "--reference-r54p3", "--spirv", str(d356)], capture_output=True, text=True, check=True)
+        self.assertIn("llvm.bifrost.isnan.v2i1.v2f32", r1.stdout)
+        self.assertIn("fmul <2 x float>", r1.stdout)
+
+        r2 = subprocess.run([str(opt_bin), "--reference-r54p3", "--spirv", str(dc44)], capture_output=True, text=True, check=True)
+        self.assertIn("TEX_SINGLE.skip.s.32.rgb.2d.array_enable.reserved", r2.stdout)
+        self.assertNotIn("CUBEFACE1", r2.stdout)
+
+        r3 = subprocess.run([str(opt_bin), "--reference-r54p3", "--spirv", str(d70f)], capture_output=True, text=True, check=True)
+        self.assertIn("DISCARD.f32.le", r3.stdout)
+        self.assertIn("LD_VAR_IMM.f32.center.retrieve", r3.stdout)
+
+
 if __name__ == "__main__":
     unittest.main()
