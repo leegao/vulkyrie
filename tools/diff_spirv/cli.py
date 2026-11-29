@@ -9,7 +9,7 @@ from pathlib import Path
 import sys
 from typing import List, Optional
 
-from .bisect_diff import run_bisection
+from .bisect_diff import run_bisect_sweep, run_bisect_tar_sweep, run_bisection
 from .ied import align_ied, format_structural_diff
 from .runners import (
     CompilerPaths,
@@ -134,14 +134,15 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("shader", nargs="?", help="Path to a single .spv shader")
     p.add_argument("stage_pos", nargs="?", default="auto", help="Optional positional stage override")
     p.add_argument("--stage", default=None, help="Shader stage (auto|vertex|fragment|compute|tesc|tese|geom)")
-    p.add_argument("--dir", dest="spv_dir", help="Sweep all .spv shaders in a directory")
-    p.add_argument("--tar", dest="tar_path", help="Randomly sample and sweep .spv shaders from a .tar.xz archive")
+    p.add_argument("--dir", dest="spv_dir", help="Sweep all .spv shaders in a directory (combine with --bisect for batch bisection)")
+    p.add_argument("--tar", dest="tar_path", help="Randomly sample and sweep .spv shaders from a .tar.xz archive (combine with --bisect for batch bisection)")
     p.add_argument("--sample", type=int, default=200, help="Number of shaders to sample from --tar (default: 200)")
     p.add_argument("--seed", type=int, default=42, help="Deterministic RNG seed for --tar sampling (default: 42)")
     p.add_argument("--keep-sample-dir", default=None, help="Directory to retain extracted --tar sample shaders")
     p.add_argument("--bisect", action="store_true", help="Run multi-layer pipeline bisection (ddk r54p3 vs mali-llvm)")
     p.add_argument("--pass", dest="pass_filter", default=None, help="Optional pass name for r54p3 IR drill-down in --bisect")
-    p.add_argument("--json-out", default=None, help="Write structured sweep JSON report to path")
+    p.add_argument("--stop-at", dest="stop_at", default=None, help="Stop r54p3 oracle at pass <name> and emit its IR in --bisect")
+    p.add_argument("--json-out", default=None, help="Write structured sweep or bisect JSON report to path")
     p.add_argument("--jobs", type=int, default=4, help="Parallel worker threads for sweeps (default: 4)")
     p.add_argument("--timeout", type=int, default=20, help="Per-shader compiler timeout in seconds (default: 20)")
     p.add_argument("--max-rows", type=int, default=60, help="Max aligned diff rows to display (default: 60)")
@@ -169,14 +170,39 @@ def main(argv: Optional[List[str]] = None) -> int:
     stage = args.stage or args.stage_pos or "auto"
 
     if args.bisect:
+        if args.tar_path:
+            _, report = run_bisect_tar_sweep(
+                paths,
+                tar_path=args.tar_path,
+                sample_size=args.sample,
+                seed=args.seed,
+                jobs=args.jobs,
+                timeout_sec=args.timeout,
+                json_out=args.json_out,
+                keep_extracted_dir=args.keep_sample_dir,
+            )
+            print(report)
+            return 0
+        if args.spv_dir:
+            spv_files = sorted(str(p) for p in Path(args.spv_dir).rglob("*.spv"))
+            _, report = run_bisect_sweep(
+                paths,
+                spv_files,
+                jobs=args.jobs,
+                timeout_sec=args.timeout,
+                json_out=args.json_out,
+            )
+            print(report)
+            return 0
         if not args.shader:
-            parser.error("--bisect requires a <shader.spv> path")
+            parser.error("--bisect requires <shader.spv>, --dir <dir>, or --tar <archive>")
         _, report = run_bisection(
             paths,
             args.shader,
             stage=stage,
             timeout_sec=args.timeout,
             pass_filter=args.pass_filter,
+            stop_at=args.stop_at,
         )
         print(report)
         return 0

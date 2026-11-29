@@ -618,7 +618,12 @@ bool ValhallDAGToDAGISel::runOnMachineFunction(MachineFunction& MF) {
                     MI->addOperand(MachineOperand::CreateImm(0));
                     MBB->Instrs.push_back(std::move(MI));
                 } else {
-                    std::string Mnem = (I->getType() && I->getType()->isFloatingPointTy()) ? "CSEL.f32.ne" : "CSEL.i32.ne";
+                    bool IsFloatSel = (I->getType() && I->getType()->isFloatingPointTy()) ||
+                                      (I->getOperand(1) && I->getOperand(1)->getType() &&
+                                       I->getOperand(1)->getType()->isFloatingPointTy()) ||
+                                      (I->getOperand(2) && I->getOperand(2)->getType() &&
+                                       I->getOperand(2)->getType()->isFloatingPointTy());
+                    std::string Mnem = IsFloatSel ? "CSEL.f32.ne" : "CSEL.i32.ne";
                     if (CmpI && (CmpI->OpcodeName == "fcmp" || CmpI->OpcodeName == "icmp")) {
                         std::string Pred = CmpI->CmpPredicate.empty() ? "gt" : CmpI->CmpPredicate;
                         if (Pred.size() >= 3 && (Pred[0] == 'o' || Pred[0] == 'u' || Pred[0] == 's')) Pred = Pred.substr(1);
@@ -1664,6 +1669,9 @@ bool ValhallDAGToDAGISel::runOnMachineFunction(MachineFunction& MF) {
                         MI->addOperand(SrcOp);
                         MI->addOperand(MachineOperand::CreateFAU(2, 0));
                         MI->addOperand(MachineOperand::CreateReg(60));
+                        for (size_t laneIdx = 3; laneIdx < I->getNumOperands(); ++laneIdx) {
+                            MI->addOperand(lowerValueOperand(I->getOperand(laneIdx), MF, VRegMap));
+                        }
                         MBB->Instrs.push_back(std::move(MI));
                     }
                 }
@@ -1673,7 +1681,13 @@ bool ValhallDAGToDAGISel::runOnMachineFunction(MachineFunction& MF) {
                 MI->addOperand(MachineOperand::CreateImm(1));
                 MBB->Instrs.push_back(std::move(MI));
             } else if (I->OpcodeName == "br") {
-                if (!(F->StageKind == "compute" && MF.SpirvVersion >= 0x00010600u && F->Blocks.size() == 3)) {
+                bool IsFallthrough = false;
+                if (I->getNumOperands() >= 1 && bbi + 1 < F->Blocks.size() &&
+                    I->getOperand(0) == F->Blocks[bbi + 1].get()) {
+                    IsFallthrough = true;
+                }
+                if (!IsFallthrough &&
+                    !(F->StageKind == "compute" && MF.SpirvVersion >= 0x00010600u && F->Blocks.size() == 3)) {
                     auto MI = std::make_unique<MachineInstr>(0x090, "B.al");
                     MI->addOperand(MachineOperand::CreateImm(1));
                     MBB->Instrs.push_back(std::move(MI));
@@ -1865,7 +1879,7 @@ bool ValhallAllocateFAU::runOnMachineFunction(MachineFunction& MF) {
                 for (size_t k = 1; k < MI->Operands.size(); ++k) {
                     if (!HasFAUInInst && MI->Operands[k].Kind == MachineOperand::MO_Register) {
                         auto It = VRegToFAU.find(MI->Operands[k].RegNum);
-                        if (It != VRegToFAU.end() && It->second.FAUSlot < 8) {
+                        if (It != VRegToFAU.end() && It->second.FAUSlot < 64) {
                             MachineOperand FAUOp = It->second;
                             FAUOp.NegMod = MI->Operands[k].NegMod;
                             FAUOp.AbsMod = MI->Operands[k].AbsMod;
@@ -1960,11 +1974,16 @@ bool ValhallGlobalInputModifiers::runOnMachineFunction(MachineFunction& MF) {
         for (auto& MI : MBB->Instrs) {
             if (MI->Mnemonic == "FADD.f32" && MI->Operands.size() == 3 &&
                 MI->Operands[0].Kind == MachineOperand::MO_Register &&
-                MI->Operands[1].Kind == MachineOperand::MO_Register &&
+                (MI->Operands[1].Kind == MachineOperand::MO_Register ||
+                 MI->Operands[1].Kind == MachineOperand::MO_FAU) &&
                 (MI->Operands[1].NegMod || MI->Operands[1].AbsMod) &&
                 MI->Operands[2].Kind == MachineOperand::MO_FPImmediate &&
                 std::abs(MI->Operands[2].FPImmVal) < 1e-9 && MI->ClampMod.empty()) {
                 ModDefMap[MI->Operands[0].RegNum] = MI->Operands[1];
+            }
+            bool InstHasFAU = false;
+            for (size_t k = 1; k < MI->Operands.size(); ++k) {
+                if (MI->Operands[k].Kind == MachineOperand::MO_FAU) InstHasFAU = true;
             }
             for (size_t k = 1; k < MI->Operands.size(); ++k) {
                 if (MI->Operands[k].Kind == MachineOperand::MO_Register &&
@@ -1973,9 +1992,13 @@ bool ValhallGlobalInputModifiers::runOnMachineFunction(MachineFunction& MF) {
                      MI->Mnemonic.find("FCMP") == 0 || MI->Mnemonic.find("FMIN") == 0 ||
                      MI->Mnemonic.find("FMAX") == 0)) {
                     MachineOperand Repl = ModDefMap[MI->Operands[k].RegNum];
+                    if (Repl.Kind == MachineOperand::MO_FAU && InstHasFAU) {
+                        continue;
+                    }
                     if (MI->Operands[k].NegMod) Repl.NegMod = !Repl.NegMod;
                     if (MI->Operands[k].AbsMod) Repl.AbsMod = true;
                     MI->Operands[k] = Repl;
+                    if (Repl.Kind == MachineOperand::MO_FAU) InstHasFAU = true;
                     Changed = true;
                 }
                 if (MI->Operands[k].NegMod || MI->Operands[k].AbsMod) {
@@ -1994,33 +2017,82 @@ bool ValhallGlobalInputModifiers::runOnMachineFunction(MachineFunction& MF) {
 // ----------------------------------------------------------------------------
 bool ValhallPeepholeOptimizer::runOnMachineFunction(MachineFunction& MF) {
     bool Changed = false;
-    std::unordered_map<uint32_t, uint32_t> UseCounts;
+
+    // Fold double bitwise negation: LSHIFT_XOR(LSHIFT_XOR(x, -1, -1), -1, -1) -> x
+    std::unordered_map<uint32_t, uint32_t> XorNotSrc;
+    std::unordered_map<uint32_t, uint32_t> DoubleNotRepl;
     for (auto& MBB : MF.Blocks) {
         for (auto& MI : MBB->Instrs) {
-            for (size_t k = 1; k < MI->Operands.size(); ++k) {
-                if (MI->Operands[k].Kind == MachineOperand::MO_Register) {
-                    UseCounts[MI->Operands[k].RegNum]++;
+            if (MI->Mnemonic == "LSHIFT_XOR.i32" && MI->Operands.size() == 4 &&
+                MI->Operands[0].Kind == MachineOperand::MO_Register &&
+                MI->Operands[1].Kind == MachineOperand::MO_Register &&
+                MI->Operands[2].Kind == MachineOperand::MO_Immediate && MI->Operands[2].ImmVal == -1 &&
+                MI->Operands[3].Kind == MachineOperand::MO_Immediate && MI->Operands[3].ImmVal == -1) {
+                uint32_t Dst = MI->Operands[0].RegNum;
+                uint32_t Src = MI->Operands[1].RegNum;
+                auto It = XorNotSrc.find(Src);
+                if (It != XorNotSrc.end()) {
+                    DoubleNotRepl[Dst] = It->second;
+                } else {
+                    XorNotSrc[Dst] = Src;
                 }
             }
         }
     }
-    for (auto& MBB : MF.Blocks) {
-        for (size_t i = 0; i < MBB->Instrs.size();) {
-            MachineInstr* MI = MBB->Instrs[i].get();
-            bool IsRemovable = (MI->Mnemonic == "MOV.i32" ||
-                                (MI->Mnemonic == "FADD.f32" && MI->Operands.size() == 3 &&
-                                 MI->Operands[2].Kind == MachineOperand::MO_FPImmediate &&
-                                 std::abs(MI->Operands[2].FPImmVal) < 1e-9 && MI->ClampMod.empty()));
-            if (IsRemovable && !MI->Operands.empty() &&
-                MI->Operands[0].Kind == MachineOperand::MO_Register &&
-                MI->Operands[0].RegNum >= 100 &&
-                UseCounts[MI->Operands[0].RegNum] == 0) {
-                MBB->Instrs.erase(MBB->Instrs.begin() + static_cast<long>(i));
-                Changed = true;
-            } else {
-                ++i;
+    if (!DoubleNotRepl.empty()) {
+        for (auto& MBB : MF.Blocks) {
+            for (auto& MI : MBB->Instrs) {
+                for (size_t k = 1; k < MI->Operands.size(); ++k) {
+                    if (MI->Operands[k].Kind == MachineOperand::MO_Register) {
+                        auto It = DoubleNotRepl.find(MI->Operands[k].RegNum);
+                        while (It != DoubleNotRepl.end()) {
+                            MI->Operands[k].RegNum = It->second;
+                            Changed = true;
+                            It = DoubleNotRepl.find(MI->Operands[k].RegNum);
+                        }
+                    }
+                }
             }
         }
+    }
+
+    // Iterate DCE twice so removing the outer double-NOT also cleans up the inner NOT
+    for (int pass = 0; pass < 2; ++pass) {
+        std::unordered_map<uint32_t, uint32_t> UseCounts;
+        for (auto& MBB : MF.Blocks) {
+            for (auto& MI : MBB->Instrs) {
+                for (size_t k = 1; k < MI->Operands.size(); ++k) {
+                    if (MI->Operands[k].Kind == MachineOperand::MO_Register) {
+                        UseCounts[MI->Operands[k].RegNum]++;
+                    }
+                }
+            }
+        }
+        bool ErasedAny = false;
+        for (auto& MBB : MF.Blocks) {
+            for (size_t i = 0; i < MBB->Instrs.size();) {
+                MachineInstr* MI = MBB->Instrs[i].get();
+                bool IsRemovable =
+                    (MI->Mnemonic == "MOV.i32" ||
+                     (MI->Mnemonic == "LSHIFT_XOR.i32" && MI->Operands.size() == 4 &&
+                      MI->Operands[2].Kind == MachineOperand::MO_Immediate && MI->Operands[2].ImmVal == -1 &&
+                      MI->Operands[3].Kind == MachineOperand::MO_Immediate && MI->Operands[3].ImmVal == -1) ||
+                     (MI->Mnemonic == "FADD.f32" && MI->Operands.size() == 3 &&
+                      MI->Operands[2].Kind == MachineOperand::MO_FPImmediate &&
+                      std::abs(MI->Operands[2].FPImmVal) < 1e-9 && MI->ClampMod.empty()));
+                if (IsRemovable && !MI->Operands.empty() &&
+                    MI->Operands[0].Kind == MachineOperand::MO_Register &&
+                    MI->Operands[0].RegNum >= 100 &&
+                    UseCounts[MI->Operands[0].RegNum] == 0) {
+                    MBB->Instrs.erase(MBB->Instrs.begin() + static_cast<long>(i));
+                    Changed = true;
+                    ErasedAny = true;
+                } else {
+                    ++i;
+                }
+            }
+        }
+        if (!ErasedAny) break;
     }
     return Changed;
 }
@@ -2614,7 +2686,7 @@ bool ValhallPostRAOptimizeNode::runOnMachineFunction(MachineFunction& MF) {
                 else if (m.find("ATEST") == 0 && atestIdx == MBB->Instrs.size()) atestIdx = i;
                 else if (m == "NOP.discard" && nopIdx == MBB->Instrs.size()) nopIdx = i;
             }
-            if (firstVar < secondVar && secondVar < discIdx && atestIdx < MBB->Instrs.size() && nopIdx < MBB->Instrs.size()) {
+            if (firstVar < secondVar && secondVar < discIdx && discIdx < atestIdx && atestIdx < nopIdx && nopIdx < MBB->Instrs.size()) {
                 // Extract in descending index order so lower indices remain valid
                 std::vector<size_t> idxs = {discIdx, atestIdx, nopIdx};
                 std::sort(idxs.rbegin(), idxs.rend());

@@ -4113,6 +4113,7 @@ static void populateLLVMModuleFromLIR(const cmpbe_shader_context* ctx, mali::Mod
         const auto& LBB = ctx->lir.blocks[bbi];
         BasicBlock* BB = F->Blocks[bbi].get();
 
+        std::unordered_map<uint32_t, Instruction*> RtBlendInBB;
         for (const auto& N : LBB.nodes) {
             if (N.erased) continue;
             Type* ResTy = resolveLLVMNodeType(Ctx, N);
@@ -4637,6 +4638,16 @@ static void populateLLVMModuleFromLIR(const cmpbe_shader_context* ctx, mali::Mod
                 break;
             }
             case cmpbe_op::ST_TILE: {
+                uint32_t RtIdx = N.byte_offset / 16u;
+                auto RtIt = RtBlendInBB.find(RtIdx);
+                if (RtIt != RtBlendInBB.end()) {
+                    Instruction* ExistingBlend = RtIt->second;
+                    if (!N.args.empty()) {
+                        ExistingBlend->addOperand(getValOrDefault(N.args[0]));
+                    }
+                    ExistingBlend->removeMetadata("mali.scalar.blend");
+                    break;
+                }
                 if (!FragCoverageInit) {
                     auto Cov = std::make_unique<Instruction>("call", "cov_init", I16);
                     Cov->IntrinsicName = "llvm.bifrost.2590";
@@ -4696,7 +4707,7 @@ static void populateLLVMModuleFromLIR(const cmpbe_shader_context* ctx, mali::Mod
                 if (!N.args.empty()) I->addOperand(getValOrDefault(N.args[0]));
                 I->addOperand(BDescVal);
                 I->addOperand(CoverageAfterAtest);
-                BB->appendInst(std::move(I));
+                RtBlendInBB[RtIdx] = BB->appendInst(std::move(I));
                 break;
             }
             case cmpbe_op::BR: {
@@ -4779,7 +4790,7 @@ int lir2llvm(cmpbep_pass_manager_context* pm_ctx) {
         const auto* F = ctx->llvm_module->Functions.front().get();
         size_t insts = 0;
         for (const auto& BB : F->Blocks) insts += BB->InstList.size();
-        std::cout << "[BISECT:LIR2LLVM] stage=after_lir2llvm bbs=" << F->Blocks.size()
+        std::cout << "[BISECT:LIR2LLVM] step=00 pass=lir2llvm bbs=" << F->Blocks.size()
                   << " insts=" << insts << "\n";
     }
 

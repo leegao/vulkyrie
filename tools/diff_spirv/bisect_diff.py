@@ -5,15 +5,24 @@ Parses structured [BISECT:<LAYER>] telemetry emitted by:
   - mali-valhall-opt --reference-r54p3 --emit-bisect
 
 Aligns matching passes across LIR, LIR2LLVM, NEWPM, MIR, and OBJC layers,
-pinpoints the earliest divergence at each layer, and optionally drills into
-a specific pass IR dump using panthor_r54p3_oracle --pass <name>.
+pinpoints the earliest divergence at each layer, supports --pass and --stop-at
+IR drill-downs, and provides parallel batch bisection sweeps over directories
+or sampled .tar.xz corpora.
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import asdict, dataclass, field
+import json
+import os
+from pathlib import Path
+import random
 import re
 import subprocess
+import tarfile
+import tempfile
 from typing import Dict, List, Optional, Tuple
 
 from .runners import CompilerPaths, _build_r54_env, _map_stage_for_r54, detect_spirv_stage
@@ -45,6 +54,22 @@ class LayerDivergence:
     r54_hist: Dict[str, int] = field(default_factory=dict)
     vm_hist: Dict[str, int] = field(default_factory=dict)
     rows: List[Tuple[str, Optional[BisectStep], Optional[BisectStep]]] = field(default_factory=list)
+
+
+@dataclass
+class BisectShaderRecord:
+    """Compact per-shader bisection result for batch corpus attribution."""
+
+    shader: str
+    stage: str
+    r54_ok: bool
+    vm_ok: bool
+    r54_rc: int
+    vm_rc: int
+    vm_last_pass: Optional[str] = None
+    vm_error: str = ""
+    first_div_by_layer: Dict[str, Optional[str]] = field(default_factory=dict)
+    counts_by_layer: Dict[str, Dict[str, int]] = field(default_factory=dict)
 
 
 _BISECT_LINE_RE = re.compile(
@@ -109,6 +134,14 @@ def _norm_pass_name(name: str) -> str:
     return name.lower().replace("-", "").replace("_", "")
 
 
+def last_completed_pass(steps: List[BisectStep]) -> Optional[str]:
+    """Return '<LAYER>:<pass>' for the last recorded bisect checkpoint before completion or crash."""
+    if not steps:
+        return None
+    last = steps[-1]
+    return f"{last.layer}:{last.pass_name}"
+
+
 def compare_bisect_traces(
     r54_steps: List[BisectStep],
     vm_steps: List[BisectStep],
@@ -121,7 +154,6 @@ def compare_bisect_traces(
         l_r54 = [s for s in r54_steps if s.layer == layer]
         l_vm = [s for s in vm_steps if s.layer == layer]
 
-        # Match passes sequentially by normalized pass name (skipping zero-inst no-op hooks in r54p3)
         vm_by_norm: Dict[str, List[BisectStep]] = {}
         for s in l_vm:
             vm_by_norm.setdefault(_norm_pass_name(s.pass_name), []).append(s)
@@ -131,7 +163,6 @@ def compare_bisect_traces(
         first_div: Optional[Tuple[str, BisectStep, BisectStep]] = None
 
         for s54 in l_r54:
-            # r54p3 logs insts=0 for skipped/disabled LIR hooks
             if layer == "LIR" and s54.insts == 0 and s54.bbs == 0:
                 continue
             key = _norm_pass_name(s54.pass_name)
@@ -181,15 +212,117 @@ def compare_bisect_traces(
     return results
 
 
+def run_stop_at_dump(
+    paths: CompilerPaths,
+    spv_path: str,
+    stop_at_pass: str,
+    stage: str = "auto",
+    timeout_sec: int = 25,
+    max_lines: int = 120,
+) -> Tuple[bool, str]:
+    """Run panthor_r54p3_oracle --stop-at <pass> and return the captured IR dump."""
+    if not paths.r54_oracle:
+        return False, "[ERROR] panthor_r54p3_oracle not found"
+    resolved_stage = detect_spirv_stage(spv_path) if stage == "auto" else stage
+    try:
+        proc = subprocess.run(
+            [
+                paths.r54_oracle,
+                "--spirv", spv_path,
+                "--stage", _map_stage_for_r54(resolved_stage),
+                "--stop-at", stop_at_pass,
+                "--timeout", str(max(5, timeout_sec - 2)),
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            errors="replace",
+            env=_build_r54_env(paths.r54_oracle),
+            timeout=timeout_sec,
+        )
+    except subprocess.TimeoutExpired:
+        return False, f"[ERROR] --stop-at {stop_at_pass} timed out ({timeout_sec}s)"
+
+    ir_lines = proc.stdout.splitlines()
+    out_lines = ir_lines[:max_lines]
+    if len(ir_lines) > max_lines:
+        out_lines.append(f"  ... ({len(ir_lines) - max_lines} more lines truncated)")
+    if not out_lines and proc.stderr.strip():
+        out_lines.append(proc.stderr.strip())
+    return proc.returncode == 0, "\n".join(out_lines)
+
+
+def _exec_bisect_pair(
+    paths: CompilerPaths,
+    spv_path: str,
+    stage: str = "auto",
+    timeout_sec: int = 25,
+) -> Tuple[str, int, int, str, List[BisectStep], List[BisectStep], List[LayerDivergence]]:
+    resolved_stage = detect_spirv_stage(spv_path) if stage == "auto" else stage
+    r54_rc = -1
+    vm_rc = -1
+    vm_err = ""
+    r54_steps: List[BisectStep] = []
+    vm_steps: List[BisectStep] = []
+
+    try:
+        p54 = subprocess.run(
+            [
+                paths.r54_oracle,
+                "--spirv", spv_path,
+                "--stage", _map_stage_for_r54(resolved_stage),
+                "--emit", "bisect",
+                "--timeout", str(max(5, timeout_sec - 2)),
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            errors="replace",
+            env=_build_r54_env(paths.r54_oracle),
+            timeout=timeout_sec,
+        )
+        r54_rc = p54.returncode
+        r54_steps = parse_bisect_trace(p54.stdout)
+    except subprocess.TimeoutExpired:
+        r54_rc = -124
+
+    try:
+        pvm = subprocess.run(
+            [
+                paths.mali_llvm,
+                "--spirv", spv_path,
+                "--stage", resolved_stage,
+                "--reference-r54p3",
+                "--emit-bisect",
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            errors="replace",
+            timeout=timeout_sec,
+        )
+        vm_rc = pvm.returncode
+        vm_steps = parse_bisect_trace(pvm.stdout)
+        if vm_rc != 0:
+            err_lines = pvm.stderr.strip().splitlines()
+            vm_err = err_lines[-1] if err_lines else f"rc={vm_rc}"
+    except subprocess.TimeoutExpired:
+        vm_rc = -124
+        vm_err = f"timeout ({timeout_sec}s)"
+
+    divs = compare_bisect_traces(r54_steps, vm_steps)
+    return resolved_stage, r54_rc, vm_rc, vm_err, r54_steps, vm_steps, divs
+
+
 def run_bisection(
     paths: CompilerPaths,
     spv_path: str,
     stage: str = "auto",
     timeout_sec: int = 25,
     pass_filter: Optional[str] = None,
+    stop_at: Optional[str] = None,
 ) -> Tuple[List[LayerDivergence], str]:
     """Run both panthor_r54p3_oracle and mali-valhall-opt in bisect mode and format report."""
-    resolved_stage = detect_spirv_stage(spv_path) if stage == "auto" else stage
     if not paths.r54_oracle or not paths.mali_llvm:
         missing = []
         if not paths.r54_oracle:
@@ -198,44 +331,20 @@ def run_bisection(
             missing.append("mali-valhall-opt")
         return [], f"[ERROR] Bisection requires both compilers; missing: {', '.join(missing)}"
 
-    p54 = subprocess.run(
-        [
-            paths.r54_oracle,
-            "--spirv", spv_path,
-            "--stage", _map_stage_for_r54(resolved_stage),
-            "--emit", "bisect",
-            "--timeout", str(max(5, timeout_sec - 2)),
-        ],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        errors="replace",
-        env=_build_r54_env(paths.r54_oracle),
-        timeout=timeout_sec,
+    resolved_stage, r54_rc, vm_rc, vm_err, _, vm_steps, divs = _exec_bisect_pair(
+        paths, spv_path, stage=stage, timeout_sec=timeout_sec
     )
-    pvm = subprocess.run(
-        [
-            paths.mali_llvm,
-            "--spirv", spv_path,
-            "--stage", resolved_stage,
-            "--reference-r54p3",
-            "--emit-bisect",
-        ],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        errors="replace",
-        timeout=timeout_sec,
-    )
-
-    r54_steps = parse_bisect_trace(p54.stdout)
-    vm_steps = parse_bisect_trace(pvm.stdout)
-    divs = compare_bisect_traces(r54_steps, vm_steps)
 
     lines: List[str] = []
     lines.append("=" * 84)
     lines.append(f" MULTI-LAYER PIPELINE BISECTION (ddk r54p3 vs mali-llvm) | stage={resolved_stage}")
     lines.append(f" Shader: {spv_path}")
+    if vm_rc != 0:
+        lines.append(
+            f" WARNING: mali-llvm exited rc={vm_rc} after {last_completed_pass(vm_steps) or '<none>'} ({vm_err})"
+        )
+    if r54_rc != 0:
+        lines.append(f" WARNING: panthor_r54p3_oracle exited rc={r54_rc}")
     lines.append("=" * 84)
     lines.append(
         f"  {'Layer':<10} | {'Matched':>7} | {'First Divergence Pass':<28} | {'r54 (BB/Inst)':>13} | {'vm (BB/Inst)':>13}"
@@ -288,4 +397,153 @@ def run_bisection(
         if len(ir_lines) > 80:
             lines.append(f"  ... ({len(ir_lines) - 80} more lines truncated)")
 
+    if stop_at:
+        _, dump_txt = run_stop_at_dump(
+            paths, spv_path, stop_at_pass=stop_at, stage=resolved_stage, timeout_sec=timeout_sec
+        )
+        lines.append(f"\n--- r54p3 Oracle Early-Stop IR (--stop-at {stop_at}) ---")
+        lines.append(dump_txt)
+
     return divs, "\n".join(lines)
+
+
+def _bisect_one_shader(paths: CompilerPaths, spv_path: str, timeout_sec: int) -> BisectShaderRecord:
+    resolved_stage, r54_rc, vm_rc, vm_err, _, vm_steps, divs = _exec_bisect_pair(
+        paths, spv_path, stage="auto", timeout_sec=timeout_sec
+    )
+    first_div: Dict[str, Optional[str]] = {}
+    counts: Dict[str, Dict[str, int]] = {}
+    for d in divs:
+        first_div[d.layer] = d.first_div_pass
+        counts[d.layer] = {
+            "matched": d.matched_steps,
+            "r54_bbs": d.r54_bbs,
+            "vm_bbs": d.vm_bbs,
+            "r54_insts": d.r54_insts,
+            "vm_insts": d.vm_insts,
+        }
+    return BisectShaderRecord(
+        shader=os.path.basename(spv_path),
+        stage=resolved_stage,
+        r54_ok=(r54_rc == 0),
+        vm_ok=(vm_rc == 0),
+        r54_rc=r54_rc,
+        vm_rc=vm_rc,
+        vm_last_pass=last_completed_pass(vm_steps),
+        vm_error=vm_err,
+        first_div_by_layer=first_div,
+        counts_by_layer=counts,
+    )
+
+
+def format_bisect_sweep_summary(records: List[BisectShaderRecord]) -> str:
+    """Render an aggregated pass-attribution table across a batch bisection sweep."""
+    total = len(records)
+    both_ok = [r for r in records if r.r54_ok and r.vm_ok]
+    crashed = [r for r in records if not r.vm_ok]
+
+    lines: List[str] = []
+    lines.append("=" * 90)
+    lines.append(f" BATCH PIPELINE BISECTION SUMMARY (N={total} shaders)")
+    lines.append("=" * 90)
+    lines.append(f"  r54p3 succeeded          : {sum(1 for r in records if r.r54_ok)} / {total}")
+    lines.append(f"  mali-llvm succeeded      : {sum(1 for r in records if r.vm_ok)} / {total}")
+    lines.append(f"  Both succeeded (aligned) : {len(both_ok)} / {total}")
+    lines.append(f"  mali-llvm failed/crashed : {len(crashed)} / {total}")
+
+    if crashed:
+        crash_passes = Counter(r.vm_last_pass or "<before first bisect>" for r in crashed)
+        lines.append("\n--- mali-llvm Crash Attribution (Last Completed Pass Before Failure) ---")
+        for pname, cnt in crash_passes.most_common():
+            lines.append(f"  {pname:<38} : {cnt:4d}")
+
+    for layer in ("LIR", "LIR2LLVM", "NEWPM", "MIR"):
+        ctr = Counter(
+            r.first_div_by_layer.get(layer) or "<aligned/unmatched>"
+            for r in both_ok
+        )
+        lines.append(f"\n--- First Divergence Pass Attribution: [{layer}] (N={len(both_ok)}) ---")
+        for pname, cnt in ctr.most_common(10):
+            pct = 100.0 * cnt / len(both_ok) if both_ok else 0.0
+            lines.append(f"  {pname:<38} : {cnt:4d} ({pct:5.1f}%)")
+
+    return "\n".join(lines)
+
+
+def run_bisect_sweep(
+    paths: CompilerPaths,
+    spv_files: List[str],
+    jobs: int = 4,
+    timeout_sec: int = 25,
+    json_out: Optional[str] = None,
+) -> Tuple[List[BisectShaderRecord], str]:
+    """Run parallel multi-layer bisection across a list of SPIR-V files."""
+    if not paths.r54_oracle or not paths.mali_llvm:
+        return [], "[ERROR] Batch bisection requires both panthor_r54p3_oracle and mali-valhall-opt"
+
+    records: List[BisectShaderRecord] = []
+    with ThreadPoolExecutor(max_workers=max(1, jobs)) as pool:
+        futs = {pool.submit(_bisect_one_shader, paths, p, timeout_sec): p for p in spv_files}
+        for fut in as_completed(futs):
+            records.append(fut.result())
+
+    records.sort(key=lambda r: r.shader)
+    report = format_bisect_sweep_summary(records)
+
+    if json_out:
+        out_path = Path(json_out)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "total": len(records),
+            "both_ok": sum(1 for r in records if r.r54_ok and r.vm_ok),
+            "vm_failed": sum(1 for r in records if not r.vm_ok),
+            "records": [asdict(r) for r in records],
+        }
+        out_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+
+    return records, report
+
+
+def run_bisect_tar_sweep(
+    paths: CompilerPaths,
+    tar_path: str,
+    sample_size: int = 200,
+    seed: int = 42,
+    jobs: int = 4,
+    timeout_sec: int = 25,
+    json_out: Optional[str] = None,
+    keep_extracted_dir: Optional[str] = None,
+) -> Tuple[List[BisectShaderRecord], str]:
+    """Deterministically sample N .spv files from a .tar.xz corpus and run batch bisection."""
+    with tarfile.open(tar_path, "r:*") as tf:
+        spv_members = [m for m in tf.getmembers() if m.isfile() and m.name.endswith(".spv")]
+        spv_members.sort(key=lambda m: m.name)
+        rng = random.Random(seed)
+        chosen = (
+            spv_members
+            if sample_size <= 0 or sample_size >= len(spv_members)
+            else rng.sample(spv_members, sample_size)
+        )
+        chosen.sort(key=lambda m: m.name)
+
+        if keep_extracted_dir:
+            out_dir = Path(keep_extracted_dir)
+            out_dir.mkdir(parents=True, exist_ok=True)
+            extracted: List[str] = []
+            for m in chosen:
+                dst = out_dir / Path(m.name).name
+                with tf.extractfile(m) as src:
+                    if src is not None:
+                        dst.write_bytes(src.read())
+                        extracted.append(str(dst))
+            return run_bisect_sweep(paths, extracted, jobs=jobs, timeout_sec=timeout_sec, json_out=json_out)
+
+        with tempfile.TemporaryDirectory(prefix="diff_spirv_bisect_") as tmpdir:
+            extracted = []
+            for m in chosen:
+                dst = Path(tmpdir) / Path(m.name).name
+                with tf.extractfile(m) as src:
+                    if src is not None:
+                        dst.write_bytes(src.read())
+                        extracted.append(str(dst))
+            return run_bisect_sweep(paths, extracted, jobs=jobs, timeout_sec=timeout_sec, json_out=json_out)

@@ -2,7 +2,14 @@
 
 import unittest
 
-from tools.diff_spirv.bisect_diff import compare_bisect_traces, parse_bisect_trace
+from tools.diff_spirv.bisect_diff import (
+    BisectShaderRecord,
+    compare_bisect_traces,
+    format_bisect_sweep_summary,
+    last_completed_pass,
+    parse_bisect_trace,
+)
+from tools.diff_spirv.cli import build_arg_parser
 from tools.diff_spirv.disasm_norm import (
     build_inst,
     normalize_mnemonic,
@@ -68,7 +75,7 @@ class IedAlignmentTests(unittest.TestCase):
         ]
         res = align_ied(ref, cand)
         self.assertEqual(res.op_ed, 0.0)
-        self.assertEqual(res.field_ed, 0.25)  # only slot0 -> slot1 differs
+        self.assertEqual(res.field_ed, 0.25)
         self.assertEqual(res.ied, 0.25)
         self.assertEqual([r.tag for r in res.aligned_rows], ["FIELD", "EQ", "EQ"])
         diff_txt = format_structural_diff(res, "ddk r54p3", "mali-llvm")
@@ -139,20 +146,64 @@ class BisectTests(unittest.TestCase):
         r54_log = (
             "[BISECT:LIR] step=01 pass=legalize_cfg bbs=1 insts=40 hist=op3:40\n"
             "[BISECT:LIR] step=06 pass=mem2reg bbs=1 insts=20 hist=op3:20\n"
+            "[BISECT:LIR2LLVM] step=01 pass=lir_to_llvm bbs=1 insts=22\n"
             "[BISECT:NEWPM] step=02 pass=MaliScalarizer bbs=1 insts=18 hist=fadd:1\n"
             "[BISECT:MIR] step=18 pass=ValhallFinalize bbs=1 insts=12 hist=FADD:1\n"
         )
         vm_log = (
             "[BISECT:LIR] step=1 pass=legalize_cfg bbs=1 insts=40\n"
             "[BISECT:LIR] step=6 pass=mem2reg bbs=1 insts=35\n"
+            "[BISECT:LIR2LLVM] step=1 pass=lir_to_llvm bbs=1 insts=28\n"
             "[BISECT:NEWPM] step=2 pass=MaliScalarizer bbs=1 insts=18\n"
             "[BISECT:MIR] pass=ValhallFinalize bbs=1 insts=14\n"
         )
         divs = compare_bisect_traces(parse_bisect_trace(r54_log), parse_bisect_trace(vm_log))
         by_layer = {d.layer: d for d in divs}
         self.assertEqual(by_layer["LIR"].first_div_pass, "mem2reg")
+        self.assertEqual(by_layer["LIR2LLVM"].first_div_pass, "lir_to_llvm")
         self.assertIsNone(by_layer["NEWPM"].first_div_pass)
         self.assertEqual(by_layer["MIR"].first_div_pass, "ValhallFinalize")
+        self.assertEqual(last_completed_pass(parse_bisect_trace(vm_log)), "MIR:ValhallFinalize")
+
+    def test_batch_bisect_summary_and_cli_flags(self):
+        recs = [
+            BisectShaderRecord(
+                shader="a.spv",
+                stage="fragment",
+                r54_ok=True,
+                vm_ok=True,
+                r54_rc=0,
+                vm_rc=0,
+                vm_last_pass="MIR:ValhallFinalize",
+                first_div_by_layer={"LIR": "legalize_cfg", "LIR2LLVM": "lir_to_llvm", "NEWPM": "MaliPilotShader", "MIR": "ValhallTexCombine"},
+            ),
+            BisectShaderRecord(
+                shader="b.spv",
+                stage="fragment",
+                r54_ok=True,
+                vm_ok=False,
+                r54_rc=0,
+                vm_rc=-11,
+                vm_last_pass="MIR:ValhallExpandBlend",
+                vm_error="rc=-11",
+                first_div_by_layer={"LIR": "legalize_cfg", "LIR2LLVM": None, "NEWPM": None, "MIR": None},
+            ),
+        ]
+        txt = format_bisect_sweep_summary(recs)
+        self.assertIn("mali-llvm failed/crashed : 1 / 2", txt)
+        self.assertIn("MIR:ValhallExpandBlend", txt)
+        self.assertIn("MaliPilotShader", txt)
+
+        parser = build_arg_parser()
+        args = parser.parse_args(["--bisect", "--stop-at", "ValhallFinalize", "shader.spv"])
+        self.assertTrue(args.bisect)
+        self.assertEqual(args.stop_at, "ValhallFinalize")
+        self.assertEqual(args.shader, "shader.spv")
+
+        batch_args = parser.parse_args(["--bisect", "--tar", "spirv.tar.xz", "--sample", "200", "--seed", "42"])
+        self.assertTrue(batch_args.bisect)
+        self.assertEqual(batch_args.tar_path, "spirv.tar.xz")
+        self.assertEqual(batch_args.sample, 200)
 
 
 if __name__ == "__main__":

@@ -1839,7 +1839,12 @@ PreservedAnalyses MaliSplitSelects::run(Function& F, FunctionAnalysisManager&) {
     for (auto& BB : F.Blocks) {
         for (auto& I : BB->InstList) {
             if (I->OpcodeName == "select" && I->getNumOperands() >= 3) {
-                std::string PredKind = "i32.ne";
+                bool IsFloatSel = (I->getType() && I->getType()->isFloatingPointTy()) ||
+                                  (I->getOperand(1) && I->getOperand(1)->getType() &&
+                                   I->getOperand(1)->getType()->isFloatingPointTy()) ||
+                                  (I->getOperand(2) && I->getOperand(2)->getType() &&
+                                   I->getOperand(2)->getType()->isFloatingPointTy());
+                std::string PredKind = IsFloatSel ? "f32.ne" : "i32.ne";
                 if (auto* CmpI = dynamic_cast<Instruction*>(I->getOperand(0))) {
                     if (CmpI->OpcodeName == "fcmp") {
                         PredKind = "f32." + (CmpI->CmpPredicate.empty() ? "olt" : CmpI->CmpPredicate);

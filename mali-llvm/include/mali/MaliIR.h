@@ -259,6 +259,7 @@ public:
     void setMetadataTag(StringRef Kind, const std::string& Val = "") {
         AttachedMD[Kind.str()] = std::make_shared<MDNode>(Kind.str(), std::vector<std::string>{Val});
     }
+    void removeMetadata(StringRef Kind) { AttachedMD.erase(Kind.str()); }
     const std::map<std::string, std::shared_ptr<MDNode>>& getAllMetadata() const { return AttachedMD; }
 
     void addUser(Instruction* U) {
