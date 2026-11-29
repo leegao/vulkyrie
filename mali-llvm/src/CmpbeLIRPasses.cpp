@@ -1397,7 +1397,15 @@ int spirv_compile_shader(cmpbe_shader_context* ctx) {
             Sym.bit_width = ValTD.bit_width ? ValTD.bit_width : 32;
             Sym.is_integer = !ValTD.is_float;
             Sym.is_signed = ValTD.is_signed;
-            Sym.array_length = ValTD.array_length;
+            uint32_t MaxArrLen = ValTD.array_length;
+            if (ValTD.is_struct) {
+                for (uint32_t m = 0; m < 64; ++m) {
+                    auto itM = StructMemberTypes.find((static_cast<uint64_t>(PointeeTyId) << 32) | m);
+                    if (itM == StructMemberTypes.end()) break;
+                    MaxArrLen = std::max(MaxArrLen, getTypeDesc(itM->second).array_length);
+                }
+            }
+            Sym.array_length = MaxArrLen;
             Sym.is_buffer_block = (SC == SC_StorageBuffer || BufferBlockTypes.count(PointeeTyId) > 0);
             Sym.relaxed_precision = (RelaxedPrecisionIds.count(Id) > 0);
             Sym.no_perspective = (NoPerspectiveIds.count(Id) > 0);
@@ -3274,7 +3282,9 @@ static int pass_cse_nodes(cmpbep_pass_manager_context* pm_ctx) {
                 while (Repl.count(A)) A = Repl[A];
             }
             if (N.op != cmpbe_op::SWIZZLE && N.op != cmpbe_op::FMUL && N.op != cmpbe_op::FADD &&
-                N.op != cmpbe_op::IADD && N.op != cmpbe_op::IMUL && N.op != cmpbe_op::LD_UNIFORM) {
+                N.op != cmpbe_op::FSUB && N.op != cmpbe_op::FNEG && N.op != cmpbe_op::FABS &&
+                N.op != cmpbe_op::FMA && N.op != cmpbe_op::IADD && N.op != cmpbe_op::IMUL &&
+                N.op != cmpbe_op::LD_UNIFORM) {
                 continue;
             }
             for (size_t j = 0; j < i; ++j) {
@@ -4255,60 +4265,97 @@ static void populateLLVMModuleFromLIR(const cmpbe_shader_context* ctx, mali::Mod
                 break;
             }
             case cmpbe_op::LD_VAR_INTERP: {
+                const cmpbe_symbol* VarSym = ctx->lir.findSymbol(N.sym_id);
+                bool IsNoPersp = (!ctx->reference_r55p0 && VarSym && VarSym->no_perspective);
                 std::string VarKey;
+                Value* BaseVarVal = nullptr;
                 if (N.args.empty()) {
                     VarKey = std::to_string(N.sym_id) + ":" + std::to_string(N.byte_offset / 16u) + ":" + N.sub_pred;
                     auto VarIt = InVarInBB.find(VarKey);
                     if (VarIt != InVarInBB.end()) {
-                        NodeToVal[N.id] = VarIt->second;
-                        break;
+                        BaseVarVal = VarIt->second;
                     }
                 }
-                if (!SymHandleVal.count(N.sym_id)) {
-                    auto SH = std::make_unique<Instruction>("call", "sym_inp_" + std::to_string(N.sym_id), I32);
-                    SH->IntrinsicName = "llvm.bifrost.2587";
-                    SH->addOperand(F->getOrCreateConstInt(0, I32));
-                    BasicBlock* EntryBB = F->Blocks.front().get();
-                    if (!ctx->reference_r55p0 && !EntryBB->InstList.empty()) {
-                        Instruction* InsertBefore = nullptr;
-                        for (const auto& EI : EntryBB->InstList) {
-                            if (EI->IntrinsicName != "llvm.bifrost.2587" && EI->IntrinsicName != "llvm.bifrost.2588") {
-                                InsertBefore = EI.get();
-                                break;
+                if (!BaseVarVal) {
+                    if (!SymHandleVal.count(N.sym_id)) {
+                        auto SH = std::make_unique<Instruction>("call", "sym_inp_" + std::to_string(N.sym_id), I32);
+                        SH->IntrinsicName = "llvm.bifrost.2587";
+                        SH->addOperand(F->getOrCreateConstInt(0, I32));
+                        BasicBlock* EntryBB = F->Blocks.front().get();
+                        if (!ctx->reference_r55p0 && !EntryBB->InstList.empty()) {
+                            Instruction* InsertBefore = nullptr;
+                            for (const auto& EI : EntryBB->InstList) {
+                                if (EI->IntrinsicName != "llvm.bifrost.2587" && EI->IntrinsicName != "llvm.bifrost.2588") {
+                                    InsertBefore = EI.get();
+                                    break;
+                                }
                             }
+                            SymHandleVal[N.sym_id] = InsertBefore
+                                ? EntryBB->insertBefore(InsertBefore, std::move(SH))
+                                : EntryBB->appendInst(std::move(SH));
+                        } else {
+                            SymHandleVal[N.sym_id] = BB->appendInst(std::move(SH));
                         }
-                        SymHandleVal[N.sym_id] = InsertBefore
-                            ? EntryBB->insertBefore(InsertBefore, std::move(SH))
-                            : EntryBB->appendInst(std::move(SH));
-                    } else {
-                        SymHandleVal[N.sym_id] = BB->appendInst(std::move(SH));
+                    }
+                    if (!FragCoverageInit) {
+                        auto Cov = std::make_unique<Instruction>("call", "cov_init", I16);
+                        Cov->IntrinsicName = "llvm.bifrost.2590";
+                        FragCoverageInit = BB->appendInst(std::move(Cov));
+                    }
+                    if (!FragBarycentric) {
+                        auto Bary = std::make_unique<Instruction>("call", "bary_ij", I32);
+                        Bary->IntrinsicName = "llvm.bifrost.2610";
+                        FragBarycentric = BB->appendInst(std::move(Bary));
+                    }
+                    Type* LoadTy = (!ctx->reference_r55p0 && N.num_components == 1) ? V4F32 : ResTy;
+                    auto I = std::make_unique<Instruction>("call", N.name, LoadTy);
+                    I->IntrinsicName = "llvm.bifrost.2667.v4f32";
+                    if (!N.sub_pred.empty()) I->setMetadataTag("valhall.var_mode", N.sub_pred);
+                    if (IsNoPersp) I->setMetadataTag("valhall.noperspective", "1");
+                    I->FastMathContract = true;
+                    I->FastMathNNan = true;
+                    I->ByteOffset = (N.byte_offset / 16) * 16;
+                    I->addOperand(F->getOrCreateConstInt(2, I64));
+                    I->addOperand(FragBarycentric);
+                    I->addOperand(SymHandleVal[N.sym_id]);
+                    for (uint32_t A : N.args) I->addOperand(getValOrDefault(A, I32));
+                    BaseVarVal = BB->appendInst(std::move(I));
+                    if (!VarKey.empty()) {
+                        InVarInBB[VarKey] = BaseVarVal;
                     }
                 }
-                if (!FragCoverageInit) {
-                    auto Cov = std::make_unique<Instruction>("call", "cov_init", I16);
-                    Cov->IntrinsicName = "llvm.bifrost.2590";
-                    FragCoverageInit = BB->appendInst(std::move(Cov));
+
+                Value* OutVarVal = BaseVarVal;
+                if (!ctx->reference_r55p0 && N.num_components == 1 &&
+                    BaseVarVal->getType() && BaseVarVal->getType()->isVectorTy()) {
+                    int64_t Lane = (static_cast<uint32_t>(std::max(0, N.byte_offset)) % 16u) / 4u;
+                    auto Ext = std::make_unique<Instruction>("extractelement", N.name + ".lane" + std::to_string(Lane), ResTy);
+                    Ext->addOperand(BaseVarVal);
+                    Ext->addOperand(F->getOrCreateConstInt(Lane, I32));
+                    OutVarVal = BB->appendInst(std::move(Ext));
                 }
-                if (!FragBarycentric) {
-                    auto Bary = std::make_unique<Instruction>("call", "bary_ij", I32);
-                    Bary->IntrinsicName = "llvm.bifrost.2610";
-                    FragBarycentric = BB->appendInst(std::move(Bary));
+
+                if (IsNoPersp && OutVarVal->getType() && !OutVarVal->getType()->isVectorTy()) {
+                    // Load gl_FragCoord.w via LD_VAR_SPECIAL (index 2 / 65536) and multiply
+                    // to undo perspective 1/w interpolation for NoPerspective varyings.
+                    std::string WKey = "__nopersp_w__";
+                    Value* WVal = nullptr;
+                    auto WIt = InVarInBB.find(WKey);
+                    if (WIt != InVarInBB.end()) {
+                        WVal = WIt->second;
+                    } else {
+                        auto SysW = std::make_unique<Instruction>("call", "frag_w", F32);
+                        SysW->IntrinsicName = "llvm.bifrost.ld.var.sys.center.f32";
+                        SysW->addOperand(F->getOrCreateConstInt(65536, I64));
+                        WVal = BB->appendInst(std::move(SysW));
+                        InVarInBB[WKey] = WVal;
+                    }
+                    auto MulW = std::make_unique<Instruction>("fmul", N.name + ".nopersp", ResTy);
+                    MulW->addOperand(OutVarVal);
+                    MulW->addOperand(WVal);
+                    OutVarVal = BB->appendInst(std::move(MulW));
                 }
-                auto I = std::make_unique<Instruction>("call", N.name, ResTy);
-                I->IntrinsicName = "llvm.bifrost.2667.v4f32";
-                if (!N.sub_pred.empty()) I->setMetadataTag("valhall.var_mode", N.sub_pred);
-                I->FastMathContract = true;
-                I->FastMathNNan = true;
-                I->ByteOffset = N.byte_offset;
-                I->addOperand(F->getOrCreateConstInt(2, I64));
-                I->addOperand(FragBarycentric);
-                I->addOperand(SymHandleVal[N.sym_id]);
-                for (uint32_t A : N.args) I->addOperand(getValOrDefault(A, I32));
-                Value* VarVal = BB->appendInst(std::move(I));
-                NodeToVal[N.id] = VarVal;
-                if (!VarKey.empty()) {
-                    InVarInBB[VarKey] = VarVal;
-                }
+                NodeToVal[N.id] = OutVarVal;
                 break;
             }
             case cmpbe_op::LD_UNIFORM: {
@@ -4348,6 +4395,10 @@ static void populateLLVMModuleFromLIR(const cmpbe_shader_context* ctx, mali::Mod
                 auto I = std::make_unique<Instruction>("call", N.name, ResTy);
                 I->IntrinsicName = ResTy->isVectorTy() ? "llvm.bifrost.2665.v4f32"
                                    : (ResTy->isIntegerTy() ? "llvm.bifrost.2665.i32" : "llvm.bifrost.2665.f32");
+                const cmpbe_symbol* UniSym = ctx->lir.findSymbol(N.sym_id);
+                if (!ctx->reference_r55p0 && UniSym && UniSym->array_length > 32) {
+                    I->setMetadataTag("mali.ubo.large", std::to_string(UniSym->array_length));
+                }
                 I->FastMathContract = ResTy->getScalarType()->isFloatingPointTy();
                 I->FastMathNNan = ResTy->getScalarType()->isFloatingPointTy();
                 I->ByteOffset = N.byte_offset;
@@ -4822,7 +4873,7 @@ static void populateLLVMModuleFromLIR(const cmpbe_shader_context* ctx, mali::Mod
                     Cov->IntrinsicName = "llvm.bifrost.2590";
                     FragCoverageInit = BB->appendInst(std::move(Cov));
                 }
-                bool EmitAtest = HasDiscardInShader || (ctx->spirv_version < 0x00010600u);
+                bool EmitAtest = HasDiscardInShader || ctx->has_frag_depth_out || ctx->has_sample_mask_out || (ctx->reference_r55p0 && ctx->spirv_version < 0x00010600u);
                 Value* CoverageAfterAtest = FragCoverageInit;
                 if (EmitAtest) {
                     auto Atest = std::make_unique<Instruction>("call", "atest_cov", I16);

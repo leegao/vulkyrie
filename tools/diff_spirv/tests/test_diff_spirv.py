@@ -206,5 +206,40 @@ class BisectTests(unittest.TestCase):
         self.assertEqual(batch_args.sample, 200)
 
 
+    def test_bisect_pass_filter_dual_compiler_helpers(self):
+        parser = build_arg_parser()
+        args = parser.parse_args(["--bisect", "--pass", "simplify_nodes", "--stop-at", "ValhallFinalize", "shader.spv"])
+        self.assertTrue(args.bisect)
+        self.assertEqual(args.pass_filter, "simplify_nodes")
+        self.assertEqual(args.stop_at, "ValhallFinalize")
+
+    def test_d3563552_end_to_end_r54p3_parity(self):
+        import subprocess
+        from pathlib import Path
+
+        repo_root = Path(__file__).resolve().parents[3]
+        opt_bin = repo_root / "build" / "mali-llvm" / "mali-valhall-opt"
+        shader = repo_root / "shaders" / "sweep-200" / "d356355266a545d06f86aff704214234ba6cf163e9568b5fe56237930d6825ab.spv"
+        if not (opt_bin.exists() and shader.exists()):
+            self.skipTest("mali-valhall-opt or d3563552.spv not present")
+        res = subprocess.run(
+            [str(opt_bin), "--reference-r54p3", "--spirv", str(shader)],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        out = res.stdout
+        for expected in (
+            "LD_VAR_IMM.v2.f32.sample.store.slot0",
+            "LD_PKA.i32.unsigned.slot2.wait0",
+            "LD_VAR_SPECIAL.f32.center.clobber.slot0.wait0",
+            "CSEL.f32.ne.discard",
+            "TEX_SINGLE.skip.s.32.rg.2d.reserved.slot0.wait0",
+            "FMA.f32.wait2",
+            "BLEND.v4.f32.end.slot0",
+        ):
+            self.assertIn(expected, out)
+
+
 if __name__ == "__main__":
     unittest.main()

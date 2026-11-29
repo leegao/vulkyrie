@@ -1997,6 +1997,7 @@ PreservedAnalyses MaliLoadStoreVectorizer::run(Function& F, FunctionAnalysisMana
     bool Changed = false;
     LLVMContext& Ctx = F.getParent()->getContext();
     Type* F32 = Type::getFloatTy(Ctx);
+    Type* V2F32 = Type::getVectorTy(F32, 2);
     Type* V4F32 = Type::getVectorTy(F32, 4);
     Type* I32 = Type::getInt32Ty(Ctx);
     Type* I64 = Type::getInt64Ty(Ctx);
@@ -2028,6 +2029,9 @@ PreservedAnalyses MaliLoadStoreVectorizer::run(Function& F, FunctionAnalysisMana
                 VecLd->FastMathContract = true;
                 VecLd->FastMathNNan = true;
                 VecLd->ByteOffset = BaseOff;
+                if (L0->getMetadata("mali.ubo.large")) {
+                    VecLd->setMetadata("mali.ubo.large", std::make_shared<MDNode>(MDNode{"mali.ubo.large", {"1"}}));
+                }
                 VecLd->addOperand(TableVal);
                 VecLd->addOperand(F.getOrCreateConstInt(BaseOff, I32));
                 VecLd->addOperand(F.getOrCreateConstInt(4, I32));
@@ -2079,6 +2083,55 @@ PreservedAnalyses MaliLoadStoreVectorizer::run(Function& F, FunctionAnalysisMana
                     }
                 }
                 BB->eraseInstruction(V1);
+                Changed = true;
+                i += 2;
+            } else {
+                ++i;
+            }
+        }
+
+        // Coalesce remaining contiguous pairs of scalar UBO loads at (base, base + 4) into <2 x float>
+        std::vector<Instruction*> RemScalarUni;
+        for (auto& I : BB->InstList) {
+            if (I->IntrinsicName == "llvm.bifrost.2665.f32" &&
+                I->getNumOperands() >= 1 &&
+                I->getType() && !I->getType()->isVectorTy()) {
+                RemScalarUni.push_back(I.get());
+            }
+        }
+        for (size_t i = 0; i + 1 < RemScalarUni.size();) {
+            Instruction* L0 = RemScalarUni[i];
+            Instruction* L1 = RemScalarUni[i + 1];
+            int32_t BaseOff = L0->ByteOffset;
+            if ((BaseOff % 8 == 0) &&
+                L0->getOperand(0) == L1->getOperand(0) &&
+                L1->ByteOffset == BaseOff + 4) {
+                Value* TableVal = L0->getOperand(0);
+                auto VecLd = std::make_unique<Instruction>("call", F.nextName("ld.uni.v2"), V2F32);
+                VecLd->IntrinsicName = "llvm.bifrost.2665.v2f32";
+                VecLd->FastMathContract = true;
+                VecLd->FastMathNNan = true;
+                VecLd->ByteOffset = BaseOff;
+                if (L0->getMetadata("mali.ubo.large")) {
+                    VecLd->setMetadata("mali.ubo.large", std::make_shared<MDNode>(MDNode{"mali.ubo.large", {"1"}}));
+                }
+                VecLd->addOperand(TableVal);
+                VecLd->addOperand(F.getOrCreateConstInt(BaseOff, I32));
+                VecLd->addOperand(F.getOrCreateConstInt(2, I32));
+                Instruction* VecLdPtr = BB->insertBefore(L0, std::move(VecLd));
+
+                Instruction* Lanes[2] = {L0, L1};
+                for (int lane = 1; lane >= 0; --lane) {
+                    auto Ext = std::make_unique<Instruction>(
+                        "extractelement",
+                        F.nextName("uni.ext" + std::to_string(lane)),
+                        F32);
+                    Ext->addOperand(VecLdPtr);
+                    Ext->addOperand(F.getOrCreateConstInt(lane, I64));
+                    Instruction* ExtPtr = BB->insertBefore(Lanes[lane], std::move(Ext));
+                    Lanes[lane]->doRAUW(ExtPtr);
+                    BB->eraseInstruction(Lanes[lane]);
+                }
                 Changed = true;
                 i += 2;
             } else {

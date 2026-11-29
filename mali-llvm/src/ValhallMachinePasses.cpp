@@ -1165,6 +1165,15 @@ bool ValhallDAGToDAGISel::runOnMachineFunction(MachineFunction& MF) {
                     MI->addOperand(MachineOperand::CreateReg(Dst, true));
                     MI->addOperand(MachineOperand::CreateFAU(0, I->ByteOffset));
                     MBB->Instrs.push_back(std::move(MI));
+                } else if (Intr == "llvm.bifrost.2665.v2f32") {
+                    // Coalesced 64-bit uniform load -> LD_PKA.i64.unsigned
+                    uint32_t Dst = MF.createVirtualRegister();
+                    VRegMap[I] = Dst;
+                    auto MI = std::make_unique<MachineInstr>(0x66A, "LD_PKA.i64.unsigned");
+                    MI->IsMessagePassing = true;
+                    MI->addOperand(MachineOperand::CreateReg(Dst, true));
+                    MI->addOperand(MachineOperand::CreateFAU(0, I->ByteOffset));
+                    MBB->Instrs.push_back(std::move(MI));
                 } else if (Intr.find("llvm.mali.ld.uni") == 0 || Intr.find("llvm.bifrost.2665") == 0) {
                     uint32_t Dst = MF.createVirtualRegister();
                     VRegMap[I] = Dst;
@@ -1172,7 +1181,30 @@ bool ValhallDAGToDAGISel::runOnMachineFunction(MachineFunction& MF) {
                     for (const auto& ExI : MBB->Instrs) {
                         if (ExI->Mnemonic.find("LD_PKA") == 0) { HasNoPkaYet = false; break; }
                     }
-                    if (MF.SpirvVersion >= 0x00010600u &&
+                    bool UseLargeUboPka = false;
+                    if (MDNode* UMD = I->getMetadata("mali.ubo.large")) {
+                        int ArrLen = (!UMD->Values.empty()) ? std::atoi(UMD->Values[0].c_str()) : 0;
+                        if (ArrLen >= 4096) {
+                            size_t SameUboLoads = 0;
+                            for (const auto& ScanB : F->Blocks) {
+                                for (const auto& ScanI : ScanB->InstList) {
+                                    if (ScanI->IntrinsicName.find("llvm.bifrost.2665") == 0 &&
+                                        ScanI->getNumOperands() >= 1 && I->getNumOperands() >= 1 &&
+                                        ScanI->getOperand(0) == I->getOperand(0)) {
+                                        ++SameUboLoads;
+                                    }
+                                }
+                            }
+                            if (SameUboLoads <= 4) UseLargeUboPka = true;
+                        }
+                    }
+                    if (UseLargeUboPka) {
+                        auto MI = std::make_unique<MachineInstr>(0x66A, "LD_PKA.i32.unsigned");
+                        MI->IsMessagePassing = true;
+                        MI->addOperand(MachineOperand::CreateReg(Dst, true));
+                        MI->addOperand(MachineOperand::CreateFAU(0, I->ByteOffset));
+                        MBB->Instrs.push_back(std::move(MI));
+                    } else if (MF.SpirvVersion >= 0x00010600u &&
                         (F->StageKind == "vertex" || (F->StageKind == "fragment" && HasNoPkaYet && I->ByteOffset == 32))) {
                         auto MI = std::make_unique<MachineInstr>(0x66A, "LD_PKA.i32.unsigned");
                         MI->IsMessagePassing = true;
@@ -1274,10 +1306,44 @@ bool ValhallDAGToDAGISel::runOnMachineFunction(MachineFunction& MF) {
                         MI->addOperand(MachineOperand::CreateImm(I->ByteOffset));
                         MBB->Instrs.push_back(std::move(MI));
                     }
-                } else if (Intr.find("llvm.mali.ld.var") == 0 || Intr.find("llvm.bifrost.2667") == 0) {
+                } else if (Intr.find("llvm.bifrost.ld.var.sys") == 0) {
+                    uint32_t Dst = MF.createVirtualRegister();
+                    VRegMap[I] = Dst;
+                    std::string Mnem = (Intr.find("center") != std::string::npos)
+                                           ? "LD_VAR_SPECIAL.f32.center.clobber"
+                                           : "LD_VAR_SPECIAL.f32.sample.clobber";
+                    auto MI = std::make_unique<MachineInstr>(0x628, Mnem);
+                    MI->IsMessagePassing = true;
+                    MI->addOperand(MachineOperand::CreateReg(Dst, true));
+                    MI->addOperand(MachineOperand::CreateReg(61));
+                    MI->addOperand(MachineOperand::CreateImm(I->ByteOffset));
+                    MBB->Instrs.push_back(std::move(MI));
+                } else if (Intr.find("llvm.mali.ld.var") == 0 || Intr.find("llvm.bifrost.ld.var") == 0 || Intr.find("llvm.bifrost.2667") == 0) {
                     uint32_t Dst = MF.createVirtualRegister();
                     VRegMap[I] = Dst;
                     unsigned Comps = (I->getType() && I->getType()->isVectorTy()) ? I->getType()->getNumElements() : 4;
+                    if (Comps == 4) {
+                        bool AllConstExt = false;
+                        int MaxLane = -1;
+                        for (const auto& ScanB : F->Blocks) {
+                            for (const auto& ScanI : ScanB->InstList) {
+                                for (unsigned opi = 0; opi < ScanI->getNumOperands(); ++opi) {
+                                    if (ScanI->getOperand(opi) == I) {
+                                        if (ScanI->OpcodeName == "extractelement" && opi == 0 &&
+                                            ScanI->getNumOperands() >= 2 && ScanI->getOperand(1)->IsConstant) {
+                                            AllConstExt = true;
+                                            MaxLane = std::max(MaxLane, static_cast<int>(ScanI->getOperand(1)->ConstInt));
+                                        } else {
+                                            AllConstExt = false;
+                                            MaxLane = 3;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if (AllConstExt && MaxLane >= 0 && MaxLane < 2) Comps = 2;
+                        else if (AllConstExt && MaxLane == 2) Comps = 3;
+                    }
                     std::string VecStr = (Comps == 2) ? ".v2" : (Comps == 3) ? ".v3" : ".v4";
                     std::string VarMnem;
                     if (MDNode* VM = I->getMetadata("valhall.var_mode")) {
@@ -1483,6 +1549,32 @@ bool ValhallDAGToDAGISel::runOnMachineFunction(MachineFunction& MF) {
                     uint32_t Dst = MF.createVirtualRegister();
                     VRegMap[I] = Dst;
                     std::string Mnem = I->getMetadata("isPossibleVarTex") ? "TEXS_2D.v4.f32" : "TEX_SINGLE.2d.v4.f32";
+                    if (!I->getMetadata("isPossibleVarTex")) {
+                        uint32_t LaneMask = 0;
+                        bool OnlyConstExt = false;
+                        for (const auto& ScanB : F->Blocks) {
+                            for (const auto& ScanI : ScanB->InstList) {
+                                for (unsigned opi = 0; opi < ScanI->getNumOperands(); ++opi) {
+                                    if (ScanI->getOperand(opi) == I) {
+                                        if (ScanI->OpcodeName == "extractelement" && opi == 0 &&
+                                            ScanI->getNumOperands() >= 2 && ScanI->getOperand(1)->IsConstant) {
+                                            int ln = static_cast<int>(ScanI->getOperand(1)->ConstInt);
+                                            if (ln >= 0 && ln < 4) {
+                                                LaneMask |= (1u << ln);
+                                                OnlyConstExt = true;
+                                            }
+                                        } else {
+                                            LaneMask = 0xFu;
+                                            OnlyConstExt = false;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if (OnlyConstExt && LaneMask == 0x3u) {
+                            Mnem = "TEX_SINGLE.skip.s.32.rg.2d.reserved";
+                        }
+                    }
                     auto MI = std::make_unique<MachineInstr>(0x688, Mnem);
                     MI->IsMessagePassing = true;
                     MI->addOperand(MachineOperand::CreateReg(Dst, true));
@@ -2044,6 +2136,39 @@ bool ValhallMachineOptimizeNode::runOnMachineFunction(MachineFunction& MF) {
                 }
             }
             Changed |= optimizeInstruction(*MI);
+        }
+    }
+    // Pre-RA SSA hoist of independent fragment LD_PKA (FAU/imm operands only) right after
+    // LD_VAR_IMM so memory latency hides behind varying/texture work without RA collisions.
+    if (MF.getFunction() && MF.getFunction()->StageKind == "fragment") {
+        for (auto& MBB : MF.Blocks) {
+            size_t firstVarImm = MBB->Instrs.size();
+            for (size_t i = 0; i < MBB->Instrs.size(); ++i) {
+                if (MBB->Instrs[i]->Mnemonic.find("LD_VAR_IMM") == 0) {
+                    firstVarImm = i;
+                    break;
+                }
+            }
+            if (firstVarImm == MBB->Instrs.size()) continue;
+            size_t insertPos = firstVarImm + 1;
+            for (size_t i = insertPos; i < MBB->Instrs.size(); ++i) {
+                MachineInstr* MI = MBB->Instrs[i].get();
+                if (MI->Mnemonic.find("LD_PKA") != 0) continue;
+                bool Indep = true;
+                for (size_t k = 1; k < MI->Operands.size(); ++k) {
+                    if (MI->Operands[k].Kind == MachineOperand::MO_Register) {
+                        Indep = false;
+                        break;
+                    }
+                }
+                if (Indep && i > insertPos) {
+                    auto Moved = std::move(MBB->Instrs[i]);
+                    MBB->Instrs.erase(MBB->Instrs.begin() + static_cast<long>(i));
+                    MBB->Instrs.insert(MBB->Instrs.begin() + static_cast<long>(insertPos), std::move(Moved));
+                    ++insertPos;
+                    Changed = true;
+                }
+            }
         }
     }
     return Changed;
@@ -2614,7 +2739,7 @@ Pass* createValhallPeepholeOptimizer() { return new ValhallPeepholeOptimizer(); 
 bool ValhallUpdateMode::runOnMachineFunction(MachineFunction& MF) {
     for (auto& MBB : MF.Blocks) {
         for (auto& MI : MBB->Instrs) {
-            if (MI->Mnemonic.find("TEX_") == 0) MI->UpdateModeMod = ".retrieve";
+            if (MI->Mnemonic.find("TEX_") == 0 && MI->Mnemonic.find(".reserved") == std::string::npos) MI->UpdateModeMod = ".retrieve";
         }
     }
     return false;
@@ -3370,18 +3495,50 @@ bool ValhallPostRAOptimizeNode::runOnMachineFunction(MachineFunction& MF) {
         }
     }
 
+    // Interleave adjacent independent (FMA, FMA, CSEL, CSEL) pairs into (FMA, CSEL, FMA, CSEL)
+    // to tighten live register ranges before texture sampling.
+    for (auto& MBB : MF.Blocks) {
+        for (size_t i = 0; i + 3 < MBB->Instrs.size(); ++i) {
+            MachineInstr* A = MBB->Instrs[i].get();
+            MachineInstr* B = MBB->Instrs[i + 1].get();
+            MachineInstr* C = MBB->Instrs[i + 2].get();
+            MachineInstr* D = MBB->Instrs[i + 3].get();
+            if (A->Mnemonic == "FMA.f32" && B->Mnemonic == "FMA.f32" &&
+                C->Mnemonic.find("CSEL.f32") == 0 && D->Mnemonic.find("CSEL.f32") == 0 &&
+                !A->Operands.empty() && A->Operands[0].Kind == MachineOperand::MO_Register &&
+                !B->Operands.empty() && B->Operands[0].Kind == MachineOperand::MO_Register) {
+                uint32_t RegA = A->Operands[0].RegNum;
+                uint32_t RegB = B->Operands[0].RegNum;
+                auto usesReg = [](const MachineInstr* I, uint32_t R) {
+                    for (size_t k = 1; k < I->Operands.size(); ++k) {
+                        if (I->Operands[k].Kind == MachineOperand::MO_Register && I->Operands[k].RegNum == R) return true;
+                    }
+                    return false;
+                };
+                if (RegA != RegB && !usesReg(B, RegA) && usesReg(C, RegA) && !usesReg(C, RegB) && usesReg(D, RegB)) {
+                    std::swap(MBB->Instrs[i + 1], MBB->Instrs[i + 2]);
+                    Changed = true;
+                }
+            }
+        }
+    }
+
     // Hoist independent LD_PKA loads (FAU/imm operands only) ahead of ALU ops within each BB
     if (MF.getFunction() && MF.getFunction()->StageKind != "compute") {
+        bool IsFragStage = (MF.getFunction()->StageKind == "fragment");
         for (auto& MBB : MF.Blocks) {
             size_t pkaCnt = 0;
+            bool hasVarImm = false;
             for (const auto& MI : MBB->Instrs) {
                 if (MI->Mnemonic.find("LD_PKA") == 0) ++pkaCnt;
+                if (MI->Mnemonic.find("LD_VAR_IMM") == 0) hasVarImm = true;
             }
-            if (pkaCnt < 2) continue;
+            if (pkaCnt < 2 && !(IsFragStage && pkaCnt == 1 && hasVarImm)) continue;
             size_t insertPos = 0;
             while (insertPos < MBB->Instrs.size() &&
                    (MBB->Instrs[insertPos]->Mnemonic.find("LD_PKA") == 0 ||
-                    MBB->Instrs[insertPos]->Mnemonic.find("LEA_ATTR_IMM") == 0)) {
+                    MBB->Instrs[insertPos]->Mnemonic.find("LEA_ATTR_IMM") == 0 ||
+                    (IsFragStage && pkaCnt == 1 && MBB->Instrs[insertPos]->Mnemonic.find("LD_VAR_IMM") == 0))) {
                 ++insertPos;
             }
             std::unordered_set<uint32_t> ClobberedRegs;
@@ -3645,11 +3802,24 @@ bool ValhallExpandViewportTransform::runOnMachineFunction(MachineFunction& MF) {
 // ----------------------------------------------------------------------------
 bool ValhallFixedWaits::runOnMachineFunction(MachineFunction& MF) {
     // Dependency slot assignment for memory/texture instructions
+    bool FragHasVarAndPka = false;
+    if (MF.getFunction() && MF.getFunction()->StageKind == "fragment") {
+        bool hasVar = false, hasPka = false;
+        for (const auto& MBB : MF.Blocks) {
+            for (const auto& MI : MBB->Instrs) {
+                if (MI->Mnemonic.find("LD_VAR") == 0) hasVar = true;
+                if (MI->Mnemonic.find("LD_PKA") == 0) hasPka = true;
+            }
+        }
+        FragHasVarAndPka = (hasVar && hasPka);
+    }
     for (auto& MBB : MF.Blocks) {
         for (auto& MI : MBB->Instrs) {
             if (MI->AssignedDepSlot >= 0) continue;
             if (MI->Mnemonic.find("BARRIER") == 0) {
                 MI->AssignedDepSlot = 7;
+            } else if (FragHasVarAndPka && MI->Mnemonic.find("LD_PKA") == 0) {
+                MI->AssignedDepSlot = 2;
             } else if (MI->Mnemonic.find("LD_ATTR") == 0 || MI->Mnemonic.find("LD_VAR") == 0 ||
                        MI->Mnemonic.find("LD_PKA") == 0 || MI->Mnemonic.find("LD_BUFFER") == 0 ||
                        MI->Mnemonic.find("LOAD.") == 0 || MI->Mnemonic.find("LD_TEX") == 0 ||
@@ -3798,7 +3968,11 @@ bool ValhallFinalize::runOnMachineFunction(MachineFunction& MF) {
                 hasDiscardOrDerivOrTex = true;
             }
             if (m.find("BARRIER") == 0) UP->WaitMask = 0xFFu;
-            if (m.find("TEX_SINGLE") == 0 || m.find("VAR_TEX") == 0) UP->WaitMask = 0xFFu;
+            if (m.find("TEX_SINGLE.skip.s.32.rg") == 0) {
+                UP->WaitMask = (1u << 0);
+            } else if (m.find("TEX_SINGLE") == 0 || m.find("VAR_TEX") == 0) {
+                UP->WaitMask = 0xFFu;
+            }
             if (m.find("DISCARD") == 0) UP->WaitMask = 0x47u; // .wait0126
             // BLEND.end and STORE.end drain via prior instruction's wait, not on the .end op itself
             if ((m.find("BLEND") == 0 || m.find("STORE") == 0) && m.find(".end") != std::string::npos) {
@@ -3845,6 +4019,36 @@ bool ValhallFinalize::runOnMachineFunction(MachineFunction& MF) {
                 }
                 if (blendIdx > lastVarIdx + 1) {
                     MBB->Instrs[blendIdx - 1]->WaitMask = 0xFFu;
+                }
+            }
+            // TEX_SINGLE.skip (helper-skipping 2D fetch): mark the preceding coord ALU with .discard,
+            // put .wait0 on LD_PKA when sandwiched between LD_VAR_IMM and LD_VAR_SPECIAL, and place .wait2
+            // on the instruction right before the first consumer of LD_PKA.slot2.
+            for (size_t i = 1; i < MBB->Instrs.size(); ++i) {
+                if (MBB->Instrs[i]->Mnemonic.find("TEX_SINGLE.skip.s.32.rg") == 0) {
+                    if (MBB->Instrs[i - 1]->Mnemonic.find(".discard") == std::string::npos) {
+                        MBB->Instrs[i - 1]->Mnemonic += ".discard";
+                    }
+                    // TEX_SINGLE itself waits on slot0; drop redundant .wait0 on the immediate next ALU
+                    if (i + 1 < MBB->Instrs.size() && MBB->Instrs[i + 1]->WaitMask == (1u << 0)) {
+                        MBB->Instrs[i + 1]->WaitMask = 0;
+                    }
+                }
+            }
+            if (firstVarIdx + 2 < MBB->Instrs.size() &&
+                MBB->Instrs[firstVarIdx]->Mnemonic.find("LD_VAR_IMM") == 0 &&
+                MBB->Instrs[firstVarIdx + 1]->Mnemonic.find("LD_PKA") == 0 &&
+                MBB->Instrs[firstVarIdx + 1]->AssignedDepSlot == 2 &&
+                MBB->Instrs[firstVarIdx + 2]->Mnemonic.find("LD_VAR_SPECIAL") == 0) {
+                MBB->Instrs[firstVarIdx + 1]->WaitMask = (1u << 0);
+                // Move slot2 wait from first consumer onto the instruction immediately preceding it
+                for (size_t k = firstVarIdx + 3; k < MBB->Instrs.size(); ++k) {
+                    if (MBB->Instrs[k]->WaitMask == (1u << 2) && k > firstVarIdx + 3 &&
+                        MBB->Instrs[k - 1]->WaitMask == 0) {
+                        MBB->Instrs[k - 1]->WaitMask = (1u << 2);
+                        MBB->Instrs[k]->WaitMask = 0;
+                        break;
+                    }
                 }
             }
             // Quad-derivative shaders: mark the final CLPER.i32.subgroup4 with .discard (helper lanes no longer needed)

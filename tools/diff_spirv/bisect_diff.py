@@ -397,12 +397,56 @@ def run_bisection(
         if len(ir_lines) > 80:
             lines.append(f"  ... ({len(ir_lines) - 80} more lines truncated)")
 
+        p_vm_ir = subprocess.run(
+            [
+                paths.mali_llvm,
+                "--spirv", spv_path,
+                "--stage", resolved_stage,
+                "--reference-r54p3",
+                "--emit", "all",
+                "--pass", pass_filter,
+                "--debug-attribution",
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            errors="replace",
+            timeout=timeout_sec,
+        )
+        lines.append(f"\n--- mali-llvm IR Drill-Down (--pass {pass_filter}) ---")
+        vm_ir_lines = p_vm_ir.stdout.splitlines()
+        lines.extend(vm_ir_lines[:80])
+        if len(vm_ir_lines) > 80:
+            lines.append(f"  ... ({len(vm_ir_lines) - 80} more lines truncated)")
+
     if stop_at:
         _, dump_txt = run_stop_at_dump(
             paths, spv_path, stop_at_pass=stop_at, stage=resolved_stage, timeout_sec=timeout_sec
         )
         lines.append(f"\n--- r54p3 Oracle Early-Stop IR (--stop-at {stop_at}) ---")
         lines.append(dump_txt)
+
+        p_vm_stop = subprocess.run(
+            [
+                paths.mali_llvm,
+                "--spirv", spv_path,
+                "--stage", resolved_stage,
+                "--reference-r54p3",
+                "--emit", "all",
+                "--stop-at", stop_at,
+                "--debug-attribution",
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            errors="replace",
+            timeout=timeout_sec,
+        )
+        lines.append(f"\n--- mali-llvm Early-Stop IR (--stop-at {stop_at}) ---")
+        vm_stop_lines = p_vm_stop.stdout.splitlines()
+        lines.extend(vm_stop_lines[:120])
+        if len(vm_stop_lines) > 120:
+            lines.append(f"  ... ({len(vm_stop_lines) - 120} more lines truncated)")
 
     return divs, "\n".join(lines)
 
