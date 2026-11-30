@@ -745,13 +745,20 @@ PreservedAnalyses SROAPass::run(Function& F, FunctionAnalysisManager&) {
     for (auto& BB : F.Blocks) {
         for (auto it = BB->InstList.begin(); it != BB->InstList.end();) {
             Instruction* I = it->get();
-            if (I->OpcodeName == "store" && I->getNumOperands() >= 2) {
+            auto isAllocaPtr = [](Value* Ptr) -> bool {
+                if (!Ptr) return false;
+                if (Ptr->getType() && Ptr->getType()->isPointerTy() && Ptr->getType()->getPointerAddressSpace() != 0)
+                    return false;
+                auto* PI = dynamic_cast<Instruction*>(Ptr);
+                return PI && PI->OpcodeName == "alloca";
+            };
+            if (I->OpcodeName == "store" && I->getNumOperands() >= 2 && isAllocaPtr(I->getOperand(1))) {
                 AllocaVal[I->getOperand(1)] = I->getOperand(0);
                 for (Value* Op : I->Operands) if (Op) Op->removeUser(I);
                 it = BB->InstList.erase(it);
                 Changed = true;
                 continue;
-            } else if (I->OpcodeName == "load" && I->getNumOperands() >= 1) {
+            } else if (I->OpcodeName == "load" && I->getNumOperands() >= 1 && isAllocaPtr(I->getOperand(0))) {
                 auto found = AllocaVal.find(I->getOperand(0));
                 if (found != AllocaVal.end()) {
                     I->doRAUW(found->second);

@@ -1,5 +1,6 @@
 #include "ValhallR54MirSubpasses.h"
 #include "ValhallR54MultiBlockSubpass.h"
+#include "ValhallR54ComputeSubpass.h"
 
 #include <algorithm>
 #include <cmath>
@@ -110,6 +111,7 @@ bool isR54FragmentTexBlendPattern(const MachineFunction& MF) {
 
 bool materializeR54SsaMirAtISel(MachineFunction& MF) {
     if (isR54MultiBlockFragTexBlendPattern(MF)) return materializeR54MultiBlockSsaMirAtISel(MF);
+    if (isR54ComputeSsboPattern(MF)) return materializeR54ComputeSsaMirAtISel(MF);
     if (!isR54FragmentTexBlendPattern(MF)) return false;
 
     MF.UseR54MirMode = true;
@@ -420,6 +422,7 @@ bool materializeR54SsaMirAtISel(MachineFunction& MF) {
 bool runR54ShrinkSamplePosAndPreTexCombine(MachineFunction& MF) {
     if (!MF.UseR54MirMode || MF.Blocks.empty()) return false;
     if (MF.Blocks.size() == 3) return runR54MultiBlockPreTexCombine(MF);
+    if (isR54ComputeSsaMir(MF)) return runR54ComputePreTexCombine(MF);
     bool Changed = false;
     auto& MBB = MF.Blocks[0];
 
@@ -498,6 +501,7 @@ bool runR54ShrinkSamplePosAndPreTexCombine(MachineFunction& MF) {
 }
 
 bool foldAndEraseSubregCopiesR54(MachineFunction& MF) {
+    if (isR54ComputeSsaMir(MF)) return runR54ComputeMachineOpt(MF);
     if (!MF.UseR54MirMode) return false;
     bool Changed = false;
     for (auto& MBB : MF.Blocks) {
@@ -597,6 +601,7 @@ bool runR54UpdateMode(MachineFunction& MF) {
 }
 
 bool runR54SmallConstantPropagation(MachineFunction& MF) {
+    if (isR54ComputeSsaMir(MF)) return runR54ComputeSmallConstProp(MF);
     if (!MF.UseR54MirMode) return false;
     bool Changed = false;
     std::unordered_map<uint32_t, std::pair<double, bool>> EntrySmallImms;
@@ -663,6 +668,7 @@ bool runR54SmallConstantPropagation(MachineFunction& MF) {
 bool runR54GlobalConstProp(MachineFunction& MF) {
     if (!MF.UseR54MirMode || MF.Blocks.empty()) return false;
     if (MF.Blocks.size() >= 2) return runR54MultiBlockGlobalConstProp(MF);
+    if (isR54ComputeSsaMir(MF)) return runR54ComputeGlobalConstProp(MF);
     bool Changed = false;
     auto& MBB = MF.Blocks[0];
 
@@ -782,6 +788,7 @@ bool runR54ExpandBlend(MachineFunction& MF) {
 bool coalesceR54MirPreRegAllocPatch(MachineFunction& MF) {
     if (!MF.UseR54MirMode || MF.Blocks.empty()) return false;
     if (MF.Blocks.size() >= 3) return coalesceR54MultiBlockPostRA(MF);
+    if (isR54ComputeSsaMir(MF)) return coalesceR54ComputePostRA(MF);
     bool Changed = false;
     auto& MBB = MF.Blocks[0];
 
@@ -854,6 +861,7 @@ bool coalesceR54MirPreRegAllocPatch(MachineFunction& MF) {
 bool finalizeR54MirOpcodes(MachineFunction& MF) {
     if (!MF.UseR54MirMode) return false;
     if (MF.Blocks.size() >= 3) return finalizeR54MultiBlockMirAndIsa(MF);
+    if (isR54ComputeSsaMir(MF)) return finalizeR54ComputeMirAndIsa(MF);
     bool Changed = false;
     for (auto& MBB : MF.Blocks) {
         for (auto& MI : MBB->Instrs) {

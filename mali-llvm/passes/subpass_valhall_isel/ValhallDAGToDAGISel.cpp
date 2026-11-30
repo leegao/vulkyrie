@@ -595,6 +595,49 @@ bool ValhallDAGToDAGISel::runOnMachineFunction(MachineFunction& MF) {
                     }
                     MBB->Instrs.push_back(std::move(MI));
                 }
+            } else if (I->OpcodeName == "shl" && F->StageKind == "compute" && I->getNumOperands() == 2 &&
+                       I->getType() && I->getType()->isIntegerTy(64) &&
+                       I->getOperand(1) && I->getOperand(1)->IsConstant && I->getOperand(1)->ConstInt == 2 &&
+                       I->getOperand(0) && VRegMap.count(I->getOperand(0))) {
+                // Folded into SHADDX.u64 shift=2 on the consuming getelementptr
+                VRegMap[I] = VRegMap[I->getOperand(0)];
+            } else if (I->OpcodeName == "getelementptr" && F->StageKind == "compute" && I->getNumOperands() >= 2) {
+                uint32_t Dst = MF.createVirtualRegister();
+                VRegMap[I] = Dst;
+                auto Sh = std::make_unique<MachineInstr>(0x2A3, "SHADDX.u64");
+                Sh->addOperand(MachineOperand::CreateReg(Dst, true));
+                Sh->addOperand(MachineOperand::CreateFAU(0, 0));
+                Sh->addOperand(lowerValueOperand(I->getOperand(1), MF, VRegMap));
+                Sh->addOperand(MachineOperand::CreateImm(2));
+                MBB->Instrs.push_back(std::move(Sh));
+            } else if (I->OpcodeName == "load" && F->StageKind == "compute" && I->getNumOperands() >= 1) {
+                uint32_t Dst = MF.createVirtualRegister();
+                VRegMap[I] = Dst;
+                auto MI = std::make_unique<MachineInstr>(0x660, "LOAD.i32.unsigned");
+                MI->IsMessagePassing = true;
+                MI->addOperand(MachineOperand::CreateReg(Dst, true));
+                MI->addOperand(lowerValueOperand(I->getOperand(0), MF, VRegMap));
+                MI->addOperand(MachineOperand::CreateImm(0));
+                MBB->Instrs.push_back(std::move(MI));
+            } else if (I->OpcodeName == "store" && F->StageKind == "compute" && I->getNumOperands() >= 2) {
+                auto MI = std::make_unique<MachineInstr>(0x661, "STORE.i32");
+                MI->IsMessagePassing = true;
+                MI->addOperand(lowerValueOperand(I->getOperand(0), MF, VRegMap));
+                MI->addOperand(lowerValueOperand(I->getOperand(1), MF, VRegMap));
+                MBB->Instrs.push_back(std::move(MI));
+            } else if (I->OpcodeName == "trunc" && F->StageKind == "compute" && I->getNumOperands() >= 1 &&
+                       I->getType() && I->getType()->isIntegerTy(16)) {
+                uint32_t Dst = MF.createVirtualRegister();
+                VRegMap[I] = Dst;
+                auto MI = std::make_unique<MachineInstr>(0x0B0, "LSHIFT_AND.i64");
+                MI->addOperand(MachineOperand::CreateReg(Dst, true));
+                MI->addOperand(MachineOperand::CreateFAU(0, 0));
+                MI->addOperand(lowerValueOperand(I->getOperand(0), MF, VRegMap));
+                MI->addOperand(MachineOperand::CreateImm(0));
+                MBB->Instrs.push_back(std::move(MI));
+            } else if (I->OpcodeName == "zext" && F->StageKind == "compute" && I->getNumOperands() >= 1 &&
+                       I->getOperand(0) && VRegMap.count(I->getOperand(0))) {
+                VRegMap[I] = VRegMap[I->getOperand(0)];
             } else if (I->OpcodeName == "call") {
                 const std::string& Intr = I->IntrinsicName;
                 if (Intr.find("llvm.fma") == 0 && I->getNumOperands() >= 3) {
@@ -1235,6 +1278,16 @@ bool ValhallDAGToDAGISel::runOnMachineFunction(MachineFunction& MF) {
                         MI->addOperand(MachineOperand::CreateFAU(static_cast<uint32_t>(std::max(0, I->ByteOffset) / 8), I->ByteOffset));
                         MBB->Instrs.push_back(std::move(MI));
                     }
+                } else if (Intr == "llvm.bifrost.get.global.id") {
+                    uint32_t Dst = MF.createVirtualRegister();
+                    VRegMap[I] = Dst;
+                    auto MI = std::make_unique<MachineInstr>(0x122, "MOV.i32");
+                    MI->addOperand(MachineOperand::CreateReg(Dst, true));
+                    MI->addOperand(MachineOperand::CreateReg(60));
+                    MBB->Instrs.push_back(std::move(MI));
+                } else if (Intr == "llvm.bifrost.ld.uniform.p1i8") {
+                    uint32_t Dst = MF.createVirtualRegister();
+                    VRegMap[I] = Dst;
                 } else if (Intr.find("llvm.bifrost.2695") == 0) {
                     bool IsSsboArr = (I->getMetadata("valhall.buf_mode") != nullptr &&
                                       !I->getMetadata("valhall.buf_mode")->Values.empty() &&

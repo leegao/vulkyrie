@@ -133,6 +133,13 @@ static void populateLLVMModuleFromLIR(const cmpbe_shader_context* ctx, mali::Mod
     }
 
     std::unordered_map<uint32_t, Value*> NodeToVal;
+    std::unordered_map<uint32_t, Value*> ComputeLeaByteOff;
+    std::unordered_map<uint32_t, uint32_t> ComputeLeaBinding;
+    std::unordered_map<uint32_t, Value*> ComputeSsboBaseInBB;
+    Value* ComputeGlobalIdComps[3] = {nullptr, nullptr, nullptr};
+    Type* V3I32 = Type::getFixedVectorTy(I32, 3);
+    Type* P1I8 = Type::getPointerTy(Type::getInt8Ty(Ctx), /*AddrSpace=*/1);
+    const bool IsR54Compute = (!ctx->reference_r55p0 && F->StageKind == "compute");
     auto getValOrDefault = [&](uint32_t nodeId, Type* ExpectedTy = nullptr) -> Value* {
         auto it = NodeToVal.find(nodeId);
         if (it != NodeToVal.end() && it->second != nullptr) return it->second;
@@ -209,6 +216,7 @@ static void populateLLVMModuleFromLIR(const cmpbe_shader_context* ctx, mali::Mod
         std::unordered_map<uint64_t, Value*> InAttrInBB;
         std::unordered_map<std::string, Value*> InVarInBB;
         std::unordered_map<uint64_t, Instruction*> InUni128InBB;
+        ComputeSsboBaseInBB.clear();
         for (const auto& N : LBB.nodes) {
             if (N.erased) continue;
             Type* ResTy = resolveLLVMNodeType(Ctx, N);
@@ -479,6 +487,27 @@ static void populateLLVMModuleFromLIR(const cmpbe_shader_context* ctx, mali::Mod
                 break;
             }
             case cmpbe_op::LD_UNIFORM: {
+                if (IsR54Compute && N.sub_pred == "global_id") {
+                    if (!ComputeGlobalIdComps[0]) {
+                        Value* Vec = F->getOrCreateUndef(V3I32);
+                        for (int c = 0; c < 3; ++c) {
+                            auto Gid = std::make_unique<Instruction>("call", "gid_" + std::to_string(c), I32);
+                            Gid->IntrinsicName = "llvm.bifrost.get.global.id";
+                            Gid->addOperand(F->getOrCreateConstInt(c, I32));
+                            Value* GidVal = BB->appendInst(std::move(Gid));
+                            ComputeGlobalIdComps[c] = GidVal;
+
+                            auto Ins = std::make_unique<Instruction>("insertelement", "gid_vec_" + std::to_string(c), V3I32);
+                            Ins->addOperand(Vec);
+                            Ins->addOperand(GidVal);
+                            Ins->addOperand(F->getOrCreateConstInt(c, I32));
+                            Vec = BB->appendInst(std::move(Ins));
+                        }
+                    }
+                    int Comp = (N.byte_offset >= 0 && N.byte_offset < 3) ? N.byte_offset : 0;
+                    NodeToVal[N.id] = ComputeGlobalIdComps[Comp];
+                    break;
+                }
                 uint64_t UniKey = (static_cast<uint64_t>(N.sym_id) << 32) | (N.byte_offset / 16u);
                 if (N.byte_offset >= 512 && N.args.empty()) {
                     auto UIt = InUni128InBB.find(UniKey);
@@ -541,6 +570,29 @@ static void populateLLVMModuleFromLIR(const cmpbe_shader_context* ctx, mali::Mod
                 break;
             }
             case cmpbe_op::LEA_BUF: {
+                if (IsR54Compute && N.sym_id != 0 && !N.args.empty()) {
+                    Value* IdxVal = getValOrDefault(N.args[0], I32);
+                    auto ZextI = std::make_unique<Instruction>("zext", N.name + ".zext", I64);
+                    ZextI->addOperand(IdxVal);
+                    Value* Idx64 = BB->appendInst(std::move(ZextI));
+
+                    auto MulI = std::make_unique<Instruction>("mul", N.name + ".boff", I64);
+                    MulI->addOperand(Idx64);
+                    MulI->addOperand(F->getOrCreateConstInt(4, I64));
+                    Value* ByteOff = BB->appendInst(std::move(MulI));
+                    if (N.byte_offset != 0) {
+                        auto AddOff = std::make_unique<Instruction>("add", N.name + ".coff", I64);
+                        AddOff->addOperand(ByteOff);
+                        AddOff->addOperand(F->getOrCreateConstInt(N.byte_offset, I64));
+                        ByteOff = BB->appendInst(std::move(AddOff));
+                    }
+                    const cmpbe_symbol* Sym = ctx->lir.findSymbol(N.sym_id);
+                    uint32_t Binding = Sym ? Sym->binding : 0u;
+                    ComputeLeaByteOff[N.id] = ByteOff;
+                    ComputeLeaBinding[N.id] = Binding;
+                    NodeToVal[N.id] = ByteOff;
+                    break;
+                }
                 Type* PtrTy = Type::getPointerTy(Type::getInt8Ty(Ctx), /*AddrSpace=*/1);
                 auto I = std::make_unique<Instruction>("call", N.name, PtrTy);
                 I->IntrinsicName = "llvm.bifrost.2695.p1i8"; // lea.buf
@@ -551,6 +603,38 @@ static void populateLLVMModuleFromLIR(const cmpbe_shader_context* ctx, mali::Mod
                 break;
             }
             case cmpbe_op::LD_BUFFER: {
+                if (IsR54Compute && !N.args.empty() && ComputeLeaByteOff.count(N.args[0])) {
+                    uint32_t LeaId = N.args[0];
+                    uint32_t Binding = ComputeLeaBinding[LeaId];
+                    Value* ByteOff = ComputeLeaByteOff[LeaId];
+                    Value* BasePtr = nullptr;
+                    auto BIt = ComputeSsboBaseInBB.find(Binding);
+                    if (BIt != ComputeSsboBaseInBB.end()) {
+                        BasePtr = BIt->second;
+                    } else {
+                        auto LdU = std::make_unique<Instruction>("call", "ssbo_base_" + std::to_string(Binding), P1I8);
+                        LdU->IntrinsicName = "llvm.bifrost.ld.uniform.p1i8";
+                        LdU->addOperand(F->getOrCreateConstInt(4, I32));
+                        LdU->addOperand(F->getOrCreateConstInt(8 + static_cast<int64_t>(Binding) * 32, I32));
+                        LdU->addOperand(F->getOrCreateConstInt(62, I32));
+                        BasePtr = BB->appendInst(std::move(LdU));
+                        ComputeSsboBaseInBB[Binding] = BasePtr;
+                    }
+                    auto Gep = std::make_unique<Instruction>("getelementptr", N.name + ".gep", P1I8);
+                    Gep->addOperand(BasePtr);
+                    Gep->addOperand(ByteOff);
+                    Value* GepVal = BB->appendInst(std::move(Gep));
+
+                    Type* TypedPtr = Type::getPointerTy(ResTy, /*AddrSpace=*/1);
+                    auto Bc = std::make_unique<Instruction>("bitcast", N.name + ".ptr", TypedPtr);
+                    Bc->addOperand(GepVal);
+                    Value* PtrVal = BB->appendInst(std::move(Bc));
+
+                    auto Ld = std::make_unique<Instruction>("load", N.name, ResTy);
+                    Ld->addOperand(PtrVal);
+                    NodeToVal[N.id] = BB->appendInst(std::move(Ld));
+                    break;
+                }
                 auto I = std::make_unique<Instruction>("call", N.name, ResTy);
                 I->IntrinsicName = ResTy->isVectorTy() ? "llvm.bifrost.2664.v4i32" : "llvm.bifrost.2467.i32";
                 I->ByteOffset = N.byte_offset;
@@ -568,6 +652,60 @@ static void populateLLVMModuleFromLIR(const cmpbe_shader_context* ctx, mali::Mod
             }
             case cmpbe_op::ST_BUFFER:
             case cmpbe_op::IMAGE_WRITE: {
+                if (IsR54Compute && N.op == cmpbe_op::ST_BUFFER &&
+                    N.args.size() >= 2 && ComputeLeaByteOff.count(N.args[1])) {
+                    Value* StoreVal = getValOrDefault(N.args[0]);
+                    if (auto* BcInst = dynamic_cast<Instruction*>(StoreVal)) {
+                        if (BcInst->OpcodeName == "bitcast" && BcInst->Operands.size() == 1 &&
+                            BcInst->Operands[0] && BcInst->Operands[0]->getType() &&
+                            BcInst->Operands[0]->getType()->isFloatTy() &&
+                            BcInst->getType() && BcInst->getType()->isIntegerTy(32) &&
+                            BcInst->use_empty()) {
+                            StoreVal = BcInst->Operands[0];
+                            for (auto it = BB->InstList.begin(); it != BB->InstList.end(); ++it) {
+                                if (it->get() == BcInst) {
+                                    for (Value* Op : BcInst->Operands) {
+                                        if (Op) Op->removeUser(BcInst);
+                                    }
+                                    BB->InstList.erase(it);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    uint32_t LeaId = N.args[1];
+                    uint32_t Binding = ComputeLeaBinding[LeaId];
+                    Value* ByteOff = ComputeLeaByteOff[LeaId];
+                    Value* BasePtr = nullptr;
+                    auto BIt = ComputeSsboBaseInBB.find(Binding);
+                    if (BIt != ComputeSsboBaseInBB.end()) {
+                        BasePtr = BIt->second;
+                    } else {
+                        auto LdU = std::make_unique<Instruction>("call", "ssbo_base_" + std::to_string(Binding), P1I8);
+                        LdU->IntrinsicName = "llvm.bifrost.ld.uniform.p1i8";
+                        LdU->addOperand(F->getOrCreateConstInt(4, I32));
+                        LdU->addOperand(F->getOrCreateConstInt(8 + static_cast<int64_t>(Binding) * 32, I32));
+                        LdU->addOperand(F->getOrCreateConstInt(62, I32));
+                        BasePtr = BB->appendInst(std::move(LdU));
+                        ComputeSsboBaseInBB[Binding] = BasePtr;
+                    }
+                    auto Gep = std::make_unique<Instruction>("getelementptr", "st_gep_" + std::to_string(N.id), P1I8);
+                    Gep->addOperand(BasePtr);
+                    Gep->addOperand(ByteOff);
+                    Value* GepVal = BB->appendInst(std::move(Gep));
+
+                    Type* ValTy = StoreVal->getType() ? StoreVal->getType() : I32;
+                    Type* TypedPtr = Type::getPointerTy(ValTy, /*AddrSpace=*/1);
+                    auto Bc = std::make_unique<Instruction>("bitcast", "st_ptr_" + std::to_string(N.id), TypedPtr);
+                    Bc->addOperand(GepVal);
+                    Value* PtrVal = BB->appendInst(std::move(Bc));
+
+                    auto St = std::make_unique<Instruction>("store", "", VoidT);
+                    St->addOperand(StoreVal);
+                    St->addOperand(PtrVal);
+                    BB->appendInst(std::move(St));
+                    break;
+                }
                 auto I = std::make_unique<Instruction>("call", "", VoidT);
                 I->IntrinsicName = (N.op == cmpbe_op::IMAGE_WRITE) ? "llvm.bifrost.2767.v4f16.p106v4f16"
                                                                    : "llvm.mali.st.buf.v4i32";
@@ -662,6 +800,30 @@ static void populateLLVMModuleFromLIR(const cmpbe_shader_context* ctx, mali::Mod
                 else if (N.op == cmpbe_op::SHL)  OpStr = "shl";
                 else if (N.op == cmpbe_op::LSHR) OpStr = "lshr";
                 else if (N.op == cmpbe_op::ASHR) OpStr = "ashr";
+                if (IsR54Compute && N.op == cmpbe_op::AND && N.args.size() >= 2 && ResTy->isIntegerTy(32)) {
+                    Value* Lhs = getValOrDefault(N.args[0], ResTy);
+                    Value* Rhs = getValOrDefault(N.args[1], ResTy);
+                    if (Rhs && Rhs->IsConstant && Rhs->ConstInt == 65535) {
+                        auto Tr = std::make_unique<Instruction>("trunc", N.name + ".i16", I16);
+                        Tr->addOperand(Lhs);
+                        Value* TrVal = BB->appendInst(std::move(Tr));
+                        auto Zx = std::make_unique<Instruction>("zext", N.name, I32);
+                        Zx->addOperand(TrVal);
+                        NodeToVal[N.id] = BB->appendInst(std::move(Zx));
+                        break;
+                    }
+                }
+                if (IsR54Compute && N.op == cmpbe_op::SHL && N.args.size() >= 2 && ResTy->isIntegerTy(32)) {
+                    Value* Lhs = getValOrDefault(N.args[0], ResTy);
+                    Value* Rhs = getValOrDefault(N.args[1], ResTy);
+                    if (Rhs && Rhs->IsConstant && Rhs->ConstInt >= 1 && Rhs->ConstInt <= 3) {
+                        auto Mul = std::make_unique<Instruction>("mul", N.name, I32);
+                        Mul->addOperand(Lhs);
+                        Mul->addOperand(F->getOrCreateConstInt(1LL << Rhs->ConstInt, I32));
+                        NodeToVal[N.id] = BB->appendInst(std::move(Mul));
+                        break;
+                    }
+                }
                 auto I = std::make_unique<Instruction>(OpStr, N.name, ResTy);
                 if (N.args.size() >= 2) {
                     I->addOperand(getValOrDefault(N.args[0], ResTy));
@@ -697,14 +859,18 @@ static void populateLLVMModuleFromLIR(const cmpbe_shader_context* ctx, mali::Mod
                 else if (N.op == cmpbe_op::FFRACT) Intr = "llvm.mali.ffract.f32";
                 else if (N.op == cmpbe_op::FSQRT)  Intr = "llvm.sqrt.f32";
                 else if (N.op == cmpbe_op::FRSQ)   Intr = "llvm.mali.frsq.f32";
-                else if (N.op == cmpbe_op::FEXP2)  Intr = "llvm.exp2.f32";
+                else if (N.op == cmpbe_op::FEXP2)  Intr = (IsR54Compute && ResTy && ResTy->isFloatTy())
+                                                               ? "llvm.bifrost.exp2.fast.f32" : "llvm.exp2.f32";
                 else if (N.op == cmpbe_op::FLOG2)  Intr = (!ctx->reference_r55p0 && ResTy && ResTy->isFloatTy())
                                                                ? "llvm.bifrost.log2.fast.f32" : "llvm.log2.f32";
                 else if (N.op == cmpbe_op::FSIN)   Intr = "llvm.sin.f32";
-                else if (N.op == cmpbe_op::FCOS)   Intr = "llvm.cos.f32";
+                else if (N.op == cmpbe_op::FCOS)   Intr = (IsR54Compute && ResTy && ResTy->isFloatTy())
+                                                               ? "llvm.bifrost.cos.gles.f32" : "llvm.cos.f32";
                 auto I = std::make_unique<Instruction>("call", N.name, ResTy);
                 I->IntrinsicName = Intr;
-                if (N.op == cmpbe_op::FLOG2 && !ctx->reference_r55p0 && ResTy && ResTy->isFloatTy()) {
+                if (((N.op == cmpbe_op::FLOG2 && !ctx->reference_r55p0) ||
+                     ((N.op == cmpbe_op::FEXP2 || N.op == cmpbe_op::FCOS) && IsR54Compute)) &&
+                    ResTy && ResTy->isFloatTy()) {
                     I->FastMathNSZ = true;
                     I->FastMathContract = !N.no_contraction;
                     I->FastMathMaliNNan = true;
@@ -832,7 +998,26 @@ static void populateLLVMModuleFromLIR(const cmpbe_shader_context* ctx, mali::Mod
                 else if (N.op == cmpbe_op::UCLAMP) Intr = "llvm.mali.uclamp.i32";
                 else if (N.op == cmpbe_op::SCLAMP) Intr = "llvm.mali.sclamp.i32";
                 else if (N.op == cmpbe_op::FMIX)   Intr = "llvm.mali.fmix.f32";
-                else if (N.op == cmpbe_op::FMA)    Intr = "llvm.fma.f32";
+                else if (N.op == cmpbe_op::FMA) {
+                    if (IsR54Compute && N.args.size() >= 3 && ResTy && ResTy->isFloatTy()) {
+                        auto Mul = std::make_unique<Instruction>("fmul", N.name + ".mul", ResTy);
+                        Mul->FastMathNSZ = true;
+                        Mul->FastMathContract = !N.no_contraction;
+                        Mul->FastMathMaliNNan = true;
+                        Mul->addOperand(getValOrDefault(N.args[0], ResTy));
+                        Mul->addOperand(getValOrDefault(N.args[1], ResTy));
+                        Value* MulV = BB->appendInst(std::move(Mul));
+                        auto Add = std::make_unique<Instruction>("fadd", N.name, ResTy);
+                        Add->FastMathNSZ = true;
+                        Add->FastMathContract = !N.no_contraction;
+                        Add->FastMathMaliNNan = true;
+                        Add->addOperand(MulV);
+                        Add->addOperand(getValOrDefault(N.args[2], ResTy));
+                        NodeToVal[N.id] = BB->appendInst(std::move(Add));
+                        break;
+                    }
+                    Intr = "llvm.fma.f32";
+                }
                 auto I = std::make_unique<Instruction>("call", N.name, ResTy);
                 I->IntrinsicName = Intr;
                 if (!ctx->reference_r55p0) {
@@ -854,6 +1039,27 @@ static void populateLLVMModuleFromLIR(const cmpbe_shader_context* ctx, mali::Mod
             case cmpbe_op::CAST_F2F:
             case cmpbe_op::CAST_I2I:
             case cmpbe_op::BITCAST: {
+                if (IsR54Compute && N.op == cmpbe_op::BITCAST && !N.args.empty()) {
+                    Value* SrcV = getValOrDefault(N.args[0]);
+                    if (SrcV && SrcV->getType() == ResTy) {
+                        NodeToVal[N.id] = SrcV;
+                        break;
+                    }
+                }
+                if (IsR54Compute && N.op == cmpbe_op::CAST_S2F && !N.args.empty() &&
+                    ResTy && ResTy->isFloatTy()) {
+                    Value* SrcV = getValOrDefault(N.args[0]);
+                    if (SrcV && SrcV->getType() && SrcV->getType()->isIntegerTy(32)) {
+                        auto CallI = std::make_unique<Instruction>("call", N.name, ResTy);
+                        CallI->IntrinsicName = "llvm.bifrost.sitofp.te.f32";
+                        CallI->FastMathNSZ = true;
+                        CallI->FastMathContract = true;
+                        CallI->FastMathMaliNNan = true;
+                        CallI->addOperand(SrcV);
+                        NodeToVal[N.id] = BB->appendInst(std::move(CallI));
+                        break;
+                    }
+                }
                 const char* OpStr = "bitcast";
                 if (N.sub_pred == "unpack_half2x16") OpStr = "bitcast";
                 else if (N.op == cmpbe_op::CAST_F2S) OpStr = "fptosi";

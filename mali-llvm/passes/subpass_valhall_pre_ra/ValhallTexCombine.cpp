@@ -6,6 +6,7 @@
 #include "mali/MaliIntrinsics.h"
 #include "subpass_valhall_mir/ValhallMirParitySubpasses.h"
 #include "subpass_valhall_mir/ValhallR54MirSubpasses.h"
+#include "subpass_valhall_mir/ValhallR54ComputeSubpass.h"
 
 #include <algorithm>
 #include <cmath>
@@ -44,6 +45,8 @@ Pass* createValhallShrinkSamplePos() { return new ValhallShrinkSamplePos(); }
 // Combines adjacent TEX_SINGLE instructions sharing UV coordinates into TEX_DUAL.
 // ----------------------------------------------------------------------------
 bool ValhallTexCombine::runOnMachineFunction(MachineFunction& MF) {
+    if (mali::subpass_valhall_mir::isR54ComputeSsaMir(MF))
+        return mali::subpass_valhall_mir::runR54ComputePreTexCombine(MF);
     bool Changed = false;
     for (auto& MBB : MF.Blocks) {
         for (size_t i = 0; i + 1 < MBB->Instrs.size(); ++i) {

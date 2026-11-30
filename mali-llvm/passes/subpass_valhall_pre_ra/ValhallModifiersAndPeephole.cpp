@@ -8,6 +8,7 @@
 #include "subpass_valhall_mir/ValhallMirParitySubpasses.h"
 #include "subpass_valhall_mir/ValhallR54MirSubpasses.h"
 #include "subpass_valhall_mir/ValhallR54MultiBlockSubpass.h"
+#include "subpass_valhall_mir/ValhallR54ComputeSubpass.h"
 
 #include <algorithm>
 #include <cmath>
@@ -21,6 +22,8 @@ namespace mali {
 namespace Valhall {
 
 bool ValhallGlobalOutputModifiers::runOnMachineFunction(MachineFunction& MF) {
+    if (mali::subpass_valhall_mir::isR54ComputeSsaMir(MF))
+        return mali::subpass_valhall_mir::runR54ComputePropagateOutputModifiers(MF);
     bool Changed = false;
     for (auto& MBB : MF.Blocks) {
         for (size_t i = 0; i < MBB->Instrs.size(); ++i) {
@@ -97,6 +100,8 @@ bool ValhallGlobalOutputModifiers::runOnMachineFunction(MachineFunction& MF) {
 // single-operand FADD(x.neg/abs, 0.0) into consuming FP instructions.
 // ----------------------------------------------------------------------------
 bool ValhallGlobalInputModifiers::runOnMachineFunction(MachineFunction& MF) {
+    if (mali::subpass_valhall_mir::isR54ComputeSsaMir(MF))
+        return mali::subpass_valhall_mir::runR54ComputePropagateInputModifiers(MF);
     bool Changed = mali::subpass_valhall_mir::foldFnegInputModifiers(MF);
     std::unordered_map<uint32_t, MachineOperand> ModDefMap;
     for (auto& MBB : MF.Blocks) {
@@ -145,6 +150,7 @@ bool ValhallGlobalInputModifiers::runOnMachineFunction(MachineFunction& MF) {
 // Eliminates dead MOV.i32 and folded modifier instructions after FAU & modifier propagation.
 // ----------------------------------------------------------------------------
 bool ValhallPeepholeOptimizer::runOnMachineFunction(MachineFunction& MF) {
+    if (mali::subpass_valhall_mir::isR54ComputeSsaMir(MF)) return false;
     bool Changed = mali::subpass_valhall_mir::fuseFcmpCselPeephole(MF);
     Changed |= mali::subpass_valhall_mir::fuseR54IcmpCselV2u16(MF);
 

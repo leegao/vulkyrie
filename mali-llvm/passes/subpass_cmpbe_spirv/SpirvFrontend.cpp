@@ -1564,6 +1564,11 @@ int spirv_compile_shader(cmpbe_shader_context* ctx) {
                     } else if (IdIsFlat.count(BaseVarId)) {
                         CurBB->nodes.back().sub_pred = (DynIdxNode != 0) ? "var_flat_dyn" : "var_flat";
                     }
+                } else if (ctx->stage == ShaderStage::Compute && IdBuiltIns.count(BaseVarId)) {
+                    uint32_t BIn = IdBuiltIns[BaseVarId];
+                    if (BIn == 28) CurBB->nodes.back().sub_pred = "global_id";
+                    else if (BIn == 27) CurBB->nodes.back().sub_pred = "local_id";
+                    else if (BIn == 26) CurBB->nodes.back().sub_pred = "workgroup_id";
                 }
                 if (ctx->stage == ShaderStage::Vertex && IdBuiltIns.count(BaseVarId)) {
                     uint32_t BIn = IdBuiltIns[BaseVarId];

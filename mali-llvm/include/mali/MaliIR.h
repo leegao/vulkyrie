@@ -338,6 +338,7 @@ public:
     bool FastMathNNan = false;
     bool FastMathMaliNNan = false;
     bool FastMathNInf = false;
+    bool NoUnsignedWrap = false;
     bool NoSignedWrap = false;
     bool IsExact = false;
     bool IsVolatile = false;
@@ -530,15 +531,32 @@ inline std::string Instruction::print(bool IncludeAttr) const {
                     << ", " << (PhiIncoming[i].first ? PhiIncoming[i].first->getRefStr() : "null")
                     << " ]";
             }
-        } else if (OpcodeName == "bitcast" && Operands.size() == 1 && Operands[0] && Operands[0]->getType() && VTy) {
-            oss << "bitcast " << Operands[0]->getType()->str() << " " << Operands[0]->getRefStr()
+        } else if ((OpcodeName == "bitcast" || OpcodeName == "trunc" ||
+                    OpcodeName == "zext" || OpcodeName == "sext" ||
+                    OpcodeName == "sitofp" || OpcodeName == "uitofp" ||
+                    OpcodeName == "fptosi" || OpcodeName == "fptoui" ||
+                    OpcodeName == "fptrunc" || OpcodeName == "fpext") &&
+                   Operands.size() == 1 && Operands[0] && Operands[0]->getType() && VTy) {
+            oss << OpcodeName << " " << Operands[0]->getType()->str() << " " << Operands[0]->getRefStr()
                 << " to " << VTy->str();
+        } else if (OpcodeName == "getelementptr" && Operands.size() >= 2 &&
+                   Operands[0] && Operands[0]->getType() && Operands[1] && Operands[1]->getType()) {
+            oss << "getelementptr i8, " << Operands[0]->getType()->str() << " " << Operands[0]->getRefStr()
+                << ", " << Operands[1]->getType()->str() << " " << Operands[1]->getRefStr();
+        } else if (OpcodeName == "load" && Operands.size() >= 1 && Operands[0] && Operands[0]->getType() && VTy) {
+            oss << "load " << VTy->str() << ", " << Operands[0]->getType()->str() << " "
+                << Operands[0]->getRefStr() << ", align 4";
+        } else if (OpcodeName == "store" && Operands.size() >= 2 &&
+                   Operands[0] && Operands[0]->getType() && Operands[1] && Operands[1]->getType()) {
+            oss << "store " << Operands[0]->getType()->str() << " " << Operands[0]->getRefStr()
+                << ", " << Operands[1]->getType()->str() << " " << Operands[1]->getRefStr() << ", align 4";
         } else {
             oss << OpcodeName;
             if (FastMathNSZ) oss << " nsz";
             if (FastMathContract) oss << " contract";
             if (FastMathMaliNNan) oss << " malinnan";
             else if (FastMathNNan) oss << " nnan";
+            if (NoUnsignedWrap) oss << " nuw";
             if (NoSignedWrap) oss << " nsw";
             if (IsExact) oss << " exact";
             if (!CmpPredicate.empty()) oss << " " << CmpPredicate;

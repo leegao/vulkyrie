@@ -7,6 +7,7 @@
 #include "mali/MaliIntrinsics.h"
 #include "subpass_valhall_mir/ValhallMirParitySubpasses.h"
 #include "subpass_valhall_mir/ValhallR54MirSubpasses.h"
+#include "subpass_valhall_mir/ValhallR54ComputeSubpass.h"
 
 #include <algorithm>
 #include <cmath>
@@ -51,6 +52,8 @@ bool ValhallMachineOptimizeNode::optimizeInstruction(MachineInstr& MI) {
 
 
 bool ValhallMachineOptimizeNode::runOnMachineFunction(MachineFunction& MF) {
+    if (mali::subpass_valhall_mir::isR54ComputeSsaMir(MF))
+        return mali::subpass_valhall_mir::runR54ComputeMachineOpt(MF);
     bool Changed = false;
 
     std::unordered_map<uint32_t, uint32_t> DefCount;

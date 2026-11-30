@@ -6,6 +6,7 @@
 #include "mali/MaliIntrinsics.h"
 #include "subpass_valhall_mir/ValhallMirParitySubpasses.h"
 #include "subpass_valhall_mir/ValhallR54MirSubpasses.h"
+#include "subpass_valhall_mir/ValhallR54ComputeSubpass.h"
 
 #include <algorithm>
 #include <cmath>
@@ -77,6 +78,9 @@ bool ValhallClauseDepAnalysis::runOnMachineFunction(MachineFunction& MF) {
 // `.slot0` / `.slot1` producers and `.wait(slot0)` / `.wait(slot1)` barriers.
 // ----------------------------------------------------------------------------
 bool ValhallFinalize::runOnMachineFunction(MachineFunction& MF) {
+    if (mali::subpass_valhall_mir::isR54ComputeSsaMir(MF)) {
+        return mali::subpass_valhall_mir::finalizeR54ComputeMirAndIsa(MF);
+    }
     // Post-RA MachineBlockPlacement: in a triangle (entry -> Merge/BLEND -> Then),
     // place Then before Merge so BRANCHZ.eq falls through into Then and jumps over it to Merge.
     if (!MF.ReferenceR55p0 && MF.Blocks.size() >= 3) {
@@ -312,7 +316,7 @@ bool ValhallFinalize::runOnMachineFunction(MachineFunction& MF) {
                 if (firstVarIdx < MBB->Instrs.size()) MBB->Instrs[firstVarIdx]->WaitMask = (1u << 0);
                 if (lastClperIdx > 0) MBB->Instrs[firstVarIdx + 1]->WaitMask = 0;
             }
-        } else if (isComp) {
+        } else if (isComp && !mali::subpass_valhall_mir::isR54ComputeSsaMir(MF)) {
             // Fix 30c: True-dependency scoreboard wait pruning for compute shaders
             bool hasDualPka = (MBB->Instrs.size() >= 4 &&
                                MBB->Instrs[0]->Mnemonic == "LD_PKA.i64.unsigned" &&
@@ -357,13 +361,13 @@ bool ValhallFinalize::runOnMachineFunction(MachineFunction& MF) {
                     MBB->Instrs[i]->WaitMask = 0;
                     if (isUnary1Load) {
                         if (i == 2) MBB->Instrs[i]->WaitMask = (1u << 0);      // wait for input LD_PKA (slot0)
-                        else if (i == 4) MBB->Instrs[i]->WaitMask = (1u << 1); // wait for output LD_PKA (slot1)
+                        else if (i == 4) MBB->Instrs[i]->WaitMask = (1u << 2); // wait for output LD_PKA (slot2)
                         else if (i == 5 && m == "SHADDX.u64") MBB->Instrs[i]->WaitMask = (1u << 0); // wait for LOAD (slot0)
                     } else {
                         if (i + 1 == firstAddrOrLoad && m == "IADD.u32") {
                             MBB->Instrs[i]->WaitMask = (1u << 0); // wait for input SSBO LD_PKA (slot0)
                         } else if (m == "LSHIFT_AND.i64") {
-                            MBB->Instrs[i]->WaitMask = (1u << 1); // wait for output SSBO LD_PKA (slot1)
+                            MBB->Instrs[i]->WaitMask = (1u << 2); // wait for output SSBO LD_PKA (slot2)
                         } else if (m == "SHADDX.u64" && i > 0 && MBB->Instrs[i - 1]->Mnemonic == "LSHIFT_AND.i64") {
                             MBB->Instrs[i]->WaitMask = (1u << 0); // wait for input LOADs (slot0) before ALU
                         }

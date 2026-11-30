@@ -141,6 +141,199 @@ static bool isPowerOfTwoMinusOne(int64_t v, unsigned& widthOut) {
 }
 
 PreservedAnalyses MaliIC::run(Function& F, FunctionAnalysisManager& FAM) {
+    bool ComputeIcChanged = false;
+    if (!F.ReferenceR55p0 && F.StageKind == "compute") {
+        auto isPow2Const = [](Value* V, int64_t& ShiftOut) -> bool {
+            if (!V || !V->IsConstant || V->ConstInt <= 1) return false;
+            int64_t c = V->ConstInt;
+            if ((c & (c - 1)) != 0) return false;
+            int64_t sh = 0;
+            while ((1LL << sh) < c) ++sh;
+            ShiftOut = sh;
+            return true;
+        };
+        auto eraseInstSafe = [](BasicBlock* BB, Instruction* Target) {
+            for (auto it = BB->InstList.begin(); it != BB->InstList.end(); ++it) {
+                if (it->get() == Target) {
+                    for (Value* Op : Target->Operands) {
+                        if (Op) Op->removeUser(Target);
+                    }
+                    BB->InstList.erase(it);
+                    return;
+                }
+            }
+        };
+        for (auto& BB : F.Blocks) {
+            // (a) Fold load i32 + single-use bitcast i32 to float -> bitcast ptr to float* + load float
+            std::vector<Instruction*> ToErase;
+            for (auto& IPtr : BB->InstList) {
+                Instruction* Bc = IPtr.get();
+                if (Bc->OpcodeName == "bitcast" && Bc->Operands.size() == 1 &&
+                    Bc->getType() && (Bc->getType()->isFloatTy() || Bc->getType()->isVectorTy())) {
+                    auto* Ld = dynamic_cast<Instruction*>(Bc->Operands[0]);
+                    if (Ld && Ld->OpcodeName == "load" && Ld->Operands.size() == 1 &&
+                        Ld->getType() && Ld->getType()->isIntegerTy(32) &&
+                        Ld->users().size() == 1 && Ld->users()[0] == Bc) {
+                        auto* PtrBc = dynamic_cast<Instruction*>(Ld->Operands[0]);
+                        if (PtrBc && PtrBc->OpcodeName == "bitcast" && PtrBc->getType() &&
+                            PtrBc->getType()->isPointerTy() && PtrBc->users().size() == 1) {
+                            PtrBc->setType(Type::getPointerTy(Bc->getType(), PtrBc->getType()->getPointerAddressSpace()));
+                            Ld->setType(Bc->getType());
+                            Bc->doRAUW(Ld);
+                            ToErase.push_back(Bc);
+                            ComputeIcChanged = true;
+                        }
+                    }
+                }
+            }
+            for (Instruction* Dead : ToErase) eraseInstSafe(BB.get(), Dead);
+
+            // (a2) Fold select i1 %c, i32 1, i32 0 -> zext i1 %c to i32
+            for (auto& IPtr : BB->InstList) {
+                Instruction* Sel = IPtr.get();
+                if (Sel->OpcodeName == "select" && Sel->Operands.size() == 3 &&
+                    Sel->Operands[0] && Sel->Operands[0]->getType() && Sel->Operands[0]->getType()->isIntegerTy(1) &&
+                    Sel->Operands[1] && Sel->Operands[1]->IsConstant && Sel->Operands[1]->ConstInt == 1 &&
+                    Sel->Operands[2] && Sel->Operands[2]->IsConstant && Sel->Operands[2]->ConstInt == 0 &&
+                    Sel->getType() && Sel->getType()->isIntegerTy(32)) {
+                    Sel->OpcodeName = "zext";
+                    Value* CondV = Sel->Operands[0];
+                    for (size_t k = 1; k < Sel->Operands.size(); ++k) {
+                        if (Sel->Operands[k]) Sel->Operands[k]->removeUser(Sel);
+                    }
+                    Sel->Operands.resize(1);
+                    Sel->Operands[0] = CondV;
+                    ComputeIcChanged = true;
+                }
+            }
+
+            // (b) Fold zext i32 (zext i16 %t to i32) to i64 + mul i64, C -> zext i16 %t to i64 + shl i64, log2(C)
+            //     and fold mul i32 (zext i16 %t to i32), C1 + (add +) zext i32 to i64 + mul i64, C2 -> shl i32 + add i32 + zext
+            std::vector<Instruction*> MulErase;
+            for (size_t idx = 0; idx < BB->InstList.size(); ++idx) {
+                Instruction* Mul64 = BB->InstList[idx].get();
+                int64_t Sh2 = 0;
+                if (Mul64->OpcodeName != "mul" || Mul64->Operands.size() != 2 ||
+                    !Mul64->getType() || !Mul64->getType()->isIntegerTy(64) ||
+                    !isPow2Const(Mul64->Operands[1], Sh2)) {
+                    continue;
+                }
+                auto* Zext64 = dynamic_cast<Instruction*>(Mul64->Operands[0]);
+                if (!Zext64 || Zext64->OpcodeName != "zext" || Zext64->Operands.size() != 1 ||
+                    !Zext64->Operands[0] || !Zext64->Operands[0]->getType() ||
+                    !Zext64->Operands[0]->getType()->isIntegerTy(32)) {
+                    continue;
+                }
+                auto* Src32 = dynamic_cast<Instruction*>(Zext64->Operands[0]);
+                if (!Src32) continue;
+
+                // Case 1: Src32 is zext i16 %t to i32 -> narrow zext to i16->i64 and turn mul into shl
+                if (Src32->OpcodeName == "zext" && Src32->Operands.size() == 1 &&
+                    Src32->Operands[0] && Src32->Operands[0]->getType() &&
+                    Src32->Operands[0]->getType()->isIntegerTy(16)) {
+                    Zext64->setOperand(0, Src32->Operands[0]);
+                    Mul64->OpcodeName = "shl";
+                    Mul64->NoUnsignedWrap = true;
+                    Mul64->NoSignedWrap = true;
+                    Mul64->setOperand(1, F.getOrCreateConstInt(Sh2, Mul64->getType()));
+                    ComputeIcChanged = true;
+                    continue;
+                }
+                // Case 2: Src32 is mul i32 %z16, C1 -> emit shl i32 %z16, log2(C1)+Sh2 right before Zext64
+                int64_t Sh1 = 0;
+                if (Src32->OpcodeName == "mul" && Src32->Operands.size() == 2 &&
+                    isPow2Const(Src32->Operands[1], Sh1)) {
+                    auto* Z16 = dynamic_cast<Instruction*>(Src32->Operands[0]);
+                    if (Z16 && Z16->OpcodeName == "zext" && Z16->Operands.size() == 1 &&
+                        Z16->Operands[0] && Z16->Operands[0]->getType() &&
+                        Z16->Operands[0]->getType()->isIntegerTy(16) && (Sh1 + Sh2) <= 15) {
+                        auto ShlI = std::make_unique<Instruction>("shl", F.nextName("idx_shl"), Src32->getType());
+                        ShlI->NoUnsignedWrap = true;
+                        ShlI->NoSignedWrap = true;
+                        ShlI->addOperand(Z16);
+                        ShlI->addOperand(F.getOrCreateConstInt(Sh1 + Sh2, Src32->getType()));
+                        Value* ShlVal = BB->insertBefore(Zext64, std::move(ShlI));
+                        Zext64->setOperand(0, ShlVal);
+                        Mul64->doRAUW(Zext64);
+                        MulErase.push_back(Mul64);
+                        ComputeIcChanged = true;
+                        ++idx; // account for inserted shl
+                        continue;
+                    }
+                }
+                // Case 3: Src32 is add i32 %m32, K where %m32 is mul i32 %z16, C1 -> fold C2 into %m32 (shl) and K*C2
+                if (Src32->OpcodeName == "add" && Src32->Operands.size() == 2 &&
+                    Src32->Operands[1] && Src32->Operands[1]->IsConstant) {
+                    auto* M32 = dynamic_cast<Instruction*>(Src32->Operands[0]);
+                    int64_t ShM = 0;
+                    if (M32 && M32->OpcodeName == "mul" && M32->Operands.size() == 2 &&
+                        isPow2Const(M32->Operands[1], ShM)) {
+                        auto* Z16 = dynamic_cast<Instruction*>(M32->Operands[0]);
+                        if (Z16 && Z16->OpcodeName == "zext" && Z16->Operands.size() == 1 &&
+                            Z16->Operands[0] && Z16->Operands[0]->getType() &&
+                            Z16->Operands[0]->getType()->isIntegerTy(16) && (ShM + Sh2) <= 15) {
+                            // Count remaining add users of M32; mutate M32 only on its last add user
+                            int RemainingAddUsers = 0;
+                            for (Instruction* U : M32->users()) {
+                                if (U != Src32 && U->OpcodeName == "add") ++RemainingAddUsers;
+                            }
+                            Value* BaseShl = nullptr;
+                            if (RemainingAddUsers > 0) {
+                                auto ShlI = std::make_unique<Instruction>("shl", F.nextName("idx_shl"), M32->getType());
+                                ShlI->NoUnsignedWrap = true;
+                                ShlI->NoSignedWrap = true;
+                                ShlI->addOperand(Z16);
+                                ShlI->addOperand(F.getOrCreateConstInt(ShM + Sh2, M32->getType()));
+                                BaseShl = BB->insertBefore(Zext64, std::move(ShlI));
+                                ++idx;
+                            } else {
+                                M32->OpcodeName = "shl";
+                                M32->NoUnsignedWrap = true;
+                                M32->NoSignedWrap = true;
+                                M32->setOperand(1, F.getOrCreateConstInt(ShM + Sh2, M32->getType()));
+                                BaseShl = M32;
+                            }
+                            int64_t NewK = Src32->Operands[1]->ConstInt * (1LL << Sh2);
+                            auto NewAdd = std::make_unique<Instruction>("add", F.nextName("idx_add"), Src32->getType());
+                            // First MaliIC creates plain `add`; second MaliIC (after GVN) infers `nuw nsw`.
+                            NewAdd->addOperand(BaseShl);
+                            NewAdd->addOperand(F.getOrCreateConstInt(NewK, Src32->getType()));
+                            Value* NewAddVal = BB->insertBefore(Zext64, std::move(NewAdd));
+                            Zext64->setOperand(0, NewAddVal);
+                            if (Src32->use_empty()) {
+                                for (Value* Op : Src32->Operands) if (Op) Op->removeUser(Src32);
+                                Src32->Operands.clear();
+                                MulErase.push_back(Src32);
+                            }
+                            Mul64->doRAUW(Zext64);
+                            MulErase.push_back(Mul64);
+                            ComputeIcChanged = true;
+                            ++idx;
+                            continue;
+                        }
+                    }
+                }
+            }
+            for (Instruction* Dead : MulErase) eraseInstSafe(BB.get(), Dead);
+            // Second MaliIC pass (after GVN): infer `nuw nsw` on `add i32 (shl nuw nsw (zext i16), K), C`
+            if (!ComputeIcChanged) {
+                for (auto& IPtr : BB->InstList) {
+                    Instruction* AddI = IPtr.get();
+                    if (AddI->OpcodeName == "add" && !AddI->NoUnsignedWrap && AddI->Operands.size() == 2 &&
+                        AddI->Operands[1] && AddI->Operands[1]->IsConstant &&
+                        AddI->Operands[1]->ConstInt > 0 && AddI->Operands[1]->ConstInt < 1024) {
+                        auto* Shl = dynamic_cast<Instruction*>(AddI->Operands[0]);
+                        if (Shl && Shl->OpcodeName == "shl" && Shl->NoUnsignedWrap && Shl->NoSignedWrap) {
+                            AddI->NoUnsignedWrap = true;
+                            AddI->NoSignedWrap = true;
+                            ComputeIcChanged = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    (void)ComputeIcChanged;
     bool Changed = false;
     {
         Type* I1 = Type::getInt1Ty(F.getParent()->getContext());
@@ -374,7 +567,7 @@ PreservedAnalyses MaliIC::run(Function& F, FunctionAnalysisManager& FAM) {
                         continue;
                     }
                     // Fuse contracted fadd(fmul(a, b), c) -> call float @llvm.fma.f32(a, b, c)
-                    if (I->FastMathContract && I->getType() && !I->getType()->isVectorTy()) {
+                    if (I->FastMathContract && I->getType() && !I->getType()->isVectorTy() && !(!F.ReferenceR55p0 && F.StageKind == "compute")) {
                         Instruction* MulInst = dynamic_cast<Instruction*>(LHS);
                         Value* Addend = RHS;
                         if (!MulInst || MulInst->OpcodeName != "fmul") {
@@ -1266,6 +1459,11 @@ PreservedAnalyses ValhallPromotePrecision::run(Function& F, FunctionAnalysisMana
 // 23. 0x024aca80: llvm::Mali::MaliRangeOptimize (sz=4,868)
 // ============================================================================
 PreservedAnalyses MaliRangeOptimize::run(Function& F, FunctionAnalysisManager&) {
+    if (!F.ReferenceR55p0 && F.StageKind == "compute") {
+        // Only narrow-range expressions (already proven in MaliIC) carry nsw;
+        // arbitrary loaded 32-bit integer arithmetic may legally wrap.
+        return PreservedAnalyses::all();
+    }
     for (auto& BB : F.Blocks) {
         for (auto& I : BB->InstList) {
             if (I->OpcodeName == "add" || I->OpcodeName == "sub" || I->OpcodeName == "mul") {
