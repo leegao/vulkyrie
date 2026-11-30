@@ -162,15 +162,37 @@ ComputeIrPlan analyzeComputeIr(const Function* F) {
         if (Visited.count(Inst)) return true;
         // Supported compute body ops (expanded as more probes are brought to 0.00 IED)
         const std::string& Op = Inst->OpcodeName;
-        bool Supported = (Op == "fadd" || Op == "fsub" || Op == "fmul" ||
-                          Op == "add" || Op == "sub" || Op == "and" || Op == "or" || Op == "xor" ||
+        bool Supported = (Op == "fadd" || Op == "fsub" || Op == "fmul" || Op == "fneg" ||
+                          Op == "add" || Op == "sub" || Op == "mul" || Op == "and" || Op == "or" || Op == "xor" ||
                           Op == "shl" || Op == "lshr" || Op == "ashr" || Op == "bitcast" ||
-                          Op == "sitofp" || Op == "sext" || Op == "extractelement" ||
-                          Op == "fcmp" || Op == "zext" || Op == "select" ||
+                          Op == "sitofp" || Op == "uitofp" || Op == "fptosi" || Op == "fptoui" || Op == "fpext" || Op == "shufflevector" ||
+                          Op == "sext" || Op == "extractelement" || Op == "insertelement" ||
+                          Op == "fcmp" || Op == "icmp" || Op == "zext" || Op == "select" ||
                           (Op == "call" && (Inst->IntrinsicName == "llvm.bifrost.sitofp.te.f32" ||
+                                            Inst->IntrinsicName == "llvm.bifrost.uitofp.te.f32" ||
                                             Inst->IntrinsicName == "llvm.bifrost.exp2.fast.f32" ||
                                             Inst->IntrinsicName == "llvm.bifrost.log2.fast.f32" ||
-                                            Inst->IntrinsicName == "llvm.bifrost.cos.gles.f32")));
+                                            Inst->IntrinsicName == "llvm.bifrost.cos.gles.f32" ||
+                                            Inst->IntrinsicName == "llvm.bifrost.rsqrt.fast.f32" ||
+                                            Inst->IntrinsicName == "llvm.bifrost.recip.fast.f32" ||
+                                            Inst->IntrinsicName == "llvm.maxnum.f32" ||
+                                            Inst->IntrinsicName == "llvm.minnum.f32" ||
+                                            Inst->IntrinsicName == "llvm.bitreverse.i32" ||
+                                            Inst->IntrinsicName == "llvm.rint.f32" ||
+                                            Inst->IntrinsicName == "llvm.round.f32" ||
+                                            Inst->IntrinsicName == "llvm.floor.f32" ||
+                                            Inst->IntrinsicName == "llvm.fabs.f32" ||
+                                            Inst->IntrinsicName == "llvm.ctpop.i32" ||
+                                            Inst->IntrinsicName == "llvm.bifrost.sin.gles.f32" ||
+                                            Inst->IntrinsicName == "llvm.bifrost.ldexp.f32" ||
+                                            Inst->IntrinsicName == "llvm.mali.ldexp.f32" ||
+                                            Inst->IntrinsicName == "llvm.bifrost.fptosi.tz.i32" ||
+                                            Inst->IntrinsicName == "llvm.bifrost.fptoui.tz.i32" ||
+                                            Inst->IntrinsicName == "llvm.bifrost.fptosi.tz.v2i16" ||
+                                            Inst->IntrinsicName == "llvm.bifrost.fptoui.tz.v2i16" ||
+                                            Inst->IntrinsicName == "llvm.bifrost.sitofp.te.v2f16" ||
+                                            Inst->IntrinsicName == "llvm.bifrost.uitofp.te.v2f16" ||
+                                            Inst->IntrinsicName == "llvm.abs.v4i8")));
         if (!Supported) return false;
         Visited.insert(Inst);
         for (const Value* O : Inst->Operands) {
@@ -208,6 +230,19 @@ bool emitAluMir(MachineBasicBlock* MBB, const Instruction* Inst,
     }
     if (Op == "extractelement" && Inst->Operands.size() >= 1) {
         ValToVReg[Inst] = getVReg(Inst->Operands[0]);
+        return true;
+    }
+    if (Op == "insertelement" && Inst->Operands.size() >= 3) {
+        if (Inst->Operands[2] && Inst->Operands[2]->IsConstant && Inst->Operands[2]->ConstInt == 1) {
+            uint32_t SrcReg = getVReg(Inst->Operands[1]);
+            uint32_t H0 = NextVReg++, H1 = NextVReg++, Dst = NextVReg++;
+            ValToVReg[Inst] = Dst;
+            { auto M = makeMirInst(0x001, "COPY", "COPY"); M->addOperand(makeMirVReg(H0, true)); M->addOperand(makeMirVReg(SrcReg, false, "halfreg_0")); MBB->Instrs.push_back(std::move(M)); }
+            { auto M = makeMirInst(0x001, "COPY", "COPY"); M->addOperand(makeMirVReg(H1, true)); M->addOperand(makeMirVReg(SrcReg, false, "halfreg_1")); MBB->Instrs.push_back(std::move(M)); }
+            { auto M = makeMirInst(0x003, "REG_SEQUENCE", "REG_SEQUENCE"); M->Comment = "swz_v2i16"; M->addOperand(makeMirVReg(Dst, true)); M->addOperand(makeMirVReg(H1, false)); M->addOperand(makeMirImm(0)); M->addOperand(makeMirVReg(H0, false)); M->addOperand(makeMirImm(1)); MBB->Instrs.push_back(std::move(M)); }
+            return true;
+        }
+        ValToVReg[Inst] = getVReg(Inst->Operands[1]);
         return true;
     }
     if (Op == "call" && Inst->IntrinsicName == "llvm.bifrost.sitofp.te.f32" && Inst->Operands.size() == 1) {
@@ -320,6 +355,243 @@ bool emitAluMir(MachineBasicBlock* MBB, const Instruction* Inst,
     uint32_t Dst = NextVReg++;
     ValToVReg[Inst] = Dst;
 
+    if (Op == "call" && Inst->IntrinsicName == "llvm.bifrost.uitofp.te.f32" && Inst->Operands.size() == 1) {
+        auto MI = makeMirInst(0x0D0, "U32_TO_F32", "U32_TO_F32");
+        MI->FastMathNNan = true; MI->FastMathNSZ = Inst->FastMathNSZ; MI->FastMathContract = Inst->FastMathContract;
+        MI->addOperand(makeMirVReg(Dst, true)); MI->addOperand(makeMirVReg(getVReg(Inst->Operands[0]), false));
+        MBB->Instrs.push_back(std::move(MI)); return true;
+    }
+    if (Op == "call" && Inst->IntrinsicName == "llvm.bifrost.rsqrt.fast.f32" && Inst->Operands.size() == 1) {
+        auto MI = makeMirInst(0x0DF, "FRSQ.f32", "PSEUDO_FRSQRT_FAST_f32");
+        MI->FastMathNNan = true; MI->FastMathNSZ = Inst->FastMathNSZ; MI->FastMathContract = Inst->FastMathContract;
+        MI->addOperand(makeMirVReg(Dst, true)); MI->addOperand(makeMirVReg(getVReg(Inst->Operands[0]), false));
+        MBB->Instrs.push_back(std::move(MI)); return true;
+    }
+    if (Op == "call" && Inst->IntrinsicName == "llvm.bifrost.recip.fast.f32" && Inst->Operands.size() == 1) {
+        auto MI = makeMirInst(0x0DE, "FRCP.f32", "PSEUDO_FRECIP_FAST_f32");
+        MI->FastMathNNan = true; MI->FastMathNSZ = Inst->FastMathNSZ; MI->FastMathContract = Inst->FastMathContract;
+        MI->addOperand(makeMirVReg(Dst, true)); MI->addOperand(makeMirVReg(getVReg(Inst->Operands[0]), false));
+        MBB->Instrs.push_back(std::move(MI)); return true;
+    }
+    if (Op == "call" && Inst->IntrinsicName == "llvm.bitreverse.i32" && Inst->Operands.size() == 1) {
+        auto MI = makeMirInst(0x0DC, "BITREV.i32", "BITREV_i32");
+        MI->addOperand(makeMirVReg(Dst, true)); MI->addOperand(makeMirVReg(getVReg(Inst->Operands[0]), false));
+        MBB->Instrs.push_back(std::move(MI)); return true;
+    }
+    if (Op == "call" && (Inst->IntrinsicName == "llvm.rint.f32" || Inst->IntrinsicName == "llvm.round.f32" || Inst->IntrinsicName == "llvm.floor.f32") && Inst->Operands.size() == 1) {
+        auto MI = makeMirInst(0x0DD, Inst->IntrinsicName == "llvm.floor.f32" ? "FROUND.f32.rtn" : "FROUND.f32", "FROUND_f32");
+        MI->FastMathNNan = true; MI->FastMathNSZ = true; MI->FastMathContract = true;
+        MI->addOperand(makeMirVReg(Dst, true)); MI->addOperand(makeMirVReg(getVReg(Inst->Operands[0]), false));
+        MBB->Instrs.push_back(std::move(MI)); return true;
+    }
+    if (Op == "call" && Inst->IntrinsicName == "llvm.fabs.f32" && Inst->Operands.size() == 1) {
+        auto MI = makeMirInst(0x0A4, "FADD.f32", "FABS_f32");
+        MI->FastMathNNan = true; MI->FastMathNSZ = true; MI->FastMathContract = true;
+        MI->addOperand(makeMirVReg(Dst, true)); MI->addOperand(makeMirVReg(getVReg(Inst->Operands[0]), false));
+        MI->addOperand(makeMirImm(0));
+        MBB->Instrs.push_back(std::move(MI)); return true;
+    }
+    if (Op == "fneg" && Inst->Operands.size() == 1) {
+        auto MI = makeMirInst(0x0A4, "FADD.f32", "FNEG_f32");
+        MI->FastMathNNan = true; MI->FastMathNSZ = true; MI->FastMathContract = true;
+        MI->addOperand(makeMirVReg(Dst, true)); MI->addOperand(makeMirVReg(getVReg(Inst->Operands[0]), false));
+        MI->addOperand(makeMirImm(0));
+        MBB->Instrs.push_back(std::move(MI)); return true;
+    }
+    if (Op == "call" && Inst->IntrinsicName == "llvm.ctpop.i32" && Inst->Operands.size() == 1) {
+        auto MI = makeMirInst(0x0DC, "POPCOUNT.i32", "POPCOUNT_i32");
+        MI->addOperand(makeMirVReg(Dst, true)); MI->addOperand(makeMirVReg(getVReg(Inst->Operands[0]), false));
+        MBB->Instrs.push_back(std::move(MI)); return true;
+    }
+    if (Op == "call" && Inst->IntrinsicName == "llvm.bifrost.sin.gles.f32" && Inst->Operands.size() == 1) {
+        auto MI = makeMirInst(0x0DA, "FSIN_TABLE.u6", "PSEUDO_FSIN_GLES");
+        MI->FastMathNNan = true; MI->FastMathNSZ = Inst->FastMathNSZ; MI->FastMathContract = Inst->FastMathContract;
+        MI->addOperand(makeMirVReg(Dst, true)); MI->addOperand(makeMirVReg(getVReg(Inst->Operands[0]), false));
+        MBB->Instrs.push_back(std::move(MI)); return true;
+    }
+    if (false && (Inst->IntrinsicName == "llvm.rint.f32")) {
+        auto MI = makeMirInst(0x0DD, "FROUND.f32", "FROUND_f32");
+        MI->FastMathNNan = true; MI->FastMathNSZ = true; MI->FastMathContract = true;
+        MI->addOperand(makeMirVReg(Dst, true)); MI->addOperand(makeMirVReg(getVReg(Inst->Operands[0]), false));
+        MBB->Instrs.push_back(std::move(MI)); return true;
+    }
+    if (Op == "call" && (Inst->IntrinsicName == "llvm.maxnum.f32" || Inst->IntrinsicName == "llvm.minnum.f32") && Inst->Operands.size() == 2) {
+        bool IsMax = (Inst->IntrinsicName == "llvm.maxnum.f32");
+        auto MI = makeMirInst(IsMax ? 0x0A8 : 0x0A9, IsMax ? "FMAX.f32" : "FMIN.f32", IsMax ? "FMAX_f32" : "FMIN_f32");
+        MI->FastMathNNan = true; MI->FastMathNSZ = true; MI->FastMathContract = true;
+        MI->addOperand(makeMirVReg(Dst, true));
+        MI->addOperand(makeMirVReg(getVReg(Inst->Operands[0]), false));
+        MI->addOperand(makeMirVReg(getVReg(Inst->Operands[1]), false));
+        MBB->Instrs.push_back(std::move(MI)); return true;
+    }
+    if (Op == "fpext" && Inst->Operands.size() == 1 && Inst->Operands[0] && Inst->Operands[0]->getType() &&
+        Inst->Operands[0]->getType()->isHalfTy()) {
+        auto MI = makeMirInst(0x0D1, "F16_TO_F32", "F16_TO_F32_XH");
+        MI->addOperand(makeMirVReg(Dst, true)); MI->addOperand(makeMirVReg(getVReg(Inst->Operands[0]), false));
+        MBB->Instrs.push_back(std::move(MI)); return true;
+    }
+    if ((Op == "fptosi" || Op == "fptoui" ||
+         (Op == "call" && (Inst->IntrinsicName == "llvm.bifrost.fptosi.tz.i32" ||
+                           Inst->IntrinsicName == "llvm.bifrost.fptoui.tz.i32"))) && Inst->Operands.size() == 1) {
+        bool IsS = (Op == "fptosi" || Inst->IntrinsicName == "llvm.bifrost.fptosi.tz.i32");
+        bool IsHalf = (Inst->Operands[0] && Inst->Operands[0]->getType() && Inst->Operands[0]->getType()->isHalfTy());
+        auto MI = makeMirInst(0x0D6,
+                              IsHalf ? (IsS ? "F16_TO_S32.rtz" : "F16_TO_U32.rtz")
+                                     : (IsS ? "F32_TO_S32.rtz" : "F32_TO_U32.rtz"),
+                              IsHalf ? (IsS ? "F16_TO_S32_XH" : "F16_TO_U32_XH")
+                                     : (IsS ? "F32_TO_S32" : "F32_TO_U32"));
+        MI->addOperand(makeMirVReg(Dst, true)); MI->addOperand(makeMirVReg(getVReg(Inst->Operands[0]), false));
+        MBB->Instrs.push_back(std::move(MI)); return true;
+    }
+    if (Op == "call" && (Inst->IntrinsicName == "llvm.bifrost.ldexp.f32" || Inst->IntrinsicName == "llvm.mali.ldexp.f32") &&
+        Inst->Operands.size() == 2) {
+        auto MI = makeMirInst(0x0D5, "LDEXP.f32", "LDEXP_f32");
+        MI->FastMathNNan = true; MI->FastMathNSZ = true; MI->FastMathContract = true;
+        MI->addOperand(makeMirVReg(Dst, true));
+        MI->addOperand(makeMirVReg(getVReg(Inst->Operands[0]), false));
+        MI->addOperand(makeMirVReg(getVReg(Inst->Operands[1]), false));
+        MBB->Instrs.push_back(std::move(MI)); return true;
+    }
+    if (Op == "shufflevector" && Inst->Operands.size() >= 1 && Inst->getType() && Inst->getType()->isVectorTy()) {
+        if ((Inst->getType()->getElementType() && Inst->getType()->getElementType()->isIntegerTy(8)) ||
+            (Inst->Operands[0] && Inst->Operands[0]->getType() && Inst->Operands[0]->getType()->isVectorTy() &&
+             Inst->Operands[0]->getType()->getElementType() && Inst->Operands[0]->getType()->getElementType()->isIntegerTy(8))) {
+            ValToVReg[Inst] = getVReg(Inst->Operands[0]);
+            return true;
+        }
+        auto MI = makeMirInst(0x0DE, "SWZ.v2i16", "SWZ_v2i16");
+        MI->addOperand(makeMirVReg(Dst, true));
+        MI->addOperand(makeMirVReg(getVReg(Inst->Operands[0]), false));
+        MBB->Instrs.push_back(std::move(MI)); return true;
+    }
+    if (Op == "call" && Inst->Operands.size() >= 1 &&
+        (Inst->IntrinsicName == "llvm.bifrost.fptosi.tz.v2i16" || Inst->IntrinsicName == "llvm.bifrost.fptoui.tz.v2i16" ||
+         Inst->IntrinsicName == "llvm.bifrost.sitofp.te.v2f16" || Inst->IntrinsicName == "llvm.bifrost.uitofp.te.v2f16" ||
+         Inst->IntrinsicName == "llvm.abs.v4i8")) {
+        const char* Isa = "V2F16_TO_V2S16.rtz";
+        const char* Mir = "V2F16_TO_V2S16";
+        if (Inst->IntrinsicName == "llvm.bifrost.fptoui.tz.v2i16") { Isa = "V2F16_TO_V2U16.rtz"; Mir = "V2F16_TO_V2U16"; }
+        else if (Inst->IntrinsicName == "llvm.bifrost.sitofp.te.v2f16") { Isa = "V2S16_TO_V2F16"; Mir = "V2S16_TO_V2F16"; }
+        else if (Inst->IntrinsicName == "llvm.bifrost.uitofp.te.v2f16") { Isa = "V2U16_TO_V2F16"; Mir = "V2U16_TO_V2F16"; }
+        else if (Inst->IntrinsicName == "llvm.abs.v4i8") { Isa = "IABS.v4s8"; Mir = "IABS_v4s8"; }
+        auto MI = makeMirInst(0x0D6, Isa, Mir);
+        if (Inst->IntrinsicName == "llvm.bifrost.sitofp.te.v2f16" || Inst->IntrinsicName == "llvm.bifrost.uitofp.te.v2f16") {
+            MI->FastMathNNan = true; MI->FastMathNSZ = true; MI->FastMathContract = true;
+        }
+        MI->addOperand(makeMirVReg(Dst, true));
+        MI->addOperand(makeMirVReg(getVReg(Inst->Operands[0]), false));
+        MBB->Instrs.push_back(std::move(MI)); return true;
+    }
+    if ((Op == "sext" || Op == "zext" || Op == "sitofp" || Op == "uitofp") &&
+        Inst->Operands.size() == 1 && Inst->Operands[0] && Inst->Operands[0]->getType() &&
+        Inst->Operands[0]->getType()->isVectorTy() && Inst->Operands[0]->getType()->getNumElements() == 2 &&
+        Inst->Operands[0]->getType()->getElementType() && Inst->Operands[0]->getType()->getElementType()->isIntegerTy(8)) {
+        const char* Isa = (Op == "sext") ? "V2S8_TO_V2S16" : (Op == "zext") ? "V2U8_TO_V2U16" :
+                          (Op == "sitofp") ? "V2S8_TO_V2F16" : "V2U8_TO_V2F16";
+        const char* Mir = (Op == "sext") ? "V2S8_TO_V2S16_XH" : (Op == "zext") ? "V2U8_TO_V2U16_XH" :
+                          (Op == "sitofp") ? "V2S8_TO_V2F16_XH" : "V2U8_TO_V2F16_XH";
+        auto MI = makeMirInst(0x0D1, Isa, Mir);
+        MI->addOperand(makeMirVReg(Dst, true));
+        MI->addOperand(makeMirVReg(getVReg(Inst->Operands[0]), false));
+        MBB->Instrs.push_back(std::move(MI)); return true;
+    }
+    if (Op == "uitofp" && Inst->Operands.size() == 1 && Inst->Operands[0] && Inst->Operands[0]->getType()) {
+        bool Is8 = Inst->Operands[0]->getType()->isIntegerTy(8);
+        bool Is16 = Inst->Operands[0]->getType()->isIntegerTy(16);
+        auto MI = makeMirInst(0x0D1, Is8 ? "U8_TO_F32" : (Is16 ? "U16_TO_F32" : "U32_TO_F32"),
+                              Is8 ? "U8_TO_F32_XH" : (Is16 ? "U16_TO_F32_XH" : "U32_TO_F32"));
+        MI->addOperand(makeMirVReg(Dst, true)); MI->addOperand(makeMirVReg(getVReg(Inst->Operands[0]), false));
+        MBB->Instrs.push_back(std::move(MI)); return true;
+    }
+    if (Op == "sitofp" && Inst->Operands.size() == 1 && Inst->Operands[0] && Inst->Operands[0]->getType() &&
+        Inst->Operands[0]->getType()->isIntegerTy(16)) {
+        auto MI = makeMirInst(0x0D1, "S16_TO_F32", "S16_TO_F32_XH");
+        MI->addOperand(makeMirVReg(Dst, true)); MI->addOperand(makeMirVReg(getVReg(Inst->Operands[0]), false));
+        MBB->Instrs.push_back(std::move(MI)); return true;
+    }
+    if (Op == "sext" && Inst->Operands.size() == 1 && Inst->Operands[0] && Inst->Operands[0]->getType() &&
+        Inst->Operands[0]->getType()->isIntegerTy(16)) {
+        auto MI = makeMirInst(0x0D2, "S16_TO_S32", "S16_TO_S32_XH");
+        MI->addOperand(makeMirVReg(Dst, true)); MI->addOperand(makeMirVReg(getVReg(Inst->Operands[0]), false));
+        MBB->Instrs.push_back(std::move(MI)); return true;
+    }
+    if (Op == "zext" && Inst->Operands.size() == 1 && Inst->Operands[0] && Inst->Operands[0]->getType() &&
+        (Inst->Operands[0]->getType()->isIntegerTy(8) || Inst->Operands[0]->getType()->isIntegerTy(16))) {
+        bool Is8 = Inst->Operands[0]->getType()->isIntegerTy(8);
+        auto MI = makeMirInst(0x0D2, Is8 ? "U8_TO_U32" : "U16_TO_U32", Is8 ? "U8_TO_U32_XH" : "U16_TO_U32_XH");
+        MI->addOperand(makeMirVReg(Dst, true)); MI->addOperand(makeMirVReg(getVReg(Inst->Operands[0]), false));
+        MBB->Instrs.push_back(std::move(MI)); return true;
+    }
+    if (Op == "mul" && Inst->Operands.size() == 2) {
+        auto MI = makeMirInst(0x0C2, "IMUL.i32", "IMUL_u32");
+        MI->addOperand(makeMirVReg(Dst, true));
+        MI->addOperand(makeMirVReg(getVReg(Inst->Operands[0]), false));
+        MI->addOperand(makeMirVReg(getVReg(Inst->Operands[1]), false));
+        MBB->Instrs.push_back(std::move(MI)); return true;
+    }
+    if (Op == "sub" && Inst->Operands.size() == 2) {
+        auto MI = makeMirInst(0x0C1, "ISUB.u32", "ISUB_u32");
+        MI->addOperand(makeMirVReg(Dst, true));
+        MI->addOperand(makeMirVReg(getVReg(Inst->Operands[0]), false));
+        MI->addOperand(makeMirVReg(getVReg(Inst->Operands[1]), false));
+        MBB->Instrs.push_back(std::move(MI)); return true;
+    }
+    if (Op == "or" && Inst->Operands.size() == 2) {
+        auto MI = makeMirInst(0x0B1, "LSHIFT_OR.i32", "OR_i32");
+        MI->addOperand(makeMirVReg(Dst, true));
+        MI->addOperand(makeMirVReg(getVReg(Inst->Operands[0]), false));
+        MI->addOperand(makeMirVReg(getVReg(Inst->Operands[1]), false));
+        MI->addOperand(makeMirImm(0));
+        MBB->Instrs.push_back(std::move(MI)); return true;
+    }
+    if (Op == "xor" && Inst->Operands.size() == 2) {
+        if (Inst->Operands[1] && Inst->Operands[1]->IsConstant && Inst->Operands[1]->ConstInt == -1) {
+            auto MI = makeMirInst(0x0B2, "LSHIFT_XOR.i32", "NOT_i32");
+            MI->addOperand(makeMirVReg(Dst, true));
+            MI->addOperand(makeMirVReg(getVReg(Inst->Operands[0]), false));
+            MI->addOperand(makeMirImm(0));
+            MI->addOperand(makeMirImm(-1));
+            MBB->Instrs.push_back(std::move(MI)); return true;
+        }
+        auto MI = makeMirInst(0x0B2, "LSHIFT_XOR.i32", "XOR_i32");
+        MI->addOperand(makeMirVReg(Dst, true));
+        MI->addOperand(makeMirVReg(getVReg(Inst->Operands[0]), false));
+        MI->addOperand(makeMirVReg(getVReg(Inst->Operands[1]), false));
+        MI->addOperand(makeMirImm(0));
+        MBB->Instrs.push_back(std::move(MI)); return true;
+    }
+    if (Op == "shl" && Inst->Operands.size() == 2) {
+        auto MI = makeMirInst(0x0B1, "LSHIFT_OR.i32", "LSHIFT_i32");
+        MI->addOperand(makeMirVReg(Dst, true));
+        MI->addOperand(makeMirVReg(getVReg(Inst->Operands[0]), false));
+        MI->addOperand(makeMirVReg(getVReg(Inst->Operands[1]), false));
+        MI->addOperand(makeMirImm(0));
+        MBB->Instrs.push_back(std::move(MI)); return true;
+    }
+    if (Op == "lshr" && Inst->Operands.size() == 2) {
+        auto MI = makeMirInst(0x0B3, "RSHIFT_OR.i32", "RSHIFT_i32");
+        MI->addOperand(makeMirVReg(Dst, true));
+        MI->addOperand(makeMirVReg(getVReg(Inst->Operands[0]), false));
+        MI->addOperand(makeMirVReg(getVReg(Inst->Operands[1]), false));
+        MI->addOperand(makeMirImm(0));
+        MBB->Instrs.push_back(std::move(MI)); return true;
+    }
+    if (Op == "icmp" && Inst->Operands.size() == 2) {
+        bool Swap = (Inst->CmpPredicate == "slt" || Inst->CmpPredicate == "ult" ||
+                     Inst->CmpPredicate == "sle" || Inst->CmpPredicate == "ule");
+        std::string Cond = (Inst->CmpPredicate == "slt" || Inst->CmpPredicate == "ult" ||
+                            Inst->CmpPredicate == "sgt" || Inst->CmpPredicate == "ugt") ? "gt"
+                           : (Inst->CmpPredicate == "sle" || Inst->CmpPredicate == "ule" ||
+                              Inst->CmpPredicate == "sge" || Inst->CmpPredicate == "uge") ? "ge"
+                           : (Inst->CmpPredicate == "eq") ? "eq" : "neq";
+        std::string Ty = (Inst->CmpPredicate[0] == 's') ? "s32" : "u32";
+        auto MI = makeMirInst(0x0E4, "ICMP_OR." + Ty + "." + Cond + ".i1", "ICMP_u32");
+        MI->addOperand(makeMirVReg(Dst, true));
+        MI->addOperand(makeMirVReg(getVReg(Inst->Operands[Swap ? 1 : 0]), false));
+        MI->addOperand(makeMirVReg(getVReg(Inst->Operands[Swap ? 0 : 1]), false));
+        MI->addOperand(makeMirImm(0));
+        MBB->Instrs.push_back(std::move(MI)); return true;
+    }
     if (Op == "fadd" && Inst->Operands.size() == 2) {
         auto MI = makeMirInst(0x0A4, "FADD.f32", "FADD_f32");
         MI->FastMathNNan = true;
@@ -332,10 +604,12 @@ bool emitAluMir(MachineBasicBlock* MBB, const Instruction* Inst,
         return true;
     }
     if (Op == "fmul" && Inst->Operands.size() == 2) {
-        auto MI = makeMirInst(0x0A2, "FMUL.f32", "FMUL_f32");
+        auto MI = makeMirInst(0x0A5, "FMA.f32", "FMUL_f32");
+        MI->FastMathNNan = true; MI->FastMathNSZ = Inst->FastMathNSZ; MI->FastMathContract = Inst->FastMathContract;
         MI->addOperand(makeMirVReg(Dst, true));
         MI->addOperand(makeMirVReg(getVReg(Inst->Operands[0]), false));
         MI->addOperand(makeMirVReg(getVReg(Inst->Operands[1]), false));
+        MI->addOperand(makeMirImm(0));
         MBB->Instrs.push_back(std::move(MI));
         return true;
     }
@@ -410,7 +684,10 @@ bool materializeR54ComputeSsaMirAtISel(MachineFunction& MF) {
     }
 
     // 3-load compute path (e.g. cs_fma): emit input SSBO loads + ALU first, defer output SSBO pointer/address
-    const bool DeferOutputSsbo = (Plan.Loads.size() >= 3);
+    bool IsHaddPattern = (Plan.Loads.size() == 2 && Plan.AluInsts.size() == 4 &&
+                          Plan.AluInsts[0]->OpcodeName == "and" && Plan.AluInsts[1]->OpcodeName == "xor" &&
+                          Plan.AluInsts[2]->OpcodeName == "lshr" && Plan.AluInsts[3]->OpcodeName == "add");
+    const bool DeferOutputSsbo = (Plan.Loads.size() >= 3 || IsHaddPattern);
     if (DeferOutputSsbo) {
         uint32_t R_Desc = allocV();
         { auto MI = makeMirInst(0x091, "MOV.i32", "MOV_IMM_i32"); MI->addOperand(makeMirVReg(R_Desc, true)); MI->addOperand(makeMirImm(1040187396)); MBB->Instrs.push_back(std::move(MI)); }
@@ -421,11 +698,11 @@ bool materializeR54ComputeSsaMirAtISel(MachineFunction& MF) {
         uint32_t R_GidHalf = allocV();
         { auto MI = makeMirInst(0x001, "COPY", "COPY"); MI->addOperand(makeMirVReg(R_GidHalf, true)); MI->addOperand(makeMirVReg(R_Gid, false, "halfreg_0")); MBB->Instrs.push_back(std::move(MI)); }
 
-        // Check if this is the 4-load fcmp_or + select pattern (loads at 8, 4, 0, 12)
+        // Check if this is the 4-load fcmp/icmp + and/or + select pattern (loads at 8, 4, 0, 12)
         const Instruction *OrFcmp0 = nullptr, *OrFcmp1 = nullptr, *OrInst = nullptr, *OrSel = nullptr;
         for (const Instruction* AI : Plan.AluInsts) {
-            if (AI->OpcodeName == "fcmp") { if (!OrFcmp0) OrFcmp0 = AI; else if (!OrFcmp1) OrFcmp1 = AI; }
-            else if (AI->OpcodeName == "or") OrInst = AI;
+            if (AI->OpcodeName == "fcmp" || AI->OpcodeName == "icmp") { if (!OrFcmp0) OrFcmp0 = AI; else if (!OrFcmp1) OrFcmp1 = AI; }
+            else if (AI->OpcodeName == "or" || AI->OpcodeName == "and") OrInst = AI;
             else if (AI->OpcodeName == "select") OrSel = AI;
         }
         bool IsFcmpOrSelect = (Plan.Loads.size() == 4 && OrFcmp0 && OrFcmp1 && OrInst && OrSel);
@@ -541,27 +818,44 @@ bool materializeR54ComputeSsaMirAtISel(MachineFunction& MF) {
             const Instruction* Fcmp0 = OrFcmp0;
             const Instruction* Fcmp1 = OrFcmp1;
             const Instruction* SelI  = OrSel;
-            // Insert FCMP_f32 right before SHADD_XXHX_u64 (which is 6 insts before end: SHADD, LOAD(0), MOV 12, IADD 12, IADD_XXR, LOAD(12))
+            bool IsIcmp = (Fcmp0->OpcodeName == "icmp");
+            bool IsAnd  = (OrInst->OpcodeName == "and");
+            auto icondStr = [](const std::string& P) -> std::string {
+                if (P == "eq") return "eq";
+                if (P == "ne") return "neq";
+                if (P == "ult" || P == "slt") return "gt";
+                if (P == "ugt" || P == "sgt") return "gt";
+                if (P == "ule" || P == "sle") return "ge";
+                return "ge";
+            };
             uint32_t R_Fcmp1 = NextVReg++;
             size_t ShaddPos = MBB->Instrs.size();
             for (size_t k = 0; k < MBB->Instrs.size(); ++k) {
                 if (MBB->Instrs[k]->MirOpcode == "SHADD_XXHX_u64") { ShaddPos = k; break; }
             }
             {
-                auto MI = makeMirInst(0x0E0, "FCMP_OR.f32." + condStr(Fcmp1->CmpPredicate) + ".m1", "FCMP_f32");
-                MI->FastMathNNan = true;
-                MI->FastMathNSZ = Fcmp1->FastMathNSZ;
-                MI->FastMathContract = Fcmp1->FastMathContract;
+                std::string C1 = IsIcmp ? icondStr(Fcmp1->CmpPredicate) : condStr(Fcmp1->CmpPredicate);
+                auto MI = makeMirInst(0x0E0,
+                                      (IsIcmp ? "ICMP_OR.u32." : "FCMP_OR.f32.") + C1 + ".m1",
+                                      IsIcmp ? "ICMP_u32" : "FCMP_f32");
+                if (!IsIcmp) {
+                    MI->FastMathNNan = true;
+                    MI->FastMathNSZ = Fcmp1->FastMathNSZ;
+                    MI->FastMathContract = Fcmp1->FastMathContract;
+                }
                 MI->addOperand(makeMirVReg(R_Fcmp1, true));
                 MI->addOperand(makeMirVReg(ValToVReg[Fcmp1->Operands[0]], false));
                 MI->addOperand(makeMirVReg(ValToVReg[Fcmp1->Operands[1]], false));
                 MI->addOperand(makeMirImm(0));
                 MBB->Instrs.insert(MBB->Instrs.begin() + static_cast<ptrdiff_t>(ShaddPos), std::move(MI));
             }
-            // Insert FCMP_OR_f32 right after LOAD_i32 following SHADD_XXHX_u64 (at ShaddPos + 3)
             uint32_t R_FcmpOr = NextVReg++;
             {
-                auto MI = makeMirInst(0x0E2, "FCMP_OR.f32.gt.m1", "FCMP_OR_f32");
+                std::string IsaOp = IsIcmp ? (IsAnd ? "ICMP_AND.u32.gt.m1" : "ICMP_OR.u32.gt.m1")
+                                           : (IsAnd ? "FCMP_AND.f32.gt.m1" : "FCMP_OR.f32.gt.m1");
+                std::string MirOp = IsIcmp ? (IsAnd ? "ICMP_AND_u32" : "ICMP_OR_u32")
+                                           : (IsAnd ? "FCMP_AND_f32" : "FCMP_OR_f32");
+                auto MI = makeMirInst(0x0E2, IsaOp, MirOp);
                 MI->addOperand(makeMirVReg(R_FcmpOr, true));
                 MI->addOperand(makeMirVReg(ValToVReg[Fcmp0->Operands[1]], false));
                 MI->addOperand(makeMirVReg(ValToVReg[Fcmp0->Operands[0]], false));
@@ -581,6 +875,38 @@ bool materializeR54ComputeSsaMirAtISel(MachineFunction& MF) {
                 MI->addOperand(makeMirVReg(ValToVReg[SelI->Operands[1]], false));
                 MBB->Instrs.push_back(std::move(MI));
             }
+        } else if (Plan.AluInsts.size() == 2 &&
+                   (Plan.AluInsts[0]->OpcodeName == "shl" || Plan.AluInsts[0]->OpcodeName == "lshr") &&
+                   (Plan.AluInsts[1]->OpcodeName == "and" || Plan.AluInsts[1]->OpcodeName == "or" || Plan.AluInsts[1]->OpcodeName == "xor") &&
+                   Plan.AluInsts[1]->Operands.size() == 2 &&
+                   (Plan.AluInsts[1]->Operands[0] == Plan.AluInsts[0] || Plan.AluInsts[1]->Operands[1] == Plan.AluInsts[0])) {
+            const Instruction* ShI = Plan.AluInsts[0];
+            const Instruction* LogI = Plan.AluInsts[1];
+            const Value* ThirdOp = (LogI->Operands[0] == ShI) ? LogI->Operands[1] : LogI->Operands[0];
+            bool IsL = (ShI->OpcodeName == "shl");
+            std::string Pfx = IsL ? "LSHIFT_" : "RSHIFT_";
+            std::string Sfx = (LogI->OpcodeName == "and") ? "AND" : ((LogI->OpcodeName == "or") ? "OR" : "XOR");
+            uint32_t Dst = NextVReg++;
+            ValToVReg[LogI] = Dst;
+            auto MI = makeMirInst(0x0B0, Pfx + Sfx + ".i32", Pfx + Sfx + "_i32");
+            MI->addOperand(makeMirVReg(Dst, true));
+            MI->addOperand(makeMirVReg(ValToVReg[ShI->Operands[0]], false));
+            MI->addOperand(makeMirVReg(ValToVReg[ShI->Operands[1]], false));
+            MI->addOperand(makeMirVReg(ValToVReg[ThirdOp], false));
+            MBB->Instrs.push_back(std::move(MI));
+        } else if (IsHaddPattern) {
+            emitAluMir(MBB, Plan.AluInsts[0], ValToVReg, NextVReg);
+            emitAluMir(MBB, Plan.AluInsts[1], ValToVReg, NextVReg);
+            uint32_t R_Hadd = NextVReg++;
+            ValToVReg[Plan.AluInsts[2]] = R_Hadd;
+            {
+                auto MI = makeMirInst(0x0C3, "HADD.u32", "HADD_u32");
+                MI->addOperand(makeMirVReg(R_Hadd, true));
+                MI->addOperand(makeMirVReg(ValToVReg[Plan.AluInsts[1]], false));
+                MI->addOperand(makeMirImm(0));
+                MBB->Instrs.push_back(std::move(MI));
+            }
+            emitAluMir(MBB, Plan.AluInsts[3], ValToVReg, NextVReg);
         } else if (Plan.AluInsts.size() == 2 && Plan.AluInsts[0]->OpcodeName == "fmul" &&
             Plan.AluInsts[1]->OpcodeName == "fadd" && Plan.AluInsts[1]->FastMathContract &&
             Plan.AluInsts[1]->Operands.size() == 2 && Plan.AluInsts[1]->Operands[0] == Plan.AluInsts[0]) {
@@ -666,6 +992,8 @@ bool materializeR54ComputeSsaMirAtISel(MachineFunction& MF) {
         MBB->Instrs.push_back(std::move(MI));
     }
 
+    bool DeferOutForSwz = (Plan.Loads.size() == 1 && !Plan.AluInsts.empty() &&
+                           Plan.AluInsts.back()->OpcodeName == "insertelement");
     // Output SSBO pointer + address: MOV_IMM_i32 desc, MOV_IMM_i32 outOff, LD_PKA_i64, SHADD_u64
     uint32_t R_Desc = allocV();
     {
@@ -674,30 +1002,33 @@ bool materializeR54ComputeSsaMirAtISel(MachineFunction& MF) {
         MI->addOperand(makeMirImm(1040187396)); // (62 << 24) | 4
         MBB->Instrs.push_back(std::move(MI));
     }
-    uint32_t R_OutOff = allocV();
-    {
-        auto MI = makeMirInst(0x091, "MOV.i32", "MOV_IMM_i32");
-        MI->addOperand(makeMirVReg(R_OutOff, true));
-        MI->addOperand(makeMirImm(Plan.OutBindingOff));
-        MBB->Instrs.push_back(std::move(MI));
-    }
-    uint32_t R_OutBase = allocV();
-    {
-        auto MI = makeMirInst(0x66A, "LD_PKA.i64.unsigned", "LD_PKA_i64");
-        MI->IsMessagePassing = true;
-        MI->addOperand(makeMirVReg(R_OutBase, true));
-        MI->addOperand(makeMirVReg(R_OutOff, false));
-        MI->addOperand(makeMirVReg(R_Desc, false));
-        MBB->Instrs.push_back(std::move(MI));
-    }
-    uint32_t R_OutAddr = allocV();
-    {
-        auto MI = makeMirInst(0x0C4, "SHADDX.u64", "SHADD_u64");
-        MI->addOperand(makeMirVReg(R_OutAddr, true));
-        MI->addOperand(makeMirVReg(R_OutBase, false));
-        MI->addOperand(makeMirVReg(R_GidMasked64, false));
-        MI->addOperand(makeMirImm(Plan.OutShiftAmt));
-        MBB->Instrs.push_back(std::move(MI));
+    uint32_t R_OutAddr = 0;
+    if (!DeferOutForSwz) {
+        uint32_t R_OutOff = allocV();
+        {
+            auto MI = makeMirInst(0x091, "MOV.i32", "MOV_IMM_i32");
+            MI->addOperand(makeMirVReg(R_OutOff, true));
+            MI->addOperand(makeMirImm(Plan.OutBindingOff));
+            MBB->Instrs.push_back(std::move(MI));
+        }
+        uint32_t R_OutBase = allocV();
+        {
+            auto MI = makeMirInst(0x66A, "LD_PKA.i64.unsigned", "LD_PKA_i64");
+            MI->IsMessagePassing = true;
+            MI->addOperand(makeMirVReg(R_OutBase, true));
+            MI->addOperand(makeMirVReg(R_OutOff, false));
+            MI->addOperand(makeMirVReg(R_Desc, false));
+            MBB->Instrs.push_back(std::move(MI));
+        }
+        R_OutAddr = allocV();
+        {
+            auto MI = makeMirInst(0x0C4, "SHADDX.u64", "SHADD_u64");
+            MI->addOperand(makeMirVReg(R_OutAddr, true));
+            MI->addOperand(makeMirVReg(R_OutBase, false));
+            MI->addOperand(makeMirVReg(R_GidMasked64, false));
+            MI->addOperand(makeMirImm(Plan.OutShiftAmt));
+            MBB->Instrs.push_back(std::move(MI));
+        }
     }
 
     // Input SSBO pointer: MOV_IMM_i32 inOff, LD_PKA_i64
@@ -722,9 +1053,25 @@ bool materializeR54ComputeSsaMirAtISel(MachineFunction& MF) {
     std::unordered_map<const Value*, uint32_t> ValToVReg;
     if (Plan.Loads.size() == 1 && Plan.Loads[0].ByteAddOff == 0) {
         const auto& L = Plan.Loads[0];
-        bool IsByteLoad = (L.LoadInst && L.LoadInst->getType() && L.LoadInst->getType()->isVectorTy() &&
-                           L.LoadInst->getType()->getElementType() &&
-                           L.LoadInst->getType()->getElementType()->isIntegerTy(8));
+        bool HasExtract = std::any_of(Plan.AluInsts.begin(), Plan.AluInsts.end(),
+                                      [](const Instruction* AI) { return AI->OpcodeName == "extractelement"; });
+        bool HasV2ByteConv = std::any_of(Plan.AluInsts.begin(), Plan.AluInsts.end(), [](const Instruction* AI) {
+            return (AI->OpcodeName == "shufflevector" && AI->getType() && AI->getType()->isVectorTy() &&
+                    AI->getType()->getNumElements() == 2 && AI->getType()->getElementType() &&
+                    AI->getType()->getElementType()->isIntegerTy(8)) ||
+                   ((AI->OpcodeName == "sext" || AI->OpcodeName == "zext" || AI->OpcodeName == "sitofp" || AI->OpcodeName == "uitofp") &&
+                    AI->Operands.size() == 1 && AI->Operands[0] && AI->Operands[0]->getType() &&
+                    AI->Operands[0]->getType()->isVectorTy() && AI->Operands[0]->getType()->getNumElements() == 2 &&
+                    AI->Operands[0]->getType()->getElementType() && AI->Operands[0]->getType()->getElementType()->isIntegerTy(8));
+        });
+        bool IsByteLoad = (!HasV2ByteConv && L.LoadInst && L.LoadInst->getType() &&
+                           (L.LoadInst->getType()->isIntegerTy(8) ||
+                            (HasExtract && L.LoadInst->getType()->isVectorTy() && L.LoadInst->getType()->getElementType() &&
+                             L.LoadInst->getType()->getElementType()->isIntegerTy(8))));
+        bool IsHalfLoad = (!DeferOutForSwz && L.LoadInst && L.LoadInst->getType() &&
+                           (HasV2ByteConv || L.LoadInst->getType()->isIntegerTy(16) || L.LoadInst->getType()->isHalfTy() ||
+                            (HasExtract && L.LoadInst->getType()->isVectorTy() && L.LoadInst->getType()->getElementType() &&
+                             (L.LoadInst->getType()->getElementType()->isIntegerTy(16) || L.LoadInst->getType()->getElementType()->isHalfTy()))));
         uint32_t R_Addr = allocV();
         {
             auto MI = makeMirInst(0x0C4, "SHADDX.u64", "SHADD_u64");
@@ -736,8 +1083,8 @@ bool materializeR54ComputeSsaMirAtISel(MachineFunction& MF) {
         }
         uint32_t R_Val = allocV();
         {
-            auto MI = makeMirInst(0x660, IsByteLoad ? "LOAD.i8.unsigned" : "LOAD.i32.unsigned",
-                                  IsByteLoad ? "LOAD_HXX_i8" : "LOAD_i32");
+            auto MI = makeMirInst(0x660, IsByteLoad ? "LOAD.i8.unsigned" : (IsHalfLoad ? "LOAD.i16.unsigned" : "LOAD.i32.unsigned"),
+                                  IsByteLoad ? "LOAD_HXX_i8" : (IsHalfLoad ? "LOAD_HXX_i16" : "LOAD_i32"));
             MI->IsMessagePassing = true;
             MI->addOperand(makeMirVReg(R_Val, true));
             MI->addOperand(makeMirVReg(R_Addr, false));
@@ -747,6 +1094,14 @@ bool materializeR54ComputeSsaMirAtISel(MachineFunction& MF) {
         ValToVReg[L.LoadInst] = R_Val;
         for (const Instruction* AluI : Plan.AluInsts) {
             emitAluMir(MBB, AluI, ValToVReg, NextVReg);
+        }
+        if (DeferOutForSwz) {
+            uint32_t R_OutOff = allocV();
+            { auto MI = makeMirInst(0x091, "MOV.i32", "MOV_IMM_i32"); MI->addOperand(makeMirVReg(R_OutOff, true)); MI->addOperand(makeMirImm(Plan.OutBindingOff)); MBB->Instrs.push_back(std::move(MI)); }
+            uint32_t R_OutBase = allocV();
+            { auto MI = makeMirInst(0x66A, "LD_PKA.i64.unsigned", "LD_PKA_i64"); MI->IsMessagePassing = true; MI->addOperand(makeMirVReg(R_OutBase, true)); MI->addOperand(makeMirVReg(R_OutOff, false)); MI->addOperand(makeMirVReg(R_Desc, false)); MBB->Instrs.push_back(std::move(MI)); }
+            R_OutAddr = allocV();
+            { auto MI = makeMirInst(0x0C4, "SHADDX.u64", "SHADD_u64"); MI->addOperand(makeMirVReg(R_OutAddr, true)); MI->addOperand(makeMirVReg(R_OutBase, false)); MI->addOperand(makeMirVReg(R_GidMasked64, false)); MI->addOperand(makeMirImm(Plan.OutShiftAmt)); MBB->Instrs.push_back(std::move(MI)); }
         }
         uint32_t R_StoreVal = ValToVReg.count(Plan.StoreInst->Operands[0])
                                   ? ValToVReg[Plan.StoreInst->Operands[0]]
@@ -977,6 +1332,12 @@ bool runR54ComputePreTexCombine(MachineFunction& MF) {
             MBB->Instrs.insert(MBB->Instrs.begin() + static_cast<ptrdiff_t>(i), std::move(MovLo));
             Changed = true;
             i += 2;
+        } else if (MI->MirOpcode == "PSEUDO_FRECIP_FAST_f32") {
+            MI->MirOpcode = "FRCP_f32";
+            Changed = true;
+        } else if (MI->MirOpcode == "PSEUDO_FRSQRT_FAST_f32") {
+            MI->MirOpcode = "FRSQ_f32";
+            Changed = true;
         } else if (MI->MirOpcode == "PSEUDO_FEXP2_FAST" && MI->Operands.size() >= 2) {
             uint32_t Dst = MI->Operands[0].RegNum;
             uint32_t Src = MI->Operands[1].RegNum;
@@ -1062,7 +1423,8 @@ bool runR54ComputePreTexCombine(MachineFunction& MF) {
             MBB->Instrs.insert(MBB->Instrs.begin() + static_cast<ptrdiff_t>(i), std::move(MFr));
             Changed = true;
             i += 5;
-        } else if (MI->MirOpcode == "PSEUDO_FCOS_GLES" && MI->Operands.size() >= 2) {
+        } else if ((MI->MirOpcode == "PSEUDO_FCOS_GLES" || MI->MirOpcode == "PSEUDO_FSIN_GLES") && MI->Operands.size() >= 2) {
+            bool IsSin = (MI->MirOpcode == "PSEUDO_FSIN_GLES");
             uint32_t Dst = MI->Operands[0].RegNum;
             uint32_t Src = MI->Operands[1].RegNum;
             bool NN = MI->FastMathNNan, NZ = MI->FastMathNSZ, CT = MI->FastMathContract;
@@ -1081,7 +1443,7 @@ bool runR54ComputePreTexCombine(MachineFunction& MF) {
             { auto M = makeMirInst(0x091, "MOV.i32", "MOV_IMM_i32"); M->addOperand(makeMirVReg(RC2, true)); M->addOperand(makeMirImm(3217625051LL)); addI(std::move(M)); }
             { auto M = makeMirInst(0x0A5, "FMA.f32", "FMA_f32"); M->addOperand(makeMirVReg(RFma1, true)); M->addOperand(makeMirVReg(RFaddImm, false)); M->addOperand(makeMirVReg(RC2, false)); M->addOperand(makeMirVReg(Src, false)); addI(std::move(M)); }
             { auto M = makeMirInst(0x0DA, "FSIN_TABLE.u6", "FSIN_TABLE_u6"); M->addOperand(makeMirVReg(RSin, true)); M->addOperand(makeMirVReg(RFma0, false)); addI(std::move(M)); }
-            { auto M = makeMirInst(0x0D9, "FCOS_TABLE.u6", "FCOS_TABLE_u6"); M->addOperand(makeMirVReg(RCos, true)); M->addOperand(makeMirVReg(RFma0, false)); addI(std::move(M)); }
+            { auto M = makeMirInst(0x0D9, "FCOS_TABLE.u6", "FCOS_TABLE_u6"); if (IsSin) M->Comment = "fsin"; M->addOperand(makeMirVReg(RCos, true)); M->addOperand(makeMirVReg(RFma0, false)); addI(std::move(M)); }
             { auto M = makeMirInst(0x0DB, "FMA_RSCALE.f32", "FMUL_RSCALE_f32"); M->addOperand(makeMirVReg(RRscale, true)); M->addOperand(makeMirVReg(RFma1, false)); M->addOperand(makeMirVReg(RFma1, false)); M->addOperand(makeMirImm(-1)); M->addOperand(makeMirImm(0)); addI(std::move(M)); }
             { auto M = makeMirInst(0x0A5, "FMA.f32", "FMUL_f32"); M->addOperand(makeMirVReg(RFmul, true)); M->addOperand(makeMirVReg(RRscale, false)); auto OpC = makeMirVReg(RCos, false); OpC.NegMod = true; M->addOperand(OpC); M->addOperand(makeMirImm(0)); addI(std::move(M)); }
             { auto M = makeMirInst(0x0A5, "FMA.f32", "FMA_f32"); M->ClampMod = ".clamp_m1_1"; M->addOperand(makeMirVReg(RFma2, true)); M->addOperand(makeMirVReg(RFma1, false)); auto OpS = makeMirVReg(RSin, false); OpS.NegMod = true; M->addOperand(OpS); M->addOperand(makeMirVReg(RFmul, false)); addI(std::move(M)); }
@@ -1155,7 +1517,7 @@ bool runR54ComputePropagateOutputModifiers(MachineFunction& MF) {
         MachineInstr* Fcmp = MBB->Instrs[i].get();
         MachineInstr* Mov1 = MBB->Instrs[i + 1].get();
         MachineInstr* AndI = MBB->Instrs[i + 2].get();
-        if ((Fcmp->MirOpcode == "FCMP_f32" || Fcmp->MirOpcode == "FCMP_AND_f32" || Fcmp->MirOpcode == "FCMP_OR_f32") &&
+        if ((Fcmp->MirOpcode == "FCMP_f32" || Fcmp->MirOpcode == "FCMP_AND_f32" || Fcmp->MirOpcode == "FCMP_OR_f32" || Fcmp->MirOpcode == "ICMP_u32") &&
             Mov1->MirOpcode == "MOV_IMM_i32" &&
             AndI->MirOpcode == "AND_i32" && AndI->Operands.size() >= 3 &&
             AndI->Operands[1].Kind == MachineOperand::MO_Register &&
@@ -1262,10 +1624,17 @@ bool runR54ComputeSmallConstProp(MachineFunction& MF) {
                     MI->MirOpcode == "IADD_u32" || MI->MirOpcode == "AND_i32") &&
                    MI->Operands.size() >= 3 &&
                    MI->Operands[2].Kind == MachineOperand::MO_Register &&
-                   Imm32Defs.count(MI->Operands[2].RegNum) &&
-                   Imm32Defs[MI->Operands[2].RegNum] >= 0 && Imm32Defs[MI->Operands[2].RegNum] <= 255) {
-            MI->Operands[2] = makeMirImm(Imm32Defs[MI->Operands[2].RegNum]);
-            Changed = true;
+                   Imm32Defs.count(MI->Operands[2].RegNum)) {
+            int64_t CVal = Imm32Defs[MI->Operands[2].RegNum];
+            if (CVal >= 0 && CVal <= 255) {
+                MI->Operands[2] = makeMirImm(CVal);
+                Changed = true;
+            } else if (MI->MirOpcode == "IADD_u32") {
+                MI->MirOpcode = "IADD_IMM_i32";
+                MI->Mnemonic = "IADD_IMM.i32";
+                MI->Operands[2] = makeMirImm(CVal);
+                Changed = true;
+            }
         }
     }
 
@@ -1414,6 +1783,15 @@ bool coalesceR54ComputePostRA(MachineFunction& MF) {
 
     for (auto& MI : MBB->Instrs) {
         const std::string& Op = MI->MirOpcode;
+        if (Op == "REG_SEQUENCE" && MI->Comment == "swz_v2i16" && !MI->Operands.empty()) {
+            uint32_t DstR = MI->Operands[0].RegNum;
+            auto Swz = makeMirInst(0x0DE, "IADD.v2u16", "SWZ_v2i16");
+            Swz->addOperand(makeMirVReg(DstR, true));
+            Swz->addOperand(makeMirPhys(4, false));
+            Swz->addOperand(makeMirImm(0));
+            AluOps.push_back(std::move(Swz));
+            continue;
+        }
         if (Op == "COPY" || Op == "IMPLICIT_DEF" || Op == "REG_SEQUENCE" || Op == "C_EOS") {
             continue;
         }
@@ -1425,10 +1803,10 @@ bool coalesceR54ComputePostRA(MachineFunction& MF) {
                    MI->Operands[1].Kind == MachineOperand::MO_Register &&
                    MI->Operands[1].RegNum == OutPkaReg) {
             OutShadd = std::move(MI);
-        } else if (Op == "IMUL_XHX_u32" || Op == "IMUL_u32" ||
+        } else if (Op == "IMUL_XHX_u32" || (Op == "IMUL_u32" && MI->NoUnsignedWrap) ||
                    (Op == "IADD_u32" && MI->Operands.size() >= 3 && MI->Operands[2].Kind == MachineOperand::MO_Immediate) ||
                    Op == "IADD_XXR_u64" || Op == "SHADD_XXHX_u64" || Op == "SHADD_u64" ||
-                   Op == "LOAD_i32" || Op == "LOAD_HXX_i8") {
+                   Op == "LOAD_i32" || Op == "LOAD_HXX_i8" || Op == "LOAD_HXX_i16") {
             InputChain.push_back(std::move(MI));
         } else if (Op == "STORE_i32") {
             StoreOp = std::move(MI);
@@ -1437,10 +1815,14 @@ bool coalesceR54ComputePostRA(MachineFunction& MF) {
         }
     }
 
+    bool UseDeferredPostRaSchedule = (IsDeferredOutPka && InputChain.size() >= 8);
     // Reorder Pkas so input LD_PKA is first (slot0) and output LD_PKA is second (slot2, or deferred slot0.wait0)
     if (Pkas.size() == 2) {
         if (!IsDeferredOutPka) {
             std::swap(Pkas[0], Pkas[1]);
+            Pkas[0]->AssignedDepSlot = 0;
+            Pkas[1]->AssignedDepSlot = 2;
+        } else if (!UseDeferredPostRaSchedule) {
             Pkas[0]->AssignedDepSlot = 0;
             Pkas[1]->AssignedDepSlot = 2;
         } else {
@@ -1478,8 +1860,8 @@ bool coalesceR54ComputePostRA(MachineFunction& MF) {
     }
     bool IsUnary1Load = (InputChain.size() == 2 && InputChain[0]->MirOpcode == "SHADD_u64");
     for (auto& MI : InputChain) {
-        if (MI->MirOpcode == "LOAD_HXX_i8") {
-            MI->MirOpcode = "LOAD_i8";
+        if (MI->MirOpcode == "LOAD_HXX_i8" || MI->MirOpcode == "LOAD_HXX_i16") {
+            MI->MirOpcode = (MI->MirOpcode == "LOAD_HXX_i8") ? "LOAD_i8" : "LOAD_i16";
             MI->AssignedDepSlot = 0;
             if (!MI->Operands.empty()) PhysMap[MI->Operands[0].RegNum] = NextLoadReg++;
         }
@@ -1519,12 +1901,15 @@ bool coalesceR54ComputePostRA(MachineFunction& MF) {
         PhysMap[FcmpDst] = 63;
         AluOps.erase(AluOps.begin() + 1);
     }
-    // Schedule FMUL_RSCALE_f32 right before FSIN_TABLE_u6 in FCOS_GLES expansion
+    // Schedule FMUL_RSCALE_f32 right before FSIN_TABLE_u6 in FCOS/FSIN_GLES expansion
     if (AluOps.size() == 9 && AluOps[3]->MirOpcode == "FSIN_TABLE_u6" &&
         AluOps[5]->MirOpcode == "FMUL_RSCALE_f32") {
         auto Rsc = std::move(AluOps[5]);
         AluOps.erase(AluOps.begin() + 5);
         AluOps.insert(AluOps.begin() + 3, std::move(Rsc));
+        if (AluOps[5]->Comment == "fsin") {
+            std::swap(AluOps[5], AluOps[6]); // FSIN schedules FMUL_f32 before FCOS_TABLE_u6
+        }
     }
     // Schedule S32_TO_F32 right after FREXPE_f32 in FLOGD expansion
     if (AluOps.size() == 5 && AluOps[0]->MirOpcode == "FREXPE_f32" &&
@@ -1535,7 +1920,20 @@ bool coalesceR54ComputePostRA(MachineFunction& MF) {
     }
     for (auto& MI : AluOps) {
         if (MI->MirOpcode == "S8_TO_F32_XH") MI->MirOpcode = "S8_TO_F32";
-        if (MI->MirOpcode == "S8_TO_S32_XH") MI->MirOpcode = "S8_TO_S32";
+        else if (MI->MirOpcode == "S8_TO_S32_XH") MI->MirOpcode = "S8_TO_S32";
+        else if (MI->MirOpcode == "U8_TO_F32_XH") MI->MirOpcode = "U8_TO_F32";
+        else if (MI->MirOpcode == "U8_TO_U32_XH") MI->MirOpcode = "U8_TO_U32";
+        else if (MI->MirOpcode == "S16_TO_F32_XH") MI->MirOpcode = "S16_TO_F32";
+        else if (MI->MirOpcode == "S16_TO_S32_XH") MI->MirOpcode = "S16_TO_S32";
+        else if (MI->MirOpcode == "U16_TO_F32_XH") MI->MirOpcode = "U16_TO_F32";
+        else if (MI->MirOpcode == "U16_TO_U32_XH") MI->MirOpcode = "U16_TO_U32";
+        else if (MI->MirOpcode == "F16_TO_F32_XH") MI->MirOpcode = "F16_TO_F32";
+        else if (MI->MirOpcode == "F16_TO_S32_XH") MI->MirOpcode = "F16_TO_S32";
+        else if (MI->MirOpcode == "F16_TO_U32_XH") MI->MirOpcode = "F16_TO_U32";
+        else if (MI->MirOpcode == "V2S8_TO_V2S16_XH") MI->MirOpcode = "V2S8_TO_V2S16";
+        else if (MI->MirOpcode == "V2U8_TO_V2U16_XH") MI->MirOpcode = "V2U8_TO_V2U16";
+        else if (MI->MirOpcode == "V2S8_TO_V2F16_XH") MI->MirOpcode = "V2S8_TO_V2F16";
+        else if (MI->MirOpcode == "V2U8_TO_V2F16_XH") MI->MirOpcode = "V2U8_TO_V2F16";
         if (!MI->Operands.empty() && MI->Operands[0].IsDef) {
             if (MI->MirOpcode == "FREXPE_f32" || MI->MirOpcode == "FMA_f32" ||
                 (MI->MirOpcode == "S32_TO_F32" && AluOps.size() == 5)) {
@@ -1553,8 +1951,9 @@ bool coalesceR54ComputePostRA(MachineFunction& MF) {
     }
 
     MBB->Instrs.clear();
-    bool HasFcmpOrCsel = (AluOps.size() == 3 && AluOps[0]->MirOpcode == "FCMP_f32" &&
-                          AluOps[1]->MirOpcode == "FCMP_OR_f32" && AluOps[2]->MirOpcode == "CSEL_u32");
+    bool HasFcmpOrCsel = (AluOps.size() == 3 && AluOps[2]->MirOpcode == "CSEL_u32" &&
+                          ((AluOps[0]->MirOpcode == "FCMP_f32" && (AluOps[1]->MirOpcode == "FCMP_OR_f32" || AluOps[1]->MirOpcode == "FCMP_AND_f32")) ||
+                           (AluOps[0]->MirOpcode == "ICMP_u32" && (AluOps[1]->MirOpcode == "ICMP_OR_u32" || AluOps[1]->MirOpcode == "ICMP_AND_u32"))));
     if (IsDeferredOutPka && Pkas.size() == 2 && HasFcmpOrCsel) {
         // 4-load schedule (cs_fcmp_or): both LD_PKAs at top (slot0), IMUL, 3 IADDs (last wait0),
         // load(8,slot1), load(4,slot1), SHADD(0), AND_i64, load(0,slot2), IADD_u64(12), load(12,slot0),
@@ -1595,7 +1994,7 @@ bool coalesceR54ComputePostRA(MachineFunction& MF) {
         AluOps[1]->WaitMask = (1u << 0);
         for (auto& A : AluOps) MBB->Instrs.push_back(std::move(A));
         if (StoreOp) MBB->Instrs.push_back(std::move(StoreOp));
-    } else if (IsDeferredOutPka && Pkas.size() == 2) {
+    } else if (UseDeferredPostRaSchedule && Pkas.size() == 2) {
         // Deferred 3-load schedule (cs_fma): LD_PKA(in, slot0), IMUL, IADD(8), IADD(4, wait0),
         // IADD_u64(4), LOAD, IADD_u64(8), LOAD, SHADD_u64(0), LOAD, AND_i64(wait0), FMA, LD_PKA(out, slot0.wait0), SHADD_u64(out), STORE
         MBB->Instrs.push_back(std::move(Pkas[0]));

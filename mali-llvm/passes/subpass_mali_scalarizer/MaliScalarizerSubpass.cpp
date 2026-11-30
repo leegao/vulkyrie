@@ -398,6 +398,23 @@ public:
 bool shouldScalarizeVectorOp(const Instruction* I) {
     if (!I) return false;
     bool HasVecRes = (I->getType() && I->getType()->isVectorTy());
+    if (I->getType() && I->getType()->isVectorTy() && I->getType()->getElementType()) {
+        Type* ET = I->getType()->getElementType();
+        unsigned NE = I->getType()->getNumElements();
+        bool IsPacked32 = ((NE == 2 && (ET->isIntegerTy(16) || ET->isHalfTy() || ET->isIntegerTy(8))) ||
+                           (NE == 4 && ET->isIntegerTy(8)));
+        if (IsPacked32) {
+            if (I->OpcodeName == "shufflevector") return false;
+            if (I->OpcodeName == "sext" || I->OpcodeName == "zext" ||
+                I->OpcodeName == "sitofp" || I->OpcodeName == "uitofp") return false;
+            if (I->OpcodeName == "call" &&
+                (I->IntrinsicName.find("llvm.bifrost.fptosi.tz.v2i16") == 0 ||
+                 I->IntrinsicName.find("llvm.bifrost.fptoui.tz.v2i16") == 0 ||
+                 I->IntrinsicName.find("llvm.bifrost.sitofp.te.v2f16") == 0 ||
+                 I->IntrinsicName.find("llvm.bifrost.uitofp.te.v2f16") == 0 ||
+                 I->IntrinsicName.find("llvm.abs.v4i8") == 0)) return false;
+        }
+    }
     if (I->OpcodeName == "extractelement" || I->OpcodeName == "insertelement" || I->OpcodeName == "shufflevector") {
         if (I->OpcodeName == "insertelement" && !HasVecRes) {
             return false;

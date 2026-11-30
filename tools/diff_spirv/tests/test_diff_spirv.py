@@ -624,5 +624,40 @@ class BisectTests(unittest.TestCase):
                 )
 
 
+    def test_v17_compute_probes_full_pipeline_zero_ied(self):
+        """Checkpoint v17: representative cross-section of 6 canonical new compute probes at 0.00 IED across all 22 passes."""
+        from pathlib import Path
+        from tools.diff_spirv.runners import discover_compilers
+        from tools.diff_spirv.waterfall import run_waterfall_diff
+
+        repo_root = Path(__file__).resolve().parents[3]
+        paths = discover_compilers(str(repo_root))
+        if not (paths.r54_oracle and paths.mali_llvm):
+            self.skipTest("r54p3 oracle or mali-valhall-opt not built")
+
+        # Covers every new v17 mechanism: packed swizzle, halving add, 4-load icmp+logic+csel,
+        # packed 32-bit SIMD (v4i8, v2f16, v2i16), fsin, ldexp, immediate folding, shifted logic.
+        probes = [
+            "cs_swz.spv",
+            "cs_hadd.spv",
+            "cs_icmp_and.spv",
+            "cs_iabs.spv",
+            "cs_v2f16_to_v2s16.spv",
+            "cs_fsin_table.spv",
+        ]
+        for name in probes:
+            spv = repo_root / "shaders" / "synthesized" / name
+            if not spv.exists():
+                self.skipTest(f"Missing probe {spv}")
+            rep = run_waterfall_diff(paths, str(spv), stage="compute", stop_on_first=False)
+            self.assertGreaterEqual(len(rep.checkpoints), 20, f"{name}: too few checkpoints")
+            for cp in rep.checkpoints:
+                if cp.r54_insts == 0 or cp.vm_insts == 0:
+                    continue
+                self.assertEqual(
+                    cp.ied, 0.0,
+                    f"{name} non-zero IED at {cp.layer}:{cp.pass_name}: {cp.ied}",
+                )
+
 if __name__ == "__main__":
     unittest.main()

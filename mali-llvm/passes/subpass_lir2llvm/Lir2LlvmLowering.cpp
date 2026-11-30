@@ -290,7 +290,7 @@ static void populateLLVMModuleFromLIR(const cmpbe_shader_context* ctx, mali::Mod
                         E0->getOperand(0) && E0->getOperand(0)->getType() &&
                         E0->getOperand(0)->getType()->isVectorTy() &&
                         E0->getOperand(1)->IsConstant && E1->getOperand(1)->IsConstant) {
-                        auto Shuf = std::make_unique<Instruction>("shufflevector", N.name, ResTy);
+                        auto Shuf = std::make_unique<Instruction>("shufflevector", N.name, Type::getVectorTy(E0->getOperand(0)->getType()->getElementType(), 2));
                         Shuf->addOperand(E0->getOperand(0));
                         Shuf->addOperand(F->getOrCreateUndef(E0->getOperand(0)->getType()));
                         Shuf->ShuffleMask = {
@@ -658,7 +658,7 @@ static void populateLLVMModuleFromLIR(const cmpbe_shader_context* ctx, mali::Mod
                     if (auto* BcInst = dynamic_cast<Instruction*>(StoreVal)) {
                         if (BcInst->OpcodeName == "bitcast" && BcInst->Operands.size() == 1 &&
                             BcInst->Operands[0] && BcInst->Operands[0]->getType() &&
-                            BcInst->Operands[0]->getType()->isFloatTy() &&
+                            (BcInst->Operands[0]->getType()->isFloatTy() || BcInst->Operands[0]->getType()->isVectorTy()) &&
                             BcInst->getType() && BcInst->getType()->isIntegerTy(32) &&
                             BcInst->use_empty()) {
                             StoreVal = BcInst->Operands[0];
@@ -747,6 +747,7 @@ static void populateLLVMModuleFromLIR(const cmpbe_shader_context* ctx, mali::Mod
                         auto I = std::make_unique<Instruction>("call", N.name, ResTy);
                         I->IntrinsicName = "llvm.bifrost.recip.fast.f32";
                         I->FastMathNSZ = true;
+                    if (IsR54Compute) I->FastMathContract = true;
                         I->FastMathMaliNNan = true;
                         if (N.relaxed_precision) I->setMetadataTag("mali.relaxed_precision", "half");
                         I->addOperand(getValOrDefault(N.args[1], ResTy));
@@ -852,24 +853,24 @@ static void populateLLVMModuleFromLIR(const cmpbe_shader_context* ctx, mali::Mod
                     NodeToVal[N.id] = BB->appendInst(std::move(I));
                     break;
                 }
-                const char* Intr = "llvm.mali.fabs.f32";
+                const char* Intr = (IsR54Compute && ResTy && ResTy->isFloatTy()) ? "llvm.fabs.f32" : "llvm.mali.fabs.f32";
                 if (N.op == cmpbe_op::FNEG)   Intr = "llvm.mali.fneg.f32";
                 else if (N.op == cmpbe_op::FFLOOR) Intr = "llvm.floor.f32";
                 else if (N.op == cmpbe_op::FCEIL)  Intr = "llvm.ceil.f32";
                 else if (N.op == cmpbe_op::FFRACT) Intr = "llvm.mali.ffract.f32";
                 else if (N.op == cmpbe_op::FSQRT)  Intr = "llvm.sqrt.f32";
-                else if (N.op == cmpbe_op::FRSQ)   Intr = "llvm.mali.frsq.f32";
+                else if (N.op == cmpbe_op::FRSQ)   Intr = (IsR54Compute && ResTy && ResTy->isFloatTy()) ? "llvm.bifrost.rsqrt.fast.f32" : "llvm.mali.frsq.f32";
                 else if (N.op == cmpbe_op::FEXP2)  Intr = (IsR54Compute && ResTy && ResTy->isFloatTy())
                                                                ? "llvm.bifrost.exp2.fast.f32" : "llvm.exp2.f32";
                 else if (N.op == cmpbe_op::FLOG2)  Intr = (!ctx->reference_r55p0 && ResTy && ResTy->isFloatTy())
                                                                ? "llvm.bifrost.log2.fast.f32" : "llvm.log2.f32";
-                else if (N.op == cmpbe_op::FSIN)   Intr = "llvm.sin.f32";
+                else if (N.op == cmpbe_op::FSIN)   Intr = (IsR54Compute && ResTy && ResTy->isFloatTy()) ? "llvm.bifrost.sin.gles.f32" : "llvm.sin.f32";
                 else if (N.op == cmpbe_op::FCOS)   Intr = (IsR54Compute && ResTy && ResTy->isFloatTy())
                                                                ? "llvm.bifrost.cos.gles.f32" : "llvm.cos.f32";
                 auto I = std::make_unique<Instruction>("call", N.name, ResTy);
                 I->IntrinsicName = Intr;
                 if (((N.op == cmpbe_op::FLOG2 && !ctx->reference_r55p0) ||
-                     ((N.op == cmpbe_op::FEXP2 || N.op == cmpbe_op::FCOS) && IsR54Compute)) &&
+                     ((N.op == cmpbe_op::FEXP2 || N.op == cmpbe_op::FCOS || N.op == cmpbe_op::FSIN || N.op == cmpbe_op::FRSQ || N.op == cmpbe_op::FFLOOR || N.op == cmpbe_op::FABS) && IsR54Compute)) &&
                     ResTy && ResTy->isFloatTy()) {
                     I->FastMathNSZ = true;
                     I->FastMathContract = !N.no_contraction;
@@ -919,26 +920,89 @@ static void populateLLVMModuleFromLIR(const cmpbe_shader_context* ctx, mali::Mod
                 else if (N.op == cmpbe_op::SBFE)           Intr = "llvm.mali.sbfe.i32";
                 else if (N.op == cmpbe_op::BITREV)         Intr = "llvm.bitreverse.i32";
                 else if (N.op == cmpbe_op::BITCOUNT)       Intr = "llvm.ctpop.i32";
-                else if (N.op == cmpbe_op::FIND_UMSB)      Intr = "llvm.mali.findumsb.i32";
+                else if (N.op == cmpbe_op::FIND_UMSB) {
+                    if (IsR54Compute && !N.args.empty()) {
+                        auto Clz = std::make_unique<Instruction>("call", N.name + ".ctlz", ResTy);
+                        Clz->IntrinsicName = "llvm.ctlz.i32";
+                        Clz->addOperand(getValOrDefault(N.args[0], ResTy));
+                        Clz->addOperand(F->getOrCreateConstInt(0, &Ctx.Int1Ty));
+                        Value* ClzV = BB->appendInst(std::move(Clz));
+                        auto Sub = std::make_unique<Instruction>("sub", N.name, ResTy);
+                        Sub->addOperand(F->getOrCreateConstInt(31, ResTy));
+                        Sub->addOperand(ClzV);
+                        NodeToVal[N.id] = BB->appendInst(std::move(Sub));
+                        break;
+                    }
+                    Intr = "llvm.mali.findumsb.i32";
+                }
                 else if (N.op == cmpbe_op::DPDX)           Intr = "llvm.mali.dpdx.f32";
                 else if (N.op == cmpbe_op::DPDY)           Intr = "llvm.mali.dpdy.f32";
                 else if (N.op == cmpbe_op::ATOMIC_RMW)     Intr = "llvm.mali.atomic." + (N.sub_pred.empty() ? std::string("aadd") : N.sub_pred);
                 else if (N.op == cmpbe_op::CONTROL_BARRIER) Intr = "llvm.mali.barrier";
                 else if (N.op == cmpbe_op::SUBGROUP_ADD)   Intr = "llvm.mali.subgroup.add.i32";
-                else if (N.op == cmpbe_op::IABS)           Intr = "llvm.mali.iabs.i32";
+                else if (N.op == cmpbe_op::IABS) {
+                    if (IsR54Compute && !N.args.empty()) {
+                        auto AbsI = std::make_unique<Instruction>("call", N.name, ResTy);
+                        std::string Sfx = "i32";
+                        if (ResTy && ResTy->isVectorTy() && ResTy->getElementType() && ResTy->getElementType()->isIntegerTy())
+                            Sfx = "v" + std::to_string(ResTy->getNumElements()) + "i" + std::to_string((ResTy->getElementType()->isIntegerTy(8) ? 8 : ResTy->getElementType()->isIntegerTy(16) ? 16 : 32));
+                        AbsI->IntrinsicName = "llvm.abs." + Sfx;
+                        AbsI->addOperand(getValOrDefault(N.args[0], ResTy));
+                        AbsI->addOperand(F->getOrCreateConstInt(0, &Ctx.Int1Ty));
+                        NodeToVal[N.id] = BB->appendInst(std::move(AbsI));
+                        break;
+                    }
+                    Intr = "llvm.mali.iabs.i32";
+                }
                 else if (N.op == cmpbe_op::FREXP)          Intr = "llvm.mali.frexp.f32";
-                else if (N.op == cmpbe_op::LDEXP_OP)       Intr = "llvm.mali.ldexp.f32";
+                else if (N.op == cmpbe_op::LDEXP_OP)       Intr = (IsR54Compute && ResTy && ResTy->isFloatTy()) ? "llvm.bifrost.ldexp.f32" : "llvm.mali.ldexp.f32";
                 else if (N.op == cmpbe_op::ATAN_OP)        Intr = "llvm.mali.atan.f32";
                 else if (N.op == cmpbe_op::PACK_HALF2X16)  Intr = "llvm.mali.pack.half2x16";
-                else if (N.op == cmpbe_op::UNPACK_HALF2X16) Intr = "llvm.mali.unpack.half2x16";
+                else if (N.op == cmpbe_op::UNPACK_HALF2X16) {
+                    if (IsR54Compute && !N.args.empty()) {
+                        Type* V2F16 = Type::getVectorTy(&Ctx.HalfTy, 2);
+                        auto Bc = std::make_unique<Instruction>("bitcast", N.name, V2F16);
+                        Bc->addOperand(getValOrDefault(N.args[0], &Ctx.Int32Ty));
+                        NodeToVal[N.id] = BB->appendInst(std::move(Bc));
+                        break;
+                    }
+                    Intr = "llvm.mali.unpack.half2x16";
+                }
                 else if (N.op == cmpbe_op::SUBGROUP_BALLOT) Intr = "llvm.mali.ballot.i32";
                 else if (N.op == cmpbe_op::SUBGROUP_SHUFFLE) Intr = "llvm.mali.shuffle.i32";
                 else if (N.op == cmpbe_op::IDPADD) Intr = "llvm.mali.idpadd.i32";
-                else if (N.op == cmpbe_op::MKVEC)  Intr = "llvm.mali.mkvec.i32";
+                else if (N.op == cmpbe_op::MKVEC) {
+                    if (IsR54Compute && N.args.size() >= 1) {
+                        Type* V2I16 = Type::getFixedVectorTy(I16, 2);
+                        Value* SrcV = getValOrDefault(N.args[0]);
+                        if (SrcV && SrcV->getType() && SrcV->getType()->isIntegerTy(32)) {
+                            auto BcIn = std::make_unique<Instruction>("bitcast", N.name + ".v2i16", V2I16);
+                            BcIn->addOperand(SrcV);
+                            SrcV = BB->appendInst(std::move(BcIn));
+                        }
+                        bool IsV4I8 = (SrcV && SrcV->getType() && SrcV->getType()->isVectorTy() &&
+                                       SrcV->getType()->getNumElements() == 4 && SrcV->getType()->getElementType() &&
+                                       SrcV->getType()->getElementType()->isIntegerTy(8));
+                        Type* ShufResTy = IsV4I8 ? Type::getFixedVectorTy(&Ctx.Int8Ty, 2) : V2I16;
+                        Type* ShufUndefTy = IsV4I8 ? SrcV->getType() : V2I16;
+                        auto Shuf = std::make_unique<Instruction>("shufflevector", N.name, ShufResTy);
+                        Shuf->addOperand(SrcV);
+                        Shuf->addOperand(F->getOrCreateUndef(ShufUndefTy));
+                        Shuf->ShuffleMask = IsV4I8 ? std::vector<int>{0, 1} : std::vector<int>{1, 0};
+                        NodeToVal[N.id] = BB->appendInst(std::move(Shuf));
+                        break;
+                    }
+                    Intr = "llvm.mali.mkvec.i32";
+                }
                 else if (N.op == cmpbe_op::ZS_EMIT) Intr = "llvm.mali.zs_emit.f32";
                 Type* CallTy = (N.op == cmpbe_op::MKVEC || N.op == cmpbe_op::IDPADD) ? I32 : ResTy;
                 auto I = std::make_unique<Instruction>("call", N.name, CallTy);
                 I->IntrinsicName = Intr;
+                if (IsR54Compute && N.op == cmpbe_op::LDEXP_OP && ResTy && ResTy->isFloatTy()) {
+                    I->FastMathNSZ = true;
+                    I->FastMathContract = !N.no_contraction;
+                    I->FastMathMaliNNan = true;
+                }
                 if (!N.sub_pred.empty()) I->setMetadataTag("valhall.sub_pred", N.sub_pred);
                 for (uint32_t A : N.args) I->addOperand(getValOrDefault(A, CallTy));
                 NodeToVal[N.id] = BB->appendInst(std::move(I));
@@ -960,6 +1024,11 @@ static void populateLLVMModuleFromLIR(const cmpbe_shader_context* ctx, mali::Mod
                 else if (N.op == cmpbe_op::DOT)  Intr = "llvm.mali.fdot.f32";
                 auto I = std::make_unique<Instruction>("call", N.name, ResTy);
                 I->IntrinsicName = Intr;
+                if (IsR54Compute && (N.op == cmpbe_op::FMIN || N.op == cmpbe_op::FMAX) && ResTy && ResTy->isFloatTy()) {
+                    I->FastMathNSZ = true;
+                    I->FastMathContract = !N.no_contraction;
+                    I->FastMathMaliNNan = true;
+                }
                 for (uint32_t A : N.args) I->addOperand(getValOrDefault(A, ResTy));
                 NodeToVal[N.id] = BB->appendInst(std::move(I));
                 break;
@@ -1046,12 +1115,27 @@ static void populateLLVMModuleFromLIR(const cmpbe_shader_context* ctx, mali::Mod
                         break;
                     }
                 }
-                if (IsR54Compute && N.op == cmpbe_op::CAST_S2F && !N.args.empty() &&
-                    ResTy && ResTy->isFloatTy()) {
+                if (IsR54Compute && (N.op == cmpbe_op::CAST_F2S || N.op == cmpbe_op::CAST_F2U) && !N.args.empty() &&
+                    ResTy && (ResTy->isIntegerTy(32) || (ResTy->isVectorTy() && ResTy->getNumElements() == 2 && ResTy->getElementType() && ResTy->getElementType()->isIntegerTy(16)))) {
                     Value* SrcV = getValOrDefault(N.args[0]);
-                    if (SrcV && SrcV->getType() && SrcV->getType()->isIntegerTy(32)) {
+                    auto CallI = std::make_unique<Instruction>("call", N.name, ResTy);
+                    const char* Sfx = ResTy->isVectorTy() ? ".v2i16" : ".i32";
+                    CallI->IntrinsicName = std::string(N.op == cmpbe_op::CAST_F2S ? "llvm.bifrost.fptosi.tz" : "llvm.bifrost.fptoui.tz") + Sfx;
+                    CallI->addOperand(SrcV);
+                    NodeToVal[N.id] = BB->appendInst(std::move(CallI));
+                    break;
+                }
+                if (IsR54Compute && (N.op == cmpbe_op::CAST_S2F || N.op == cmpbe_op::CAST_U2F) && !N.args.empty() &&
+                    ResTy && (ResTy->isFloatTy() || (ResTy->isVectorTy() && ResTy->getNumElements() == 2 && ResTy->getElementType() && ResTy->getElementType()->isHalfTy()))) {
+                    Value* SrcV = getValOrDefault(N.args[0]);
+                    bool MatchScalar = (ResTy->isFloatTy() && SrcV && SrcV->getType() && SrcV->getType()->isIntegerTy(32));
+                    bool MatchV2i16 = (ResTy->isVectorTy() && SrcV && SrcV->getType() && SrcV->getType()->isVectorTy() &&
+                                       SrcV->getType()->getNumElements() == 2 && SrcV->getType()->getElementType() &&
+                                       SrcV->getType()->getElementType()->isIntegerTy(16));
+                    if (MatchScalar || MatchV2i16) {
                         auto CallI = std::make_unique<Instruction>("call", N.name, ResTy);
-                        CallI->IntrinsicName = "llvm.bifrost.sitofp.te.f32";
+                        const char* Sfx = MatchV2i16 ? ".v2f16" : ".f32";
+                        CallI->IntrinsicName = std::string(N.op == cmpbe_op::CAST_S2F ? "llvm.bifrost.sitofp.te" : "llvm.bifrost.uitofp.te") + Sfx;
                         CallI->FastMathNSZ = true;
                         CallI->FastMathContract = true;
                         CallI->FastMathMaliNNan = true;
@@ -1067,7 +1151,17 @@ static void populateLLVMModuleFromLIR(const cmpbe_shader_context* ctx, mali::Mod
                 else if (N.op == cmpbe_op::CAST_S2F) OpStr = "sitofp";
                 else if (N.op == cmpbe_op::CAST_U2F) OpStr = "uitofp";
                 else if (N.op == cmpbe_op::CAST_F2F) OpStr = (N.bit_width == 16) ? "fptrunc" : "fpext";
-                else if (N.op == cmpbe_op::CAST_I2I) OpStr = (N.bit_width < 32) ? "trunc" : (N.is_signed ? "sext" : "zext");
+                else if (N.op == cmpbe_op::CAST_I2I) {
+                    uint32_t SrcBits = 32;
+                    if (!N.args.empty()) {
+                        Value* SV = getValOrDefault(N.args[0]);
+                        if (SV && SV->getType()) {
+                            Type* SE = SV->getType()->isVectorTy() ? SV->getType()->getElementType() : SV->getType();
+                            if (SE && SE->isIntegerTy()) SrcBits = SE->isIntegerTy(8) ? 8 : (SE->isIntegerTy(16) ? 16 : (SE->isIntegerTy(64) ? 64 : 32));
+                        }
+                    }
+                    OpStr = (N.bit_width < SrcBits) ? "trunc" : (N.is_signed ? "sext" : "zext");
+                }
                 auto I = std::make_unique<Instruction>(OpStr, N.name, ResTy);
                 if (!N.sub_pred.empty() && N.sub_pred.find("_TO_") != std::string::npos) {
                     I->setMetadataTag("valhall.cvt", N.sub_pred);

@@ -188,6 +188,39 @@ PreservedAnalyses MaliIC::run(Function& F, FunctionAnalysisManager& FAM) {
             }
             for (Instruction* Dead : ToErase) eraseInstSafe(BB.get(), Dead);
 
+            // (a1b) Expand packed <2 x i16> shufflevector -> extractelement/insertelement (matches r54p3 MaliIC)
+            std::vector<Instruction*> ShufErase;
+            for (size_t si = 0; si < BB->InstList.size(); ++si) {
+                Instruction* Sh = BB->InstList[si].get();
+                if (Sh->OpcodeName == "shufflevector" && Sh->Operands.size() >= 2 &&
+                    Sh->getType() && Sh->getType()->isVectorTy() &&
+                    Sh->getType()->getNumElements() == 2 &&
+                    Sh->getType()->getElementType() && Sh->getType()->getElementType()->isIntegerTy(16) &&
+                    Sh->ShuffleMask.size() == 2) {
+                    Type* VTy = Sh->getType();
+                    Type* ETy = VTy->getElementType();
+                    Type* I32T = Type::getInt32Ty(F.getParent()->getContext());
+                    Value* SrcV = Sh->Operands[0];
+                    auto E0 = std::make_unique<Instruction>("extractelement", F.nextName("swz.e0"), ETy);
+                    E0->addOperand(SrcV); E0->addOperand(F.getOrCreateConstInt(Sh->ShuffleMask[0], I32T));
+                    Value* E0V = BB->insertBefore(Sh, std::move(E0));
+                    auto Ins0 = std::make_unique<Instruction>("insertelement", F.nextName("swz.i0"), VTy);
+                    Ins0->addOperand(F.getOrCreateUndef(VTy)); Ins0->addOperand(E0V); Ins0->addOperand(F.getOrCreateConstInt(0, I32T));
+                    Value* Ins0V = BB->insertBefore(Sh, std::move(Ins0));
+                    auto E1 = std::make_unique<Instruction>("extractelement", F.nextName("swz.e1"), ETy);
+                    E1->addOperand(SrcV); E1->addOperand(F.getOrCreateConstInt(Sh->ShuffleMask[1], I32T));
+                    Value* E1V = BB->insertBefore(Sh, std::move(E1));
+                    auto Ins1 = std::make_unique<Instruction>("insertelement", F.nextName("swz.i1"), VTy);
+                    Ins1->addOperand(Ins0V); Ins1->addOperand(E1V); Ins1->addOperand(F.getOrCreateConstInt(1, I32T));
+                    Value* Ins1V = BB->insertBefore(Sh, std::move(Ins1));
+                    Sh->doRAUW(Ins1V);
+                    ShufErase.push_back(Sh);
+                    ComputeIcChanged = true;
+                    si += 4;
+                }
+            }
+            for (Instruction* Dead : ShufErase) eraseInstSafe(BB.get(), Dead);
+
             // (a2) Fold select i1 %c, i32 1, i32 0 -> zext i1 %c to i32
             for (auto& IPtr : BB->InstList) {
                 Instruction* Sel = IPtr.get();

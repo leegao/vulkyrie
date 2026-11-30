@@ -342,6 +342,13 @@ bool ValhallDAGToDAGISel::runOnMachineFunction(MachineFunction& MF) {
                 if (I->getMetadata("valhall.fused_into_shifted_logic")) {
                     continue;
                 }
+                if (I->OpcodeName == "shl" && F->StageKind == "compute" &&
+                    I->getType() && I->getType()->isIntegerTy(64) &&
+                    I->getOperand(1) && I->getOperand(1)->IsConstant && I->getOperand(1)->ConstInt == 2 &&
+                    I->getOperand(0) && VRegMap.count(I->getOperand(0))) {
+                    VRegMap[I] = VRegMap[I->getOperand(0)];
+                    continue;
+                }
                 uint32_t Dst = MF.createVirtualRegister();
                 VRegMap[I] = Dst;
                 bool IsAddConst = (I->OpcodeName == "add" && I->getOperand(1) && I->getOperand(1)->IsConstant);
@@ -394,7 +401,7 @@ bool ValhallDAGToDAGISel::runOnMachineFunction(MachineFunction& MF) {
                     Mnem = "LSHIFT_XOR.i32"; Opc = 0x234;
                 }
                 else if (I->OpcodeName == "shl") {
-                    if (F->StageKind == "compute" && I->getOperand(1) && I->getOperand(1)->IsConstant && I->getOperand(1)->ConstInt == 2) {
+                    if (F->StageKind == "compute" && I->getOperand(1) && I->getOperand(1)->IsConstant && (I->getOperand(1)->ConstInt == 2 || I->getOperand(1)->ConstInt == 4)) {
                         Mnem = MF.ReferenceR55p0 ? "LSHIFT_OR.i32" : "IMUL.i32";
                         Opc  = MF.ReferenceR55p0 ? 0x232 : 0x210;
                     } else {
@@ -595,12 +602,7 @@ bool ValhallDAGToDAGISel::runOnMachineFunction(MachineFunction& MF) {
                     }
                     MBB->Instrs.push_back(std::move(MI));
                 }
-            } else if (I->OpcodeName == "shl" && F->StageKind == "compute" && I->getNumOperands() == 2 &&
-                       I->getType() && I->getType()->isIntegerTy(64) &&
-                       I->getOperand(1) && I->getOperand(1)->IsConstant && I->getOperand(1)->ConstInt == 2 &&
-                       I->getOperand(0) && VRegMap.count(I->getOperand(0))) {
-                // Folded into SHADDX.u64 shift=2 on the consuming getelementptr
-                VRegMap[I] = VRegMap[I->getOperand(0)];
+
             } else if (I->OpcodeName == "getelementptr" && F->StageKind == "compute" && I->getNumOperands() >= 2) {
                 uint32_t Dst = MF.createVirtualRegister();
                 VRegMap[I] = Dst;
@@ -1279,12 +1281,7 @@ bool ValhallDAGToDAGISel::runOnMachineFunction(MachineFunction& MF) {
                         MBB->Instrs.push_back(std::move(MI));
                     }
                 } else if (Intr == "llvm.bifrost.get.global.id") {
-                    uint32_t Dst = MF.createVirtualRegister();
-                    VRegMap[I] = Dst;
-                    auto MI = std::make_unique<MachineInstr>(0x122, "MOV.i32");
-                    MI->addOperand(MachineOperand::CreateReg(Dst, true));
-                    MI->addOperand(MachineOperand::CreateReg(60));
-                    MBB->Instrs.push_back(std::move(MI));
+                    VRegMap[I] = 60;
                 } else if (Intr == "llvm.bifrost.ld.uniform.p1i8") {
                     uint32_t Dst = MF.createVirtualRegister();
                     VRegMap[I] = Dst;

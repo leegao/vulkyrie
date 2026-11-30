@@ -312,8 +312,12 @@ public:
             emitPaddedMir(Op, {srcTok(1), "0", "0"});
         } else if (Op == "FREXPE_f32") {
             emitPaddedMir(Op, {srcTok(1), "0", "223233"});
-        } else if (Op == "F32_TO_S32") {
+        } else if (Op == "F32_TO_S32" || Op == "F32_TO_U32" ||
+                   Op == "F16_TO_S32_XH" || Op == "F16_TO_S32" ||
+                   Op == "F16_TO_U32_XH" || Op == "F16_TO_U32") {
             emitPaddedMir(Op, {srcTok(1), "0", "291841"});
+        } else if (Op == "FROUND_f32") {
+            emitPaddedMir(Op, {srcTok(1), "0", "287745"});
         } else if (Op == "FADD_f32" || Op == "FADD.f32" || Op == "FADD_LSCALE_f32" ||
                    Op == "FMAX_f32" || Op == "FMAX.f32" || Op == "OR_i32") {
             std::string MOp = (Op == "FADD.f32") ? "FADD_f32" : ((Op == "FMAX.f32") ? "FMAX_f32" : Op);
@@ -356,15 +360,34 @@ public:
             oss << "IMPLICIT_DEF";
         } else if (Op == "AND_i64" || Op == "IMUL_u32" || Op == "IMUL_XHX_u32" ||
                    Op == "IADD_u32" || Op == "IADD_u64" || Op == "IADD_XXR_u64" ||
-                   Op == "AND_i32" || Op == "ARSHIFT_i32" || Op == "LDEXP_f32" || Op == "FEXP_f32" || Op == "FADD_IMM_f32" || Op == "LSHIFT_AND_i32" || Op == "RSHIFT_OR_s32") {
+                   Op == "HADD_u32" ||
+                   Op == "AND_i32" || Op == "ARSHIFT_i32" || Op == "LDEXP_f32" || Op == "FEXP_f32" || Op == "FADD_IMM_f32" ||
+                   Op == "ISUB_u32" || Op == "XOR_i32" || Op == "LSHIFT_i32" || Op == "RSHIFT_i32" || Op == "IADD_IMM_i32") {
             emitPaddedMir(Op, {srcTok(1), "0", srcTok(2), "0", "0"});
         } else if (Op == "SHADD_u64" || Op == "SHADD_XXHX_u64" || Op == "FMUL_RSCALE_f32" ||
-                   Op == "FCMP_AND_f32" || Op == "FCMP_OR_f32") {
+                   Op == "FCMP_AND_f32" || Op == "FCMP_OR_f32" ||
+                   Op == "ICMP_AND_u32" || Op == "ICMP_OR_u32" ||
+                   Op == "LSHIFT_AND_i32" || Op == "LSHIFT_OR_i32" || Op == "LSHIFT_XOR_i32" ||
+                   Op == "RSHIFT_AND_i32" || Op == "RSHIFT_OR_i32" || Op == "RSHIFT_XOR_i32") {
             emitPaddedMir(Op, {srcTok(1), "0", srcTok(2), "0", srcTok(3), "0", "0"});
         } else if (Op == "U16_TO_U32_XH" || Op == "S8_TO_F32_XH" || Op == "S8_TO_F32" ||
-                   Op == "S8_TO_S32_XH" || Op == "S8_TO_S32") {
+                   Op == "S8_TO_S32_XH" || Op == "S8_TO_S32" ||
+                   Op == "U8_TO_F32_XH" || Op == "U8_TO_F32" || Op == "U8_TO_U32_XH" || Op == "U8_TO_U32" ||
+                   Op == "S16_TO_F32_XH" || Op == "S16_TO_F32" || Op == "S16_TO_S32_XH" || Op == "S16_TO_S32" ||
+                   Op == "U16_TO_F32_XH" || Op == "U16_TO_F32" || Op == "U16_TO_U32" ||
+                   Op == "F16_TO_F32_XH" || Op == "F16_TO_F32" || Op == "SWZ_v2i16" ||
+                   Op == "V2F16_TO_V2S16" || Op == "V2F16_TO_V2U16" ||
+                   Op == "V2S16_TO_V2F16" || Op == "V2U16_TO_V2F16" ||
+                   Op == "V2S8_TO_V2S16_XH" || Op == "V2S8_TO_V2S16" ||
+                   Op == "V2U8_TO_V2U16_XH" || Op == "V2U8_TO_V2U16" ||
+                   Op == "V2S8_TO_V2F16_XH" || Op == "V2S8_TO_V2F16" ||
+                   Op == "V2U8_TO_V2F16_XH" || Op == "V2U8_TO_V2F16" ||
+                   Op == "IABS_v4s8" ||
+                   Op == "U32_TO_F32" || Op == "BITREV_i32" || Op == "NOT_i32" || Op == "FABS_f32" || Op == "POPCOUNT_i32" || Op == "PSEUDO_FSIN_GLES" ||
+                   Op == "PSEUDO_FRSQRT_FAST_f32" || Op == "FRSQ_f32") {
             emitPaddedMir(Op, {srcTok(1), "0", "0"});
-        } else if (Op == "LOAD_i32" || Op == "LOAD_HXX_i8" || Op == "LOAD_i8") {
+        } else if (Op == "LOAD_i32" || Op == "LOAD_HXX_i8" || Op == "LOAD_i8" ||
+                   Op == "LOAD_HXX_i16" || Op == "LOAD_i16") {
             emitPaddedMir(Op, {srcTok(1), "0", srcTok(2), "0", "0"});
         } else if (Op == "STORE_i32") {
             emitPaddedMir(Op, {srcTok(0), "0", srcTok(1), "0", srcTok(2), "0", "0"});
