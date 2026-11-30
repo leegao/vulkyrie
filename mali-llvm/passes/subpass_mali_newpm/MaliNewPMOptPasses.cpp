@@ -306,6 +306,144 @@ PreservedAnalyses MaliIC::run(Function& F, FunctionAnalysisManager& FAM) {
             }
             for (Instruction* Dead : ShufErase) eraseInstSafe(BB.get(), Dead);
 
+            // Wave 2 MaliIC canonicalizations (dynamic SSBO array offset, rodata narrowing, workgroup GEP)
+            if (!F.ReferenceR55p0 && F.StageKind == "compute") {
+                LLVMContext& Ctx = F.getParent()->getContext();
+                Type* I16 = Type::getInt16Ty(Ctx);
+                Type* I32 = Type::getInt32Ty(Ctx);
+                Type* I64 = Type::getInt64Ty(Ctx);
+                for (size_t i = 0; i < BB->InstList.size(); ++i) {
+                    Instruction* I = BB->InstList[i].get();
+                    if (I->OpcodeName == "add" && I->Operands.size() == 2 &&
+                        I->Operands[1] && I->Operands[1]->IsConstant && I->Operands[1]->ConstInt == 8) {
+                        auto* MulI = dynamic_cast<Instruction*>(I->Operands[0]);
+                        if (MulI && MulI->OpcodeName == "mul" && MulI->Operands.size() == 2 &&
+                            MulI->Operands[1] && MulI->Operands[1]->IsConstant && MulI->Operands[1]->ConstInt == 32) {
+                            auto* AddB = dynamic_cast<Instruction*>(MulI->Operands[0]);
+                            if (AddB && AddB->OpcodeName == "add" && AddB->Operands.size() == 2 &&
+                                AddB->Operands[0] && AddB->Operands[0]->IsConstant) {
+                                auto* AndI = dynamic_cast<Instruction*>(AddB->Operands[1]);
+                                if (AndI && AndI->OpcodeName == "and" && AndI->Operands.size() == 2 &&
+                                    AndI->Operands[1] && AndI->Operands[1]->IsConstant) {
+                                    int64_t B = AddB->Operands[0]->ConstInt;
+                                    int64_t M = AndI->Operands[1]->ConstInt;
+                                    Value* X = AndI->Operands[0];
+                                    auto Shl = std::make_unique<Instruction>("shl", MulI->getName().str() + ".shl", I32);
+                                    Shl->NoUnsignedWrap = true; Shl->NoSignedWrap = true;
+                                    Shl->addOperand(X);
+                                    Shl->addOperand(F.getOrCreateConstInt(5, I32));
+                                    Instruction* ShlP = Shl.get();
+                                    BB->InstList.insert(BB->InstList.begin() + static_cast<ptrdiff_t>(i), std::move(Shl));
+                                    ++i;
+                                    auto NewAnd = std::make_unique<Instruction>("and", MulI->getName().str() + ".and", I32);
+                                    NewAnd->addOperand(ShlP);
+                                    NewAnd->addOperand(F.getOrCreateConstInt(M << 5, I32));
+                                    Instruction* AndP = NewAnd.get();
+                                    BB->InstList.insert(BB->InstList.begin() + static_cast<ptrdiff_t>(i), std::move(NewAnd));
+                                    ++i;
+                                    I->Operands[0]->removeUser(I);
+                                    I->Operands[0] = AndP;
+                                    AndP->addUser(I);
+                                    I->Operands[1] = F.getOrCreateConstInt(B * 32 + 8, I32);
+                                    I->NoUnsignedWrap = true; I->NoSignedWrap = true;
+                                    eraseInstSafe(BB.get(), MulI);
+                                    eraseInstSafe(BB.get(), AddB);
+                                    eraseInstSafe(BB.get(), AndI);
+                                    i = 0;
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                    if (I->OpcodeName == "getelementptr" && I->CmpPredicate == "inbounds_rodata" && I->Operands.size() == 2) {
+                        I->CmpPredicate = "inbounds_rodata_ic";
+                        auto* Mul64 = dynamic_cast<Instruction*>(I->Operands[1]);
+                        if (Mul64 && Mul64->OpcodeName == "mul" && Mul64->Operands.size() == 2 &&
+                            Mul64->Operands[1] && Mul64->Operands[1]->IsConstant && Mul64->Operands[1]->ConstInt == 4) {
+                            Mul64->OpcodeName = "shl";
+                            Mul64->NoUnsignedWrap = true; Mul64->NoSignedWrap = true;
+                            Mul64->Operands[1] = F.getOrCreateConstInt(2, I64);
+                            auto* Zext64 = dynamic_cast<Instruction*>(Mul64->Operands[0]);
+                            auto* And32 = (Zext64 && Zext64->OpcodeName == "zext" && Zext64->Operands.size() == 1)
+                                              ? dynamic_cast<Instruction*>(Zext64->Operands[0]) : nullptr;
+                            auto* Ld32 = (And32 && And32->OpcodeName == "and" && And32->Operands.size() == 2 &&
+                                          And32->Operands[1] && And32->Operands[1]->IsConstant && And32->Operands[1]->ConstInt <= 65535)
+                                             ? dynamic_cast<Instruction*>(And32->Operands[0]) : nullptr;
+                            if (Ld32 && Ld32->OpcodeName == "load" && Ld32->users().size() == 1 &&
+                                Ld32->getType() && Ld32->getType()->isIntegerTy(32)) {
+                                Ld32->setType(I16);
+                                if (auto* BcPtr = dynamic_cast<Instruction*>(Ld32->Operands[0])) {
+                                    if (BcPtr->OpcodeName == "bitcast" && BcPtr->getType()) {
+                                        BcPtr->setType(Type::getPointerTy(I16, BcPtr->getType()->getPointerAddressSpace()));
+                                    }
+                                }
+                                And32->setType(I16);
+                                And32->Operands[1] = F.getOrCreateConstInt(And32->Operands[1]->ConstInt, I16);
+                            }
+                        }
+                        continue;
+                    }
+                    if (I->OpcodeName == "getelementptr" && I->CmpPredicate == "inbounds_wg" && I->Operands.size() == 2) {
+                        I->CmpPredicate = "inbounds_wg_ic";
+                        auto* Mul64 = dynamic_cast<Instruction*>(I->Operands[1]);
+                        auto* Zext64 = (Mul64 && Mul64->OpcodeName == "mul" && Mul64->Operands.size() == 2 &&
+                                        Mul64->Operands[1] && Mul64->Operands[1]->IsConstant && Mul64->Operands[1]->ConstInt == 4)
+                                           ? dynamic_cast<Instruction*>(Mul64->Operands[0]) : nullptr;
+                        if (Zext64 && Zext64->OpcodeName == "zext" && Zext64->Operands.size() == 1) {
+                            auto* Src32 = dynamic_cast<Instruction*>(Zext64->Operands[0]);
+                            if (Src32 && Src32->OpcodeName == "and" && Src32->Operands.size() == 2 &&
+                                Src32->Operands[1] && Src32->Operands[1]->IsConstant && Src32->Operands[1]->ConstInt <= 255) {
+                                auto Shl32 = std::make_unique<Instruction>("shl", Mul64->getName().str() + ".shl", I32);
+                                Shl32->NoUnsignedWrap = true; Shl32->NoSignedWrap = true;
+                                Shl32->addOperand(Src32);
+                                Shl32->addOperand(F.getOrCreateConstInt(2, I32));
+                                Instruction* ShlP = Shl32.get();
+                                auto ZextNew = std::make_unique<Instruction>("zext", Mul64->getName().str() + ".z", I64);
+                                ZextNew->addOperand(ShlP);
+                                Instruction* ZextP = ZextNew.get();
+                                BB->InstList.insert(BB->InstList.begin() + static_cast<ptrdiff_t>(i), std::move(Shl32));
+                                ++i;
+                                BB->InstList.insert(BB->InstList.begin() + static_cast<ptrdiff_t>(i), std::move(ZextNew));
+                                ++i;
+                                I->Operands[1]->removeUser(I);
+                                I->Operands[1] = ZextP;
+                                ZextP->addUser(I);
+                                eraseInstSafe(BB.get(), Mul64);
+                                eraseInstSafe(BB.get(), Zext64);
+                                i = 0;
+                                continue;
+                            } else if (Src32 && Src32->OpcodeName == "xor" && Src32->Operands.size() == 2 &&
+                                       Src32->Operands[1] && Src32->Operands[1]->IsConstant) {
+                                int64_t XorC = Src32->Operands[1]->ConstInt;
+                                Value* BaseV = Src32->Operands[0];
+                                size_t XorPos = 0;
+                                for (size_t k = 0; k < BB->InstList.size(); ++k) {
+                                    if (BB->InstList[k].get() == Src32) { XorPos = k; break; }
+                                }
+                                auto Shl32 = std::make_unique<Instruction>("shl", Src32->getName().str() + ".shl", I32);
+                                Shl32->NoUnsignedWrap = true; Shl32->NoSignedWrap = true;
+                                Shl32->addOperand(BaseV);
+                                Shl32->addOperand(F.getOrCreateConstInt(2, I32));
+                                Instruction* ShlP = Shl32.get();
+                                BB->InstList.insert(BB->InstList.begin() + static_cast<ptrdiff_t>(XorPos), std::move(Shl32));
+                                ++i;
+                                Src32->Operands[0]->removeUser(Src32);
+                                Src32->Operands[0] = ShlP;
+                                ShlP->addUser(Src32);
+                                Src32->Operands[1] = F.getOrCreateConstInt(XorC * 4, I32);
+                                I->Operands[1]->removeUser(I);
+                                I->Operands[1] = Zext64;
+                                Zext64->addUser(I);
+                                eraseInstSafe(BB.get(), Mul64);
+                                i = 0;
+                                continue;
+                            }
+                        }
+                        continue;
+                    }
+                }
+            }
+
             // (a1c) Infer nsw on sub i32 31, (llvm.ctlz.i32 x, false) and fold
             //       constant-amount rotate idioms or(mul(x, 1<<K), lshr(x, 32-K)) -> llvm.fshl.i32
             std::vector<Instruction*> FshlErase;
@@ -553,11 +691,9 @@ PreservedAnalyses MaliIC::run(Function& F, FunctionAnalysisManager& FAM) {
                     if (B && B->IsConstant && B->ConstInt == 0) {
                         I->doRAUW(A);
                         DeadIc.push_back(I);
-                        Changed = true;
                     } else if (A && A->IsConstant && A->ConstInt == 0) {
                         I->doRAUW(B);
                         DeadIc.push_back(I);
-                        Changed = true;
                     }
                 } else if (I->OpcodeName == "select" && I->getNumOperands() >= 3 &&
                            I->getOperand(0) && I->getOperand(0)->IsConstant &&
@@ -566,7 +702,6 @@ PreservedAnalyses MaliIC::run(Function& F, FunctionAnalysisManager& FAM) {
                     if (Chosen) {
                         I->doRAUW(Chosen);
                         DeadIc.push_back(I);
-                        Changed = true;
                     }
                 } else if (I->OpcodeName == "call" && I->IntrinsicName == "llvm.fma.f32" &&
                            I->getNumOperands() >= 3 &&
@@ -600,7 +735,6 @@ PreservedAnalyses MaliIC::run(Function& F, FunctionAnalysisManager& FAM) {
                         I->setOperand(1, RhsNeg->getOperand(0));
                         I->Attr.TouchedBy.push_back("MaliIC");
                         IterChanged = true;
-                        Changed = true;
                         continue;
                     }
                     if (LhsNeg && LhsNeg->OpcodeName == "fneg" && LhsNeg->getNumOperands() == 1) {
@@ -610,7 +744,6 @@ PreservedAnalyses MaliIC::run(Function& F, FunctionAnalysisManager& FAM) {
                         I->setOperand(1, LhsNeg->getOperand(0));
                         I->Attr.TouchedBy.push_back("MaliIC");
                         IterChanged = true;
-                        Changed = true;
                         continue;
                     }
                 }
@@ -630,7 +763,6 @@ PreservedAnalyses MaliIC::run(Function& F, FunctionAnalysisManager& FAM) {
                                     I->addOperand(M0);
                                     I->addOperand(F.getOrCreateConstFloat(M1->ConstFP * 2.0, I->getType()));
                                     IterChanged = true;
-                                    Changed = true;
                                     continue;
                                 } else if (M0 && M0->IsConstant) {
                                     I->OpcodeName = "fmul";
@@ -638,7 +770,6 @@ PreservedAnalyses MaliIC::run(Function& F, FunctionAnalysisManager& FAM) {
                                     I->addOperand(M1);
                                     I->addOperand(F.getOrCreateConstFloat(M0->ConstFP * 2.0, I->getType()));
                                     IterChanged = true;
-                                    Changed = true;
                                     continue;
                                 }
                             }
@@ -654,8 +785,7 @@ PreservedAnalyses MaliIC::run(Function& F, FunctionAnalysisManager& FAM) {
                         if (Value* Resolved = resolveInsertedElement(VecOp, IdxOp->ConstInt)) {
                             I->doRAUW(Resolved);
                             IterChanged = true;
-                            Changed = true;
-                            continue;
+                                continue;
                         }
                     }
                 }
@@ -674,7 +804,6 @@ PreservedAnalyses MaliIC::run(Function& F, FunctionAnalysisManager& FAM) {
                                 TVal->ConstInt != 0 && FVal->ConstInt == 0 && I->CmpPredicate == "ne") {
                                 I->doRAUW(Cond);
                                 IterChanged = true;
-                                Changed = true;
                                 continue;
                             }
                         }
@@ -688,7 +817,6 @@ PreservedAnalyses MaliIC::run(Function& F, FunctionAnalysisManager& FAM) {
                     if (LHS && RHS && LHS->IsConstant && RHS->IsConstant) {
                         I->doRAUW(F.getOrCreateConstInt(LHS->ConstInt & RHS->ConstInt, I->getType()));
                         IterChanged = true;
-                        Changed = true;
                         continue;
                     }
                     unsigned Width = 0;
@@ -706,7 +834,6 @@ PreservedAnalyses MaliIC::run(Function& F, FunctionAnalysisManager& FAM) {
                                     I->addOperand(F.getOrCreateConstInt(Lsb, Type::getInt32Ty(Ctx)));
                                     I->addOperand(F.getOrCreateConstInt(Width, Type::getInt32Ty(Ctx)));
                                     IterChanged = true;
-                                    Changed = true;
                                     continue;
                                 }
                             }
@@ -734,7 +861,6 @@ PreservedAnalyses MaliIC::run(Function& F, FunctionAnalysisManager& FAM) {
                         else if (I->OpcodeName == "lshr") R = static_cast<int64_t>(static_cast<uint32_t>(A) >> (B & 31));
                         I->doRAUW(F.getOrCreateConstInt(R, I->getType()));
                         IterChanged = true;
-                        Changed = true;
                         continue;
                     }
                     if ((I->OpcodeName == "add" || I->OpcodeName == "or" || I->OpcodeName == "xor" ||
@@ -742,7 +868,6 @@ PreservedAnalyses MaliIC::run(Function& F, FunctionAnalysisManager& FAM) {
                         RHS && RHS->IsConstant && RHS->ConstInt == 0) {
                         I->doRAUW(LHS);
                         IterChanged = true;
-                        Changed = true;
                         continue;
                     }
                 }
@@ -755,13 +880,11 @@ PreservedAnalyses MaliIC::run(Function& F, FunctionAnalysisManager& FAM) {
                         Value* C = F.getOrCreateConstFloat(LHS->ConstFP + RHS->ConstFP, I->getType());
                         I->doRAUW(C);
                         IterChanged = true;
-                        Changed = true;
                         continue;
                     }
                     if (RHS && RHS->IsConstant && !I->getType()->isVectorTy() && std::abs(RHS->ConstFP) < 1e-9) {
                         I->doRAUW(LHS);
                         IterChanged = true;
-                        Changed = true;
                         continue;
                     }
                     // Fuse contracted fadd(fmul(a, b), c) -> call float @llvm.fma.f32(a, b, c)
@@ -782,8 +905,7 @@ PreservedAnalyses MaliIC::run(Function& F, FunctionAnalysisManager& FAM) {
                             I->addOperand(B);
                             I->addOperand(Addend);
                             IterChanged = true;
-                            Changed = true;
-                            continue;
+                                continue;
                         }
                     }
                 }
@@ -795,20 +917,17 @@ PreservedAnalyses MaliIC::run(Function& F, FunctionAnalysisManager& FAM) {
                         Value* C = F.getOrCreateConstFloat(LHS->ConstFP * RHS->ConstFP, I->getType());
                         I->doRAUW(C);
                         IterChanged = true;
-                        Changed = true;
                         continue;
                     }
                     if (RHS && RHS->IsConstant && std::abs(RHS->ConstFP - 1.0) < 1e-9) {
                         I->doRAUW(LHS);
                         IterChanged = true;
-                        Changed = true;
                         continue;
                     }
                     if (RHS && RHS->IsConstant && std::abs(RHS->ConstFP) < 1e-9) {
                         Value* Zero = F.getOrCreateConstFloat(0.0, I->getType());
                         I->doRAUW(Zero);
                         IterChanged = true;
-                        Changed = true;
                         continue;
                     }
                     if (F.SpirvVersion >= 0x00010600u && RHS && RHS->IsConstant &&
@@ -824,8 +943,7 @@ PreservedAnalyses MaliIC::run(Function& F, FunctionAnalysisManager& FAM) {
                             I->OpcodeName = "fadd";
                             I->setOperand(1, LHS);
                             IterChanged = true;
-                            Changed = true;
-                            continue;
+                                continue;
                         }
                     }
                 }
@@ -900,7 +1018,6 @@ PreservedAnalyses MaliIC::run(Function& F, FunctionAnalysisManager& FAM) {
                             if (InnerSel->OpcodeName == "select" && InnerSel->getNumOperands() >= 3 &&
                                 InnerSel->getOperand(0) == Cond && InnerSel->getNumUses() == 1) {
                                 TrueSel->setOperand(opk, InnerSel->getOperand(1));
-                                Changed = true;
                             }
                         }
                     }
@@ -927,7 +1044,6 @@ PreservedAnalyses MaliIC::run(Function& F, FunctionAnalysisManager& FAM) {
                                 Sel->setOperand(1, InnerBC->getOperand(0));
                                 Sel->setOperand(2, F.getOrCreateConstFloat(0.0, I->getType()));
                                 I->doRAUW(Sel);
-                                Changed = true;
                                 continue;
                             }
                         }
@@ -949,8 +1065,7 @@ PreservedAnalyses MaliIC::run(Function& F, FunctionAnalysisManager& FAM) {
                             Phi->setOperand(0, I->getOperand(2));
                             Phi->PhiIncoming[0].second = I->getOperand(2);
                             I->doRAUW(Phi);
-                            Changed = true;
-                        }
+                            }
                     }
                 }
             }
@@ -1237,7 +1352,6 @@ PreservedAnalyses MaliIC::run(Function& F, FunctionAnalysisManager& FAM) {
                             BB->InstList.erase(BB->InstList.begin() + static_cast<long>(i));
                             BB->InstList.insert(BB->InstList.begin() + static_cast<long>(firstDisc - 1), std::move(LvPtr));
                         }
-                        Changed = true;
                         break;
                     }
                 }
@@ -1277,8 +1391,7 @@ PreservedAnalyses MaliIC::run(Function& F, FunctionAnalysisManager& FAM) {
                             BB->InstList.insert(BB->InstList.begin() + static_cast<long>(firstNonPhi), std::move(pSl));
                             BB->InstList.insert(BB->InstList.begin() + static_cast<long>(firstNonPhi), std::move(pMn));
                             BB->InstList.insert(BB->InstList.begin() + static_cast<long>(firstNonPhi), std::move(pMx));
-                            Changed = true;
-                            break;
+                                break;
                         }
                     }
                 }
@@ -1366,8 +1479,7 @@ PreservedAnalyses MaliPerFragmentLate::run(Function& F, FunctionAnalysisManager&
                         if (UVInst->IntrinsicName.find("llvm.mali.ld.var") != std::string::npos ||
                             mali::intrinsics::isLdVar(UVInst->IntrinsicName)) {
                             I->setMetadataTag("isPossibleVarTex", "TEXS_2D");
-                            Changed = true;
-                        }
+                            }
                     }
                 }
             }
@@ -1470,7 +1582,6 @@ PreservedAnalyses MaliOptimizeNode::run(Function& F, FunctionAnalysisManager&) {
                         double Sum = LHS->getOperand(1)->ConstFP + I->getOperand(1)->ConstFP;
                         I->setOperand(0, LHS->getOperand(0));
                         I->setOperand(1, F.getOrCreateConstFloat(Sum, I->getType()));
-                        Changed = true;
                     }
                 }
             }
@@ -1479,7 +1590,6 @@ PreservedAnalyses MaliOptimizeNode::run(Function& F, FunctionAnalysisManager&) {
                     if (Src->OpcodeName == "fpext" && Src->getNumOperands() == 1 &&
                         Src->getOperand(0)->getType() == I->getType()) {
                         I->doRAUW(Src->getOperand(0));
-                        Changed = true;
                     }
                 }
             }

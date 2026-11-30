@@ -128,6 +128,66 @@ Instruction* lowerTextureSample(
         Args[0]->getType()->getNumElements() == 2 &&
         Args[1] != nullptr;
 
+    auto extractConstructScalars = [](Value* CoordVec, Value*& UOut, Value*& VOut) -> bool {
+        auto* Merge = dynamic_cast<Instruction*>(CoordVec);
+        if (!Merge || Merge->OpcodeName != "shufflevector" || Merge->Operands.size() < 2) return false;
+        auto* S0 = dynamic_cast<Instruction*>(Merge->Operands[0]);
+        auto* S1 = dynamic_cast<Instruction*>(Merge->Operands[1]);
+        if (!S0 || !S1 || S0->OpcodeName != "shufflevector" || S1->OpcodeName != "shufflevector") return false;
+        auto* V0 = dynamic_cast<Instruction*>(S0->Operands[0]);
+        auto* V1 = dynamic_cast<Instruction*>(S1->Operands[0]);
+        if (!V0 || !V1 || V0->OpcodeName != "insertelement" || V1->OpcodeName != "insertelement") return false;
+        if (V0->Operands.size() < 2 || V1->Operands.size() < 2) return false;
+        UOut = V0->Operands[1];
+        VOut = V1->Operands[1];
+        return true;
+    };
+
+    if (!Ctx->reference_r55p0 && Ctx->stage == cmpbe::ShaderStage::Compute &&
+        (Node.op == cmpbe::cmpbe_op::TEX_FETCH || Node.op == cmpbe::cmpbe_op::TEX_GATHER) &&
+        !Args.empty() && Args[0] && Args[0]->getType() &&
+        Args[0]->getType()->isVectorTy() && Args[0]->getType()->getNumElements() == 2) {
+        Value* CoordVec = Args[0];
+        bool IsFetch = (Node.op == cmpbe::cmpbe_op::TEX_FETCH);
+        Type* CoordElemTy = IsFetch ? I32 : F32;
+        Type* V4CoordTy = Type::getVectorTy(CoordElemTy, 4);
+        auto Widen = std::make_unique<Instruction>("shufflevector", Node.name + ".coord4", V4CoordTy);
+        Widen->addOperand(CoordVec);
+        Widen->addOperand(F->getOrCreateUndef(CoordVec->getType()));
+        Widen->ShuffleMask = {0, 1, 0, 0};
+        BB->appendInst(std::move(Widen));
+
+        Value* UVal = nullptr;
+        Value* VVal = nullptr;
+        if (!extractConstructScalars(CoordVec, UVal, VVal)) {
+            auto ExtU = std::make_unique<Instruction>("extractelement", Node.name + ".u", CoordElemTy);
+            ExtU->addOperand(CoordVec);
+            ExtU->addOperand(F->getOrCreateConstInt(0, I32));
+            UVal = BB->appendInst(std::move(ExtU));
+            auto ExtV = std::make_unique<Instruction>("extractelement", Node.name + ".v", CoordElemTy);
+            ExtV->addOperand(CoordVec);
+            ExtV->addOperand(F->getOrCreateConstInt(1, I32));
+            VVal = BB->appendInst(std::move(ExtV));
+        }
+
+        int64_t TexIdx = 5;
+        int64_t SmpIdx = 2;
+        auto Tex = std::make_unique<Instruction>("call", Node.name, V4F32);
+        Tex->IntrinsicName = IsFetch ? "llvm.bifrost.texture.v4f32.i32" : "llvm.bifrost.texture.v4f32.f32";
+        Tex->addOperand(UVal);
+        Tex->addOperand(VVal);
+        Tex->addOperand(F->getOrCreateConstInt(IsFetch ? 68706560LL : 71852288LL, I64));
+        Tex->addOperand(F->getOrCreateConstInt(TexIdx, I32));
+        Tex->addOperand(F->getOrCreateConstInt(SmpIdx, I32));
+        if (IsFetch) {
+            Tex->addOperand(F->getOrCreateConstInt(0, I32));
+        } else {
+            Tex->addOperand(F->getOrCreateConstFloat(0.0, F32));
+        }
+        attachTextureMetadata(Tex.get(), Ctx, Node);
+        return BB->appendInst(std::move(Tex));
+    }
+
     if (UseR54ExplicitLodForm) {
         Value* CoordVec = Args[0];
         Value* LodVal = Args[1];
@@ -162,15 +222,27 @@ Instruction* lowerTextureSample(
             LodBits = BB->appendInst(std::move(CastLod));
         }
 
-        auto ExtU = std::make_unique<Instruction>("extractelement", Node.name + ".u", F32);
-        ExtU->addOperand(CoordVec);
-        ExtU->addOperand(F->getOrCreateConstInt(0, I32));
-        Value* UVal = BB->appendInst(std::move(ExtU));
+        Value* UVal = nullptr;
+        Value* VVal = nullptr;
+        bool IsComputeZeroLod = (IsZeroLod && Ctx->stage == cmpbe::ShaderStage::Compute);
+        if (IsComputeZeroLod) {
+            auto Widen = std::make_unique<Instruction>("shufflevector", Node.name + ".coord4", V4F32);
+            Widen->addOperand(CoordVec);
+            Widen->addOperand(F->getOrCreateUndef(CoordVec->getType()));
+            Widen->ShuffleMask = {0, 1, 0, 0};
+            BB->appendInst(std::move(Widen));
+        }
+        if (!IsComputeZeroLod || !extractConstructScalars(CoordVec, UVal, VVal)) {
+            auto ExtU = std::make_unique<Instruction>("extractelement", Node.name + ".u", F32);
+            ExtU->addOperand(CoordVec);
+            ExtU->addOperand(F->getOrCreateConstInt(0, I32));
+            UVal = BB->appendInst(std::move(ExtU));
 
-        auto ExtV = std::make_unique<Instruction>("extractelement", Node.name + ".v", F32);
-        ExtV->addOperand(CoordVec);
-        ExtV->addOperand(F->getOrCreateConstInt(1, I32));
-        Value* VVal = BB->appendInst(std::move(ExtV));
+            auto ExtV = std::make_unique<Instruction>("extractelement", Node.name + ".v", F32);
+            ExtV->addOperand(CoordVec);
+            ExtV->addOperand(F->getOrCreateConstInt(1, I32));
+            VVal = BB->appendInst(std::move(ExtV));
+        }
 
         int64_t TexIdx = 5;
         int64_t SmpIdx = 1;
@@ -182,7 +254,7 @@ Instruction* lowerTextureSample(
         Tex->IntrinsicName = "llvm.bifrost.texture.v4f32.f32";
         Tex->addOperand(UVal);
         Tex->addOperand(VVal);
-        Tex->addOperand(F->getOrCreateConstInt(kDefaultTex2DExplicitLodFlags, I64));
+        Tex->addOperand(F->getOrCreateConstInt(IsComputeZeroLod ? 73953536LL : kDefaultTex2DExplicitLodFlags, I64));
         Tex->addOperand(F->getOrCreateConstInt(TexIdx, I32));
         Tex->addOperand(F->getOrCreateConstInt(SmpIdx, I32));
         if (LodBits) {

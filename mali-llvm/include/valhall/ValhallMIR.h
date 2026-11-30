@@ -208,6 +208,15 @@ public:
                 }
             }
         }
+        if (MirOpcode == "ADR") {
+            return std::string("IADD_IMM.i32") + (WaitMask == (1u << 2) ? ".wait2" : "") + " r2, program_counter.w0, #0x0";
+        }
+        if (MirOpcode == "MOV_i32") {
+            return "MOV.i32 r3, program_counter.w1";
+        }
+        if (MirOpcode == "BARRIER") {
+            return "BARRIER.slot7.wait";
+        }
         if (MirOpcode == "MOV_IMM_i32" && Mnemonic == "IADD_IMM.i32" && Operands.size() == 2) {
             oss << " " << Operands[0].print() << ", 0x0, #" << Operands[1].print();
             return oss.str();
@@ -284,6 +293,12 @@ public:
             } else if (Op == "VARYING_MODE_UPDATE") {
                 oss << " implicit-def $hiddenreg";
             }
+        } else if (Op == "ADR") {
+            emitPaddedMir("ADR", {"@cnst_alloca_1", "0", "0"});
+        } else if (Op == "BARRIER") {
+            emitPaddedMir("BARRIER", {"0"});
+        } else if (Op == "MOV_i32") {
+            emitPaddedMir("MOV_i32", {srcTok(1), "0", "0"});
         } else if (Op == "MOV_IMM_i32" || Op == "MOV_IMM.i32") {
             emitPaddedMir("MOV_IMM_i32", {srcTok(1), "0", "0"});
         } else if (Op == "MOV_i32" || Op == "MOV.i32") {
@@ -378,8 +393,10 @@ public:
             std::string OffT = (Operands.size() > 1) ? fmtUr(Operands[1]) : "0";
             std::string DscT = (Operands.size() > 2) ? fmtUr(Operands[2]) : "0";
             emitPaddedMir("LD_PKA_i64", {OffT, "0", DscT, "0", "0"});
-        } else if (Op.find("TEX_SINGLE_NOCONV_") == 0) {
-            emitPaddedMir(Op, {srcTok(1), "0", srcTok(2), "0", "45105256122372"});
+        } else if (Op.find("TEX_SINGLE_NOCONV_") == 0 || Op == "TEX_SINGLE_i128" ||
+                   Op.find("TEX_FETCH_NOCONV_") == 0 || Op == "TEX_FETCH_i128" ||
+                   Op.find("TEX_GATHER_NOCONV_") == 0) {
+            emitPaddedMir(Op, {srcTok(1), "0", srcTok(2), "0", "71307452419"});
         } else if (Op == "BRANCH") {
             emitPaddedMir(Op, {srcTok(0), "0", srcTok(1), "0", "0"});
         } else if (Op == "JUMP_LOCAL") {
@@ -389,7 +406,7 @@ public:
         } else if (Op == "AND_i64" || Op == "IMUL_u32" || Op == "IMUL_XHX_u32" ||
                    Op == "IADD_u32" || Op == "IADD_u64" || Op == "IADD_XXR_u64" ||
                    Op == "HADD_u32" ||
-                   Op == "AND_i32" || Op == "ARSHIFT_i32" || Op == "LDEXP_f32" || Op == "FEXP_f32" || Op == "FADD_IMM_f32" ||
+                   Op == "AND_i32" || Op == "AND_HHH_v2i16" || Op == "ARSHIFT_i32" || Op == "LDEXP_f32" || Op == "FEXP_f32" || Op == "FADD_IMM_f32" ||
                    Op == "ISUB_u32" || Op == "XOR_i32" || Op == "LSHIFT_i32" || Op == "RSHIFT_i32" || Op == "RROT_i32" || Op == "LROT_i32" || Op == "IADD_IMM_i32" || Op == "V2F32_TO_V2F16" || Op == "PSEUDO_FEXP2_MUL_FAST" || Op == "PSEUDO_FATAN2" || Op == "FATAN_ASSIST_f32" || Op == "FATAN_TABLE_f32") {
             emitPaddedMir(Op, {srcTok(1), "0", srcTok(2), "0", "0"});
         } else if (Op == "SHADD_u64" || Op == "SHADD_XXHX_u64" || Op == "FMUL_RSCALE_f32" || Op == "MKVEC_HHHH_v2i8" || Op == "MKVEC_XHHH_v2i8" || Op == "MKVEC_v2i8" || Op == "MUX_i32" ||

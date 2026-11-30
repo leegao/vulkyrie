@@ -723,5 +723,51 @@ class BisectTests(unittest.TestCase):
                 )
 
 
+
+
+class CheckpointV20ComputeParityTests(unittest.TestCase):
+    """Regression suite for Checkpoint v20 Wave 1 & Wave 2 compute probes (0.00 IED)."""
+
+    V20_ZERO_IED_PROBES = [
+        "cs_tex_single.spv",
+        "cs_tex_fetch.spv",
+        "cs_tex_gather.spv",
+        "cs_ld_pka.spv",
+        "cs_adr.spv",
+        "cs_barrier.spv",
+    ]
+
+    def test_v20_compute_probes_zero_ied(self):
+        from concurrent.futures import ThreadPoolExecutor
+        import subprocess
+        repo_root = Path(__file__).resolve().parents[3]
+
+        def check_probe(name):
+            spv = repo_root / "shaders" / "synthesized" / name
+            proc = subprocess.run(
+                [sys.executable, "-m", "tools.diff_spirv.cli", "--repo-root", str(repo_root), str(spv), "--pass-gaps"],
+                capture_output=True, text=True, check=True,
+            )
+            nonzero = []
+            for line in proc.stdout.splitlines():
+                s = line.strip()
+                if "|" in s and any(s.startswith(p) for p in ("LIR2LLVM:", "NEWPM:", "MIR:", "ISA:")):
+                    parts = [x.strip() for x in s.split("|")]
+                    if len(parts) >= 5:
+                        try:
+                            ied = float(parts[4])
+                            if ied > 0.0:
+                                nonzero.append((parts[0], ied))
+                        except ValueError:
+                            pass
+            return name, nonzero
+
+        with ThreadPoolExecutor(max_workers=4) as ex:
+            results = list(ex.map(check_probe, self.V20_ZERO_IED_PROBES))
+
+        failures = [(n, nz) for n, nz in results if nz]
+        self.assertEqual(failures, [], f"Non-zero IED in v20 probes: {failures}")
+
+
 if __name__ == "__main__":
     unittest.main()

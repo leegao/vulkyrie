@@ -445,6 +445,7 @@ struct SpvAccessChainInfo {
     int32_t const_byte_offset = 0;
     uint32_t dyn_index_node = 0;
     uint32_t dyn_stride = 4;
+    uint32_t ssbo_desc_idx_node = 0;
 };
 
 struct SpvRawInst {
@@ -1167,6 +1168,7 @@ int spirv_compile_shader(cmpbe_shader_context* ctx) {
             SpvTypeDesc Elem = getTypeDesc(Words[PC + 2]);
             SpvTypeDesc TD = Elem;
             TD.is_array = true;
+            TD.is_struct = false;
             TD.elem_type_id = Words[PC + 2];
             if (TypeArrayStrides.count(ArrTyId)) {
                 TD.array_stride = TypeArrayStrides[ArrTyId];
@@ -1494,20 +1496,28 @@ int spirv_compile_shader(cmpbe_shader_context* ctx) {
                         int64_t IdxVal = ConstIntVals[IdxSpvId];
                         Info.const_byte_offset += static_cast<int32_t>(IdxVal * ElemStride);
                     } else if (SpvToNode.count(IdxSpvId)) {
-                        Info.dyn_index_node = SpvToNode[IdxSpvId];
-                        Info.dyn_stride = ElemStride;
+                        if (k == 4 && SsboArrayVars.count(Info.base_var_id)) {
+                            Info.ssbo_desc_idx_node = SpvToNode[IdxSpvId];
+                        } else {
+                            Info.dyn_index_node = SpvToNode[IdxSpvId];
+                            Info.dyn_stride = ElemStride;
+                        }
                     }
                     if (CTD.elem_type_id) CurContainerTy = CTD.elem_type_id;
                 }
             }
             AccessChains[ResId] = Info;
-            if (Info.sc == SC_StorageBuffer || (Info.sc == SC_Uniform && Info.dyn_index_node != 0)) {
+            if (Info.sc == SC_StorageBuffer || Info.sc == SC_Workgroup ||
+                (Info.sc == SC_Uniform && Info.dyn_index_node != 0)) {
                 std::vector<uint32_t> Args;
                 if (Info.dyn_index_node != 0) Args.push_back(Info.dyn_index_node);
+                if (Info.ssbo_desc_idx_node != 0) Args.push_back(Info.ssbo_desc_idx_node);
                 uint32_t LeaNode = appendNodeToBB(*CurBB, cmpbe_op::LEA_BUF, "lea_" + std::to_string(ResId),
                                                   ResTyId, Args, Info.base_var_id, ResId);
                 CurBB->nodes.back().byte_offset = Info.const_byte_offset;
-                if (SsboArrayVars.count(Info.base_var_id)) {
+                if (Info.sc == SC_Workgroup) {
+                    CurBB->nodes.back().sub_pred = "workgroup";
+                } else if (SsboArrayVars.count(Info.base_var_id)) {
                     CurBB->nodes.back().sub_pred = "ssbo_array";
                 }
                 SpvToNode[ResId] = LeaNode;
@@ -1580,7 +1590,7 @@ int spirv_compile_shader(cmpbe_shader_context* ctx) {
                     CurBB->nodes.back().byte_offset = static_cast<int32_t>(IdLocations[BaseVarId] * 16) + ByteOff;
                 }
                 SpvToNode[ResId] = NId;
-            } else if (SC == SC_StorageBuffer || IdIsSsboVar.count(BaseVarId) > 0) {
+            } else if (SC == SC_StorageBuffer || SC == SC_Workgroup || IdIsSsboVar.count(BaseVarId) > 0) {
                 std::vector<uint32_t> Args;
                 if (SpvToNode.count(PtrId)) Args.push_back(SpvToNode[PtrId]);
                 else if (DynIdxNode != 0) Args.push_back(DynIdxNode);

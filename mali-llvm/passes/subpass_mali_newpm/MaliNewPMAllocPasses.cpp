@@ -294,6 +294,52 @@ PreservedAnalyses MaliFindBestBlock::run(Function&, FunctionAnalysisManager&) { 
 // indices (4, 0, 2) and assigns 64-bit FAU slot metadata (u0.w0 .. u63.w1).
 // ============================================================================
 PreservedAnalyses MaliUniformAllocation::run(Module& M, ModuleAnalysisManager&) {
+    for (auto& FPtr : M.Functions) {
+        Function& F = *FPtr;
+        if (F.ReferenceR55p0 || F.StageKind != "compute") continue;
+        LLVMContext& Ctx = F.getParent()->getContext();
+        Type* I32 = Type::getInt32Ty(Ctx);
+        for (auto& BB : F.Blocks) {
+            for (size_t i = 0; i < BB->InstList.size(); ++i) {
+                Instruction* Shl = BB->InstList[i].get();
+                if (Shl->OpcodeName == "shl" && Shl->Operands.size() == 2 &&
+                    Shl->Operands[1] && Shl->Operands[1]->IsConstant && Shl->Operands[1]->ConstInt == 2) {
+                    auto* AndI = dynamic_cast<Instruction*>(Shl->Operands[0]);
+                    if (AndI && AndI->OpcodeName == "and" && AndI->Operands.size() == 2 &&
+                        AndI->Operands[1] && AndI->Operands[1]->IsConstant && AndI->Operands[1]->ConstInt == 31 &&
+                        AndI->users().size() >= 1) {
+                        AndI->OpcodeName = "shl";
+                        AndI->NoUnsignedWrap = true; AndI->NoSignedWrap = true;
+                        AndI->Operands[1] = F.getOrCreateConstInt(2, I32);
+                        Shl->OpcodeName = "and";
+                        Shl->NoUnsignedWrap = false; Shl->NoSignedWrap = false;
+                        Shl->Operands[1] = F.getOrCreateConstInt(124, I32);
+                        for (size_t j = i + 1; j < BB->InstList.size(); ++j) {
+                            Instruction* Shl2 = BB->InstList[j].get();
+                            if (Shl2->OpcodeName == "shl" && Shl2->Operands.size() == 2 &&
+                                Shl2->Operands[0] == AndI && Shl2->Operands[1] &&
+                                Shl2->Operands[1]->IsConstant && Shl2->Operands[1]->ConstInt == 2) {
+                                auto UsersCopy = Shl2->users();
+                                for (Instruction* U : UsersCopy) {
+                                    for (size_t k = 0; k < U->Operands.size(); ++k) {
+                                        if (U->Operands[k] == Shl2) {
+                                            U->Operands[k] = Shl;
+                                            Shl->addUser(U);
+                                        }
+                                    }
+                                }
+                                for (Value* Op : Shl2->Operands) if (Op) Op->removeUser(Shl2);
+                                BB->InstList.erase(BB->InstList.begin() + static_cast<ptrdiff_t>(j));
+                                break;
+                            }
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
     LLVMContext& Ctx = M.getContext();
     Type* I32 = Type::getInt32Ty(Ctx);
     for (auto& F : M.Functions) {

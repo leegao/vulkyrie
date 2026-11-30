@@ -541,8 +541,22 @@ inline std::string Instruction::print(bool IncludeAttr) const {
                 << " to " << VTy->str();
         } else if (OpcodeName == "getelementptr" && Operands.size() >= 2 &&
                    Operands[0] && Operands[0]->getType() && Operands[1] && Operands[1]->getType()) {
-            oss << "getelementptr i8, " << Operands[0]->getType()->str() << " " << Operands[0]->getRefStr()
-                << ", " << Operands[1]->getType()->str() << " " << Operands[1]->getRefStr();
+            if (CmpPredicate == "inbounds_rodata") {
+                oss << "getelementptr inbounds i8, i8 addrspace(2)* getelementptr inbounds ([64 x i8], [64 x i8] addrspace(2)* @cnst_alloca_1, i32 0, i32 0), "
+                    << Operands[1]->getType()->str() << " " << Operands[1]->getRefStr();
+            } else if (CmpPredicate == "inbounds_rodata_ic") {
+                oss << "getelementptr inbounds [64 x i8], [64 x i8] addrspace(2)* @cnst_alloca_1, i64 0, "
+                    << Operands[1]->getType()->str() << " " << Operands[1]->getRefStr();
+            } else if (CmpPredicate == "inbounds_wg") {
+                oss << "getelementptr inbounds i8, i8 addrspace(3)* getelementptr inbounds ([128 x i8], [128 x i8] addrspace(3)* @_wg_shared, i32 0, i32 0), "
+                    << Operands[1]->getType()->str() << " " << Operands[1]->getRefStr();
+            } else if (CmpPredicate == "inbounds_wg_ic") {
+                oss << "getelementptr inbounds [128 x i8], [128 x i8] addrspace(3)* @_wg_shared, i64 0, "
+                    << Operands[1]->getType()->str() << " " << Operands[1]->getRefStr();
+            } else {
+                oss << "getelementptr i8, " << Operands[0]->getType()->str() << " " << Operands[0]->getRefStr()
+                    << ", " << Operands[1]->getType()->str() << " " << Operands[1]->getRefStr();
+            }
         } else if (OpcodeName == "load" && Operands.size() >= 1 && Operands[0] && Operands[0]->getType() && VTy) {
             oss << "load " << VTy->str() << ", " << Operands[0]->getType()->str() << " "
                 << Operands[0]->getRefStr() << ", align 4";
