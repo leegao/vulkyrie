@@ -870,16 +870,33 @@ int pass_cse_nodes(cmpbep_pass_manager_context* pm_ctx) {
             if (N.op != cmpbe_op::SWIZZLE && N.op != cmpbe_op::FMUL && N.op != cmpbe_op::FADD &&
                 N.op != cmpbe_op::FSUB && N.op != cmpbe_op::FNEG && N.op != cmpbe_op::FABS &&
                 N.op != cmpbe_op::FMA && N.op != cmpbe_op::IADD && N.op != cmpbe_op::IMUL &&
-                N.op != cmpbe_op::LD_UNIFORM) {
+                N.op != cmpbe_op::LD_UNIFORM && N.op != cmpbe_op::VECTOR_COMBINE &&
+                N.op != cmpbe_op::LOGICAL_OP && N.op != cmpbe_op::SELECT) {
                 continue;
             }
+            auto matchesPrev = [&](const cmpbe_node& Prev) -> bool {
+                return !Prev.erased &&
+                       Prev.op == N.op && Prev.num_components == N.num_components &&
+                       Prev.bit_width == N.bit_width && Prev.is_float == N.is_float &&
+                       Prev.args == N.args && Prev.swizzle == N.swizzle &&
+                       Prev.sub_pred == N.sub_pred &&
+                       Prev.sym_id == N.sym_id && Prev.byte_offset == N.byte_offset;
+            };
+            bool Matched = false;
+            if (!LIR.blocks.empty() && &BB != &LIR.blocks[0]) {
+                for (const auto& Prev : LIR.blocks[0].nodes) {
+                    if (matchesPrev(Prev)) {
+                        Repl[N.id] = Prev.id;
+                        N.erased = true;
+                        Matched = true;
+                        break;
+                    }
+                }
+            }
+            if (Matched) continue;
             for (size_t j = 0; j < i; ++j) {
                 const auto& Prev = BB.nodes[j];
-                if (Prev.erased) continue;
-                if (Prev.op == N.op && Prev.num_components == N.num_components &&
-                    Prev.bit_width == N.bit_width && Prev.is_float == N.is_float &&
-                    Prev.args == N.args && Prev.swizzle == N.swizzle &&
-                    Prev.sym_id == N.sym_id && Prev.byte_offset == N.byte_offset) {
+                if (matchesPrev(Prev)) {
                     Repl[N.id] = Prev.id;
                     N.erased = true;
                     break;
@@ -1018,6 +1035,7 @@ int pass_conditional_select(cmpbep_pass_manager_context* pm_ctx) {
                         }
                         if (FoundHdr && FoundSide) {
                             MN.op = cmpbe_op::SELECT;
+                            MN.is_if_convert_select = true;
                             MN.args = {CondId, SideIsTrue ? ValSide : ValHdr, SideIsTrue ? ValHdr : ValSide};
                             MN.phi_incomings.clear();
                         }

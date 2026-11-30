@@ -556,5 +556,30 @@ class BisectTests(unittest.TestCase):
         self.assertLessEqual(isa_cp.alignment.ied, 7.5)
         self.assertGreaterEqual(isa_cp.alignment.similarity_pct, 83.0)
 
+
+    def test_v15_d0625ed6_full_pipeline_zero_ied(self):
+        """Regression test for Checkpoint v15 exact 0.00 IED across all 22 passes (LIR2LLVM, NEWPM, MIR, FinalISA) on d0625ed6e74d."""
+        from pathlib import Path
+        from tools.diff_spirv.runners import discover_compilers
+        from tools.diff_spirv.waterfall import run_waterfall_diff
+
+        repo_root = Path(__file__).resolve().parents[3]
+        shader = repo_root / "shaders" / "sweep-200" / "d0625ed6e74d74160a400770aa47aed83de2e74bd330061db79f386c1a3781f9.spv"
+        paths = discover_compilers(str(repo_root))
+        if not (paths.r54_oracle and paths.mali_llvm and shader.exists()):
+            self.skipTest("r54p3 oracle, mali-valhall-opt, or d0625ed6e74d.spv not present")
+        rep = run_waterfall_diff(paths, str(shader), stage="fragment", stop_on_first=False)
+        self.assertGreaterEqual(len(rep.checkpoints), 20)
+        for cp in rep.checkpoints:
+            self.assertEqual(
+                cp.alignment.ied,
+                0.0,
+                f"Expected IED=0.0 at {cp.layer}:{cp.pass_name}, got {cp.alignment.ied}",
+            )
+            self.assertEqual(cp.r54_insts, cp.vm_insts, f"Inst count mismatch at {cp.layer}:{cp.pass_name}")
+        isa_cp = next(cp for cp in rep.checkpoints if cp.pass_name == "FinalISA")
+        self.assertEqual(isa_cp.r54_insts, 45)
+        self.assertEqual(isa_cp.vm_insts, 45)
+
 if __name__ == "__main__":
     unittest.main()

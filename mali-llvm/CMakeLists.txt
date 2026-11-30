@@ -69,6 +69,7 @@ set(MALI_CORE_SOURCES
     passes/subpass_valhall_post_ra/ValhallFinalizeAndAsm.cpp
     passes/subpass_valhall_mir/ValhallMirParitySubpasses.cpp
     passes/subpass_valhall_mir/ValhallR54MirSubpasses.cpp
+    passes/subpass_valhall_mir/ValhallR54MultiBlockSubpass.cpp
     src/CmpbeLIRPasses.cpp
     src/DummyModulePassNewPM.cpp
     src/MaliLegacyPasses.cpp

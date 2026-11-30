@@ -1,5 +1,6 @@
 #include "subpass_cmpbe_lir/CmpbeLirPassesInternal.h"
 #include <algorithm>
+#include <functional>
 #include <cmath>
 #include <cstring>
 #include <iomanip>
@@ -166,12 +167,14 @@ static void populateLLVMModuleFromLIR(const cmpbe_shader_context* ctx, mali::Mod
     };
     std::vector<DeferredLLVMPhi> DeferredPhis;
 
+    std::unordered_map<std::string, Value*> InVarInEntry;
     for (size_t bbi = 0; bbi < ctx->lir.blocks.size(); ++bbi) {
         const auto& LBB = ctx->lir.blocks[bbi];
         BasicBlock* BB = F->Blocks[bbi + LirBlockOffset].get();
 
         std::unordered_map<uint32_t, Instruction*> RtBlendInBB;
         std::unordered_map<uint32_t, std::array<Value*, 4>> RtBlendLanesInBB;
+        std::unordered_map<uint32_t, std::array<Value*, 4>> RtBlendWidePartsInBB;
         std::unordered_map<uint32_t, Instruction*> OutAttrInBB;
         std::unordered_set<uint32_t> NoPerspVecDeferNodes;
         std::unordered_map<uint32_t, uint32_t> LirNodeUseCount;
@@ -270,6 +273,26 @@ static void populateLLVMModuleFromLIR(const cmpbe_shader_context* ctx, mali::Mod
                     NodeToVal[N.id] = BB->appendInst(std::move(MulV2));
                     break;
                 }
+                if (!ctx->reference_r55p0 && N.op == cmpbe_op::VECTOR_COMBINE && N.args.size() == 2) {
+                    auto* E0 = dynamic_cast<Instruction*>(getValOrDefault(N.args[0], ResTy->getElementType()));
+                    auto* E1 = dynamic_cast<Instruction*>(getValOrDefault(N.args[1], ResTy->getElementType()));
+                    if (E0 && E1 && E0->OpcodeName == "extractelement" && E1->OpcodeName == "extractelement" &&
+                        E0->getNumOperands() >= 2 && E1->getNumOperands() >= 2 &&
+                        E0->getOperand(0) == E1->getOperand(0) &&
+                        E0->getOperand(0) && E0->getOperand(0)->getType() &&
+                        E0->getOperand(0)->getType()->isVectorTy() &&
+                        E0->getOperand(1)->IsConstant && E1->getOperand(1)->IsConstant) {
+                        auto Shuf = std::make_unique<Instruction>("shufflevector", N.name, ResTy);
+                        Shuf->addOperand(E0->getOperand(0));
+                        Shuf->addOperand(F->getOrCreateUndef(E0->getOperand(0)->getType()));
+                        Shuf->ShuffleMask = {
+                            static_cast<int>(E0->getOperand(1)->ConstInt),
+                            static_cast<int>(E1->getOperand(1)->ConstInt)
+                        };
+                        NodeToVal[N.id] = BB->appendInst(std::move(Shuf));
+                        break;
+                    }
+                }
                 if (!N.args.empty()) {
                     // Emit r55p0 lir2llvm canonical vector construction (insertelement + shufflevector tree)
                     Value* Acc = F->getOrCreateUndef(ResTy);
@@ -341,15 +364,35 @@ static void populateLLVMModuleFromLIR(const cmpbe_shader_context* ctx, mali::Mod
                     auto VarIt = InVarInBB.find(VarKey);
                     if (VarIt != InVarInBB.end()) {
                         BaseVarVal = VarIt->second;
+                    } else if (!ctx->reference_r55p0) {
+                        auto EntryIt = InVarInEntry.find(VarKey);
+                        if (EntryIt != InVarInEntry.end()) {
+                            BaseVarVal = EntryIt->second;
+                        }
                     }
                 }
                 if (!BaseVarVal) {
+                    bool FirstAttrHandle = true;
+                    for (const auto& KV : SymHandleVal) {
+                        if (auto* SI = dynamic_cast<Instruction*>(KV.second)) {
+                            if (mali::intrinsics::isAttrIndex(SI->IntrinsicName)) {
+                                FirstAttrHandle = false;
+                                break;
+                            }
+                        }
+                    }
                     if (!SymHandleVal.count(N.sym_id)) {
+                        int64_t AttrIdx = 0;
+                        for (const auto& KV : SymHandleVal) {
+                            if (auto* SI = dynamic_cast<Instruction*>(KV.second)) {
+                                if (mali::intrinsics::isAttrIndex(SI->IntrinsicName)) ++AttrIdx;
+                            }
+                        }
                         auto SH = std::make_unique<Instruction>("call", "sym_inp_" + std::to_string(N.sym_id), I32);
                         SH->IntrinsicName = mali::intrinsics::getAttributeIndex(ctx->reference_r55p0);
-                        SH->addOperand(F->getOrCreateConstInt(0, I32));
+                        SH->addOperand(F->getOrCreateConstInt(AttrIdx, I32));
                         BasicBlock* EntryBB = F->Blocks[LirBlockOffset].get();
-                        if (!ctx->reference_r55p0 && !EntryBB->InstList.empty()) {
+                        if (!ctx->reference_r55p0 && FirstAttrHandle && !EntryBB->InstList.empty()) {
                             Instruction* InsertBefore = nullptr;
                             for (const auto& EI : EntryBB->InstList) {
                                 if (!mali::intrinsics::isAttrIndex(EI->IntrinsicName) &&
@@ -370,10 +413,12 @@ static void populateLLVMModuleFromLIR(const cmpbe_shader_context* ctx, mali::Mod
                         Cov->IntrinsicName = mali::intrinsics::getCumulativeCoverage(ctx->reference_r55p0);
                         FragCoverageInit = BB->appendInst(std::move(Cov));
                     }
-                    if (!FragBarycentric) {
+                    Value* BaryForVar = FragBarycentric;
+                    if (!BaryForVar || (!ctx->reference_r55p0 && !FirstAttrHandle)) {
                         auto Bary = std::make_unique<Instruction>("call", "bary_ij", I32);
                         Bary->IntrinsicName = mali::intrinsics::getSampleCentroidId(ctx->reference_r55p0);
-                        FragBarycentric = BB->appendInst(std::move(Bary));
+                        BaryForVar = BB->appendInst(std::move(Bary));
+                        if (!FragBarycentric) FragBarycentric = BaryForVar;
                     }
                     Type* LoadTy = (!ctx->reference_r55p0 && N.num_components == 1) ? V4F32 : ResTy;
                     auto I = std::make_unique<Instruction>("call", N.name, LoadTy);
@@ -386,12 +431,13 @@ static void populateLLVMModuleFromLIR(const cmpbe_shader_context* ctx, mali::Mod
                     }
                     I->ByteOffset = (N.byte_offset / 16) * 16;
                     I->addOperand(F->getOrCreateConstInt(2, I64));
-                    I->addOperand(FragBarycentric);
+                    I->addOperand(BaryForVar);
                     I->addOperand(SymHandleVal[N.sym_id]);
                     for (uint32_t A : N.args) I->addOperand(getValOrDefault(A, I32));
                     BaseVarVal = BB->appendInst(std::move(I));
                     if (!VarKey.empty()) {
                         InVarInBB[VarKey] = BaseVarVal;
+                        if (bbi == 0) InVarInEntry[VarKey] = BaseVarVal;
                     }
                 }
 
@@ -826,6 +872,33 @@ static void populateLLVMModuleFromLIR(const cmpbe_shader_context* ctx, mali::Mod
             }
             case cmpbe_op::FCMP:
             case cmpbe_op::ICMP: {
+                if (!F->ReferenceR55p0 && N.op == cmpbe_op::FCMP && N.sub_pred == "one" && N.args.size() >= 2) {
+                    Value* Lhs = getValOrDefault(N.args[0]);
+                    Value* Rhs = getValOrDefault(N.args[1]);
+                    auto Lt = std::make_unique<Instruction>("fcmp", N.name + ".lt", ResTy);
+                    Lt->CmpPredicate = "olt";
+                    Lt->FastMathContract = true;
+                    Lt->FastMathNSZ = true;
+                    Lt->FastMathMaliNNan = true;
+                    Lt->addOperand(Lhs);
+                    Lt->addOperand(Rhs);
+                    Value* LtV = BB->appendInst(std::move(Lt));
+
+                    auto Gt = std::make_unique<Instruction>("fcmp", N.name + ".gt", ResTy);
+                    Gt->CmpPredicate = "ogt";
+                    Gt->FastMathContract = true;
+                    Gt->FastMathNSZ = true;
+                    Gt->FastMathMaliNNan = true;
+                    Gt->addOperand(Lhs);
+                    Gt->addOperand(Rhs);
+                    Value* GtV = BB->appendInst(std::move(Gt));
+
+                    auto OrI = std::make_unique<Instruction>("or", N.name, ResTy);
+                    OrI->addOperand(LtV);
+                    OrI->addOperand(GtV);
+                    NodeToVal[N.id] = BB->appendInst(std::move(OrI));
+                    break;
+                }
                 auto I = std::make_unique<Instruction>((N.op == cmpbe_op::FCMP) ? "fcmp" : "icmp", N.name, ResTy);
                 I->CmpPredicate = N.sub_pred.empty() ? "olt" : N.sub_pred;
                 if (N.op == cmpbe_op::FCMP) {
@@ -866,22 +939,63 @@ static void populateLLVMModuleFromLIR(const cmpbe_shader_context* ctx, mali::Mod
                 break;
             }
             case cmpbe_op::SELECT: {
-                auto I = std::make_unique<Instruction>("select", N.name, ResTy);
-                if (!ctx->reference_r55p0 && ResTy->getScalarType()->isFloatingPointTy()) {
-                    I->FastMathNSZ = true;
-                    I->FastMathContract = !N.no_contraction;
-                    I->FastMathMaliNNan = true;
-                }
                 if (N.args.size() >= 3) {
                     Value* CondV = getValOrDefault(N.args[0]);
                     if (!CondV->getType() || !CondV->getType()->isVectorTy()) {
                         CondV = getValOrDefault(N.args[0], I1);
                     }
+                    Value* TV = getValOrDefault(N.args[1], ResTy);
+                    Value* FV = getValOrDefault(N.args[2], ResTy);
+                    if (!ctx->reference_r55p0 && N.is_if_convert_select && ResTy->isFloatTy() &&
+                        TV && FV && !TV->IsConstant && !FV->IsConstant) {
+                        auto asI32 = [&](Value* V, const std::string& Suf, bool PlaceAfterDef) -> Value* {
+                            if (auto* BI = dynamic_cast<Instruction*>(V)) {
+                                if (BI->OpcodeName == "bitcast" && BI->getNumOperands() >= 1 &&
+                                    BI->getOperand(0)->getType() && BI->getOperand(0)->getType()->isIntegerTy(32)) {
+                                    return BI->getOperand(0);
+                                }
+                            }
+                            auto BC = std::make_unique<Instruction>("bitcast", N.name + Suf, I32);
+                            BC->addOperand(V);
+                            if (PlaceAfterDef) {
+                                if (auto* DefI = dynamic_cast<Instruction*>(V)) {
+                                    if (DefI->Parent == BB) {
+                                        for (size_t idx = 0; idx < BB->InstList.size(); ++idx) {
+                                            if (BB->InstList[idx].get() == DefI && idx + 1 < BB->InstList.size()) {
+                                                return BB->insertBefore(BB->InstList[idx + 1].get(), std::move(BC));
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            return BB->appendInst(std::move(BC));
+                        };
+                        Value* FI32 = asI32(FV, ".f_i32", /*PlaceAfterDef=*/true);
+                        Value* TI32 = asI32(TV, ".t_i32", /*PlaceAfterDef=*/false);
+                        auto SelI = std::make_unique<Instruction>("select", N.name + ".i32", I32);
+                        SelI->addOperand(CondV);
+                        SelI->addOperand(TI32);
+                        SelI->addOperand(FI32);
+                        Value* SelV = BB->appendInst(std::move(SelI));
+                        auto OutF = std::make_unique<Instruction>("bitcast", N.name, F32);
+                        OutF->addOperand(SelV);
+                        NodeToVal[N.id] = BB->appendInst(std::move(OutF));
+                        break;
+                    }
+                    auto I = std::make_unique<Instruction>("select", N.name, ResTy);
+                    if (!ctx->reference_r55p0 && !N.is_if_convert_select && ResTy->getScalarType()->isFloatingPointTy()) {
+                        I->FastMathNSZ = true;
+                        I->FastMathContract = !N.no_contraction;
+                        I->FastMathMaliNNan = true;
+                    }
                     I->addOperand(CondV);
-                    I->addOperand(getValOrDefault(N.args[1], ResTy));
-                    I->addOperand(getValOrDefault(N.args[2], ResTy));
+                    I->addOperand(TV);
+                    I->addOperand(FV);
+                    NodeToVal[N.id] = BB->appendInst(std::move(I));
+                } else {
+                    auto I = std::make_unique<Instruction>("select", N.name, ResTy);
+                    NodeToVal[N.id] = BB->appendInst(std::move(I));
                 }
-                NodeToVal[N.id] = BB->appendInst(std::move(I));
                 break;
             }
             case cmpbe_op::PHI: {
@@ -984,6 +1098,88 @@ static void populateLLVMModuleFromLIR(const cmpbe_shader_context* ctx, mali::Mod
             case cmpbe_op::ST_TILE: {
                 uint32_t RtIdx = N.byte_offset / 16u;
                 uint32_t LaneIdx = (N.byte_offset % 16u) / 4u;
+                const cmpbe_node* BlendSrcNode0 = !N.args.empty() ? ctx->lir.findNode(N.args[0]) : nullptr;
+                bool IsScalarLaneR54 = (!ctx->reference_r55p0 && HasDiscardInShader && bbi > 0 && BlendSrcNode0 && BlendSrcNode0->num_components == 1 && LaneIdx < 4);
+                if (IsScalarLaneR54 && !RtBlendInBB.count(RtIdx)) {
+                    Value* LaneVal = getValOrDefault(N.args[0], F32);
+                    Type* V1F32 = Type::getFixedVectorTy(F32, 1);
+                    auto Ins1 = std::make_unique<Instruction>("insertelement", "blend.ins." + std::to_string(LaneIdx), V1F32);
+                    Ins1->addOperand(F->getOrCreateUndef(V1F32));
+                    Ins1->addOperand(LaneVal);
+                    Ins1->addOperand(F->getOrCreateConstInt(0, I32));
+                    Value* V1P = BB->appendInst(std::move(Ins1));
+
+                    auto Shuf4 = std::make_unique<Instruction>("shufflevector", "blend.widen." + std::to_string(LaneIdx), V4F32);
+                    Shuf4->addOperand(V1P);
+                    Shuf4->addOperand(F->getOrCreateUndef(V1F32));
+                    Shuf4->ShuffleMask = {
+                        (LaneIdx == 0) ? 0 : -1,
+                        (LaneIdx == 1) ? 0 : -1,
+                        (LaneIdx == 2) ? 0 : -1,
+                        (LaneIdx == 3) ? 0 : -1
+                    };
+                    if (!RtBlendWidePartsInBB.count(RtIdx)) {
+                        RtBlendWidePartsInBB[RtIdx] = {nullptr, nullptr, nullptr, nullptr};
+                    }
+                    RtBlendWidePartsInBB[RtIdx][LaneIdx] = BB->appendInst(std::move(Shuf4));
+                    auto& Parts = RtBlendWidePartsInBB[RtIdx];
+                    if (Parts[0] && Parts[1] && Parts[2] && Parts[3]) {
+                        auto M01 = std::make_unique<Instruction>("shufflevector", "blend.m01", V4F32);
+                        M01->addOperand(Parts[0]);
+                        M01->addOperand(Parts[1]);
+                        M01->ShuffleMask = {0, 5, -1, -1};
+                        Value* P01 = BB->appendInst(std::move(M01));
+
+                        auto M012 = std::make_unique<Instruction>("shufflevector", "blend.m012", V4F32);
+                        M012->addOperand(P01);
+                        M012->addOperand(Parts[2]);
+                        M012->ShuffleMask = {0, 1, 6, -1};
+                        Value* P012 = BB->appendInst(std::move(M012));
+
+                        auto M0123 = std::make_unique<Instruction>("shufflevector", "blend.vec", V4F32);
+                        M0123->addOperand(P012);
+                        M0123->addOperand(Parts[3]);
+                        M0123->ShuffleMask = {0, 1, 2, 7};
+                        Value* Packed = BB->appendInst(std::move(M0123));
+
+                        BasicBlock* BlendBB = BB;
+                        if (HasDiscardInShader) {
+                            BasicBlock* ExitBB = F->createBasicBlock(BB->getName().str() + "_exit");
+                            auto BrExit = std::make_unique<Instruction>("br", "", VoidT);
+                            BrExit->addOperand(ExitBB);
+                            BB->appendInst(std::move(BrExit));
+                            BB->Successors.push_back(ExitBB);
+                            ExitBB->Predecessors.push_back(BB);
+                            BlendBB = ExitBB;
+                        }
+                        if (!FragCoverageInit) {
+                            auto Cov = std::make_unique<Instruction>("call", "cov_init", I16);
+                            Cov->IntrinsicName = mali::intrinsics::getCumulativeCoverage(ctx->reference_r55p0);
+                            FragCoverageInit = BlendBB->appendInst(std::move(Cov));
+                        }
+                        Value* CoverageAfterAtest = FragCoverageInit;
+                        if (HasDiscardInShader || ctx->has_frag_depth_out || ctx->has_sample_mask_out) {
+                            auto Atest = std::make_unique<Instruction>("call", "atest_cov", I16);
+                            Atest->IntrinsicName = mali::intrinsics::atest(F->ReferenceR55p0);
+                            Atest->addOperand(F->getOrCreateConstFloat(0.0, F16));
+                            Atest->addOperand(FragCoverageInit);
+                            CoverageAfterAtest = BlendBB->appendInst(std::move(Atest));
+                        }
+                        auto BDesc = std::make_unique<Instruction>("call", "blend_desc", I64);
+                        BDesc->IntrinsicName = mali::intrinsics::getInternalBlendDescriptor(ctx->reference_r55p0);
+                        BDesc->addOperand(F->getOrCreateConstInt(0, I32));
+                        Value* BDescVal = BlendBB->appendInst(std::move(BDesc));
+
+                        auto BI = std::make_unique<Instruction>("call", "", VoidT);
+                        BI->IntrinsicName = mali::intrinsics::blend("v4f32", ctx->reference_r55p0);
+                        BI->ByteOffset = RtIdx * 16u;
+                        BI->addOperand(Packed);
+                        BI->addOperand(BDescVal);
+                        BI->addOperand(CoverageAfterAtest);
+                        RtBlendInBB[RtIdx] = BlendBB->appendInst(std::move(BI));
+                    }
+                    break;
+                }
                 auto RtIt = RtBlendInBB.find(RtIdx);
                 if (RtIt != RtBlendInBB.end()) {
                     Instruction* ExistingBlend = RtIt->second;
@@ -1152,8 +1348,14 @@ static void populateLLVMModuleFromLIR(const cmpbe_shader_context* ctx, mali::Mod
                 break;
             }
             case cmpbe_op::RET: {
+                BasicBlock* RetBB = BB;
+                if (!BB->InstList.empty() && BB->InstList.back()->OpcodeName == "br" &&
+                    BB->Successors.size() == 1 && BB->Successors[0]->InstList.size() >= 1 &&
+                    BB->Successors[0]->InstList.back()->OpcodeName != "ret") {
+                    RetBB = BB->Successors[0];
+                }
                 auto I = std::make_unique<Instruction>("ret", "", VoidT);
-                BB->appendInst(std::move(I));
+                RetBB->appendInst(std::move(I));
                 break;
             }
             default:
@@ -1165,6 +1367,198 @@ static void populateLLVMModuleFromLIR(const cmpbe_shader_context* ctx, mali::Mod
     // Populate deferred PHI operands now that all blocks' NodeToVal entries exist
     if (!ctx->reference_r55p0) {
         mali::subpass_lir2llvm::sinkSingleUseExtracts(F);
+
+        // 1) Sink entry-block ld.var groups whose extracted lanes are only used in later blocks
+        //    to just before the first discard (matching r54p3 lir2llvm demand placement).
+        if (F->Blocks.size() > LirBlockOffset) {
+            BasicBlock* EntryBB = F->Blocks[LirBlockOffset].get();
+            Instruction* FirstDiscard = nullptr;
+            for (const auto& Inst : EntryBB->InstList) {
+                if (Inst->OpcodeName == "call" && mali::intrinsics::isDiscard(Inst->IntrinsicName)) {
+                    FirstDiscard = Inst.get();
+                    break;
+                }
+            }
+            if (FirstDiscard) {
+                std::vector<Instruction*> ToSink;
+                for (size_t idx = 0; idx < EntryBB->InstList.size(); ++idx) {
+                    Instruction* I = EntryBB->InstList[idx].get();
+                    if (I == FirstDiscard) break;
+                    if (I->OpcodeName == "call" && mali::intrinsics::isLdVar(I->IntrinsicName) && idx > 5) {
+                        bool UsedInEntry = false;
+                        std::vector<Instruction*> ExtInEntry;
+                        for (Instruction* U : I->users()) {
+                            if (U->Parent == EntryBB) {
+                                if (U->OpcodeName == "extractelement") {
+                                    ExtInEntry.push_back(U);
+                                    for (Instruction* EU : U->users()) {
+                                        if (EU->Parent == EntryBB) UsedInEntry = true;
+                                    }
+                                } else {
+                                    UsedInEntry = true;
+                                }
+                            }
+                        }
+                        if (!UsedInEntry) {
+                            if (I->getNumOperands() >= 3) {
+                                if (auto* AttrI = dynamic_cast<Instruction*>(I->getOperand(2))) {
+                                    if (AttrI->Parent == EntryBB && AttrI->users().size() == 1) ToSink.push_back(AttrI);
+                                }
+                            }
+                            if (I->getNumOperands() >= 2) {
+                                if (auto* BaryI = dynamic_cast<Instruction*>(I->getOperand(1))) {
+                                    if (BaryI->Parent == EntryBB && BaryI->users().size() == 1) ToSink.push_back(BaryI);
+                                }
+                            }
+                            ToSink.push_back(I);
+                            for (Instruction* ExtI : ExtInEntry) ToSink.push_back(ExtI);
+                        }
+                    }
+                }
+                for (Instruction* Mv : ToSink) {
+                    for (size_t k = 0; k < EntryBB->InstList.size(); ++k) {
+                        if (EntryBB->InstList[k].get() == Mv) {
+                            auto Ptr = std::move(EntryBB->InstList[k]);
+                            EntryBB->InstList.erase(EntryBB->InstList.begin() + static_cast<ptrdiff_t>(k));
+                            EntryBB->insertBefore(FirstDiscard, std::move(Ptr));
+                            break;
+                        }
+                    }
+                }
+            }
+
+            // 2) Hoist ld.uniform directly before recip.fast when immediately followed by fcmp using both.
+            for (size_t idx = 0; idx + 2 < EntryBB->InstList.size(); ++idx) {
+                Instruction* Recip = EntryBB->InstList[idx].get();
+                Instruction* LdU = EntryBB->InstList[idx + 1].get();
+                Instruction* Cmp = EntryBB->InstList[idx + 2].get();
+                if (Recip->OpcodeName == "call" &&
+                    Recip->IntrinsicName.find("recip.fast") != std::string::npos &&
+                    LdU->OpcodeName == "call" &&
+                    mali::intrinsics::isLdUniform(LdU->IntrinsicName) &&
+                    Cmp->OpcodeName == "fcmp" && Cmp->getNumOperands() >= 2 &&
+                    Cmp->getOperand(0) == Recip && Cmp->getOperand(1) == LdU) {
+                    std::swap(EntryBB->InstList[idx], EntryBB->InstList[idx + 1]);
+                }
+            }
+        }
+
+        // 2b) Demand-driven ordering in blocks ending in a 4-lane scalar blend pack:
+        //     r54p3 lir2llvm emits each blend channel's local def-chain in lane order (0, 1, 2, 3),
+        //     visiting FMA's lane-0 addend before its lane-1 multiplicand when both are local selects.
+        for (size_t bidx = LirBlockOffset + 1; HasDiscardInShader && bidx < F->Blocks.size(); ++bidx) {
+            BasicBlock* BB = F->Blocks[bidx].get();
+            Instruction* BlendVec = nullptr;
+            for (const auto& Inst : BB->InstList) {
+                if (Inst->OpcodeName == "shufflevector" && Inst->getName() == "blend.vec") {
+                    BlendVec = Inst.get();
+                    break;
+                }
+            }
+            if (!BlendVec) continue;
+            // Collect PHIs and terminators/m01/m012/blend.vec; reorder non-PHI, non-term body by DFS from blend.widen.0..3.
+            std::vector<Instruction*> WidenRoots;
+            for (int k = 0; k < 4; ++k) {
+                std::string Nm = "blend.widen." + std::to_string(k);
+                for (const auto& Inst : BB->InstList) {
+                    if (Inst->getName() == Nm) {
+                        WidenRoots.push_back(Inst.get());
+                        break;
+                    }
+                }
+            }
+            if (WidenRoots.size() != 4) continue;
+
+            std::unordered_map<Instruction*, size_t> OrigPos;
+            for (size_t idx = 0; idx < BB->InstList.size(); ++idx) {
+                OrigPos[BB->InstList[idx].get()] = idx;
+            }
+            std::unordered_set<Instruction*> Visited;
+            std::vector<Instruction*> Ordered;
+            // Keep all PHIs first in original order.
+            for (const auto& Inst : BB->InstList) {
+                if (Inst->OpcodeName == "phi") {
+                    Visited.insert(Inst.get());
+                    Ordered.push_back(Inst.get());
+                }
+            }
+            std::function<void(Instruction*)> dfs = [&](Instruction* I) {
+                if (!I || I->Parent != BB || !Visited.insert(I).second) return;
+                // Visit operands in canonical r54p3 order; for FMA(a, b, c) visit a, c, b if c is lane0 and b is lane1.
+                std::vector<size_t> OpOrder;
+                for (size_t oi = 0; oi < I->getNumOperands(); ++oi) OpOrder.push_back(oi);
+                if (I->OpcodeName == "call" && I->IntrinsicName.find("llvm.fma") != std::string::npos && OpOrder.size() == 3) {
+                    auto getExtractLane = [](Value* V) -> int {
+                        if (auto* SI = dynamic_cast<Instruction*>(V)) {
+                            if (SI->OpcodeName == "select" && SI->getNumOperands() >= 2) V = SI->getOperand(1);
+                        }
+                        if (auto* EI = dynamic_cast<Instruction*>(V)) {
+                            if (EI->OpcodeName == "extractelement" && EI->getNumOperands() >= 2 && EI->getOperand(1)->IsConstant)
+                                return static_cast<int>(EI->getOperand(1)->ConstInt);
+                        }
+                        return -1;
+                    };
+                    int L1 = getExtractLane(I->getOperand(1));
+                    int L2 = getExtractLane(I->getOperand(2));
+                    if (L2 >= 0 && L1 >= 0 && L2 < L1) {
+                        OpOrder = {0, 2, 1};
+                    }
+                }
+                for (size_t oi : OpOrder) {
+                    if (auto* OpI = dynamic_cast<Instruction*>(I->getOperand(oi))) {
+                        if (OpI->Parent == BB && OpI->OpcodeName != "phi") {
+                            dfs(OpI);
+                        }
+                    }
+                }
+                Ordered.push_back(I);
+            };
+            for (Instruction* WR : WidenRoots) dfs(WR);
+            // Append remaining instructions (blend.m01, blend.m012, blend.vec, br/ret, etc.) in original order.
+            for (const auto& Inst : BB->InstList) {
+                if (!Visited.count(Inst.get())) {
+                    Ordered.push_back(Inst.get());
+                }
+            }
+            if (Ordered.size() == BB->InstList.size()) {
+                std::unordered_map<Instruction*, std::unique_ptr<Instruction>> Owned;
+                for (auto& UP : BB->InstList) {
+                    Instruction* Raw = UP.get();
+                    Owned[Raw] = std::move(UP);
+                }
+                BB->InstList.clear();
+                for (Instruction* Raw : Ordered) {
+                    BB->InstList.push_back(std::move(Owned[Raw]));
+                }
+            }
+        }
+
+        // 3) Triangle-branch block layout: for condbr i1 %c, %then, %merge where %then -> br %merge,
+        //    place %merge (and any dedicated exit block) before %then (matching r54p3 lir2llvm).
+        for (size_t bi = 0; bi < F->Blocks.size(); ++bi) {
+            BasicBlock* Hdr = F->Blocks[bi].get();
+            if (Hdr->InstList.empty()) continue;
+            Instruction* Term = Hdr->InstList.back().get();
+            if (Term->OpcodeName != "condbr" || Term->getNumOperands() < 3) continue;
+            auto* ThenBB = dynamic_cast<BasicBlock*>(Term->getOperand(1));
+            auto* MergeBB = dynamic_cast<BasicBlock*>(Term->getOperand(2));
+            if (!ThenBB || !MergeBB || ThenBB == MergeBB) continue;
+            if (ThenBB->InstList.empty() || ThenBB->InstList.back()->OpcodeName != "br" ||
+                ThenBB->Successors.size() != 1 || ThenBB->Successors[0] != MergeBB) {
+                continue;
+            }
+            size_t ThenIdx = F->Blocks.size(), MergeIdx = F->Blocks.size();
+            for (size_t k = 0; k < F->Blocks.size(); ++k) {
+                if (F->Blocks[k].get() == ThenBB) ThenIdx = k;
+                if (F->Blocks[k].get() == MergeBB) MergeIdx = k;
+            }
+            if (ThenIdx < MergeIdx && MergeIdx < F->Blocks.size()) {
+                auto ThenPtr = std::move(F->Blocks[ThenIdx]);
+                F->Blocks.erase(F->Blocks.begin() + static_cast<ptrdiff_t>(ThenIdx));
+                F->Blocks.push_back(std::move(ThenPtr));
+                break;
+            }
+        }
     }
 
     for (const auto& DP : DeferredPhis) {

@@ -237,6 +237,7 @@ public:
         };
 
         if (Op == "COPY" || Op == "REG_SEQUENCE" || Op == "PSEUDO_FCLAMP_0_1_f32" ||
+            Op == "PSEUDO_FCLAMP_0_inf_f32" || Op == "PHI" ||
             Op == "PSEUDO_MOV_i64" || Op == "PSEUDO_BLEND_v4f32" || Op == "C_EOS" ||
             Op == "VARYING_MODE_UPDATE") {
             std::vector<std::string> Args;
@@ -254,7 +255,8 @@ public:
         } else if (Op == "MOV_i32" || Op == "MOV.i32") {
             emitPaddedMir("MOV_i32", {srcTok(1), "0", "0"});
         } else if (Op.find("LD_VAR_IMM_W") == 0) {
-            emitPaddedMir(Op, {srcTok(1), "0", "0", "0", "11", "0", "39668370194436"});
+            std::string AttrIdx = (Op.find("v3f32") != std::string::npos) ? "1" : "0";
+            emitPaddedMir(Op, {srcTok(1), "0", AttrIdx, "0", "11", "0", "39668370194436"});
         } else if (Op == "LD_VAR_SPECIAL_W_f32" || Op.find("LD_VAR_SPECIAL") == 0) {
             emitPaddedMir("LD_VAR_SPECIAL_W_f32", {"0", "0", "8814673366020"});
         } else if (Op == "FMUL_f32" || Op == "FMUL.f32") {
@@ -265,13 +267,21 @@ public:
         } else if (Op == "FCMP_f32" || Op == "FCMP.f32") {
             emitPaddedMir("FCMP_f32", {srcTok(1), "0", srcTok(2), "0", "117151746"});
         } else if (Op == "CSEL_u32" || Op == "CSEL.u32") {
-            emitPaddedMir("CSEL_u32", {srcTok(1), "0", "0", "0", srcTok(3), "0", srcTok(2), "0", "94209"});
+            if (Operands.size() >= 5) {
+                emitPaddedMir("CSEL_u32", {srcTok(1), "0", srcTok(2), "0", srcTok(3), "0", srcTok(4), "0", "235521"});
+            } else {
+                emitPaddedMir("CSEL_u32", {srcTok(1), "0", "0", "0", srcTok(3), "0", srcTok(2), "0", "94209"});
+            }
         } else if (Op == "CSEL_f32" || Op.find("CSEL.f32") == 0) {
             emitPaddedMir("CSEL_f32", {srcTok(1), "0", srcTok(2), "0", srcTok(3), "0", srcTok(4), "0", "235521"});
         } else if (Op.find("TEX_SINGLE_CONV_") == 0) {
             emitPaddedMir(Op, {srcTok(1), "0", srcTok(2), "0", "19466872475142149"});
         } else if (Op == "FMA_f32" || Op == "FMA.f32") {
-            emitPaddedMir("FMA_f32", {srcTok(1), "0", srcTok(2), "0", srcTok(3), "0", "0"});
+            std::string M1 = (Operands.size() > 1 && Operands[1].NegMod) ? "236545" : "0";
+            std::string M2 = (Operands.size() > 2 && Operands[2].NegMod) ? "236545" : "0";
+            std::string M3 = (Operands.size() > 3 && Operands[3].NegMod) ? "236545" : "0";
+            std::string OutM = !ClampMod.empty() ? "67585" : "0";
+            emitPaddedMir("FMA_f32", {srcTok(1), M1, srcTok(2), M2, srcTok(3), M3, OutM});
         } else if (Op == "LD_PKA_i32" || Op.find("LD_PKA.i32") == 0) {
             std::string OffT = (Operands.size() > 1 && Operands[1].Kind == MachineOperand::MO_FAU) ? "$ur3" : srcTok(1);
             std::string DscT = (Operands.size() > 2 && Operands[2].Kind == MachineOperand::MO_FAU) ? "$ur2" : srcTok(2);
@@ -288,6 +298,47 @@ public:
             emitPaddedMir(Op, {"$blenddescriptor0w1", "0", "0"});
         } else if (Op == "CALL_NOSTACK_NORET_BLEND") {
             emitPaddedMir(Op, {"$blenddescriptor0w1", "0", "362497"});
+        } else if (Op == "MOV_IMM_HX_v2i16") {
+            emitPaddedMir(Op, {srcTok(1), "0", "0"});
+        } else if (Op == "PSEUDO_FRECIP_FAST_f32" || Op == "FRCP_f32" || Op == "PSEUDO_FLOG2_FAST" ||
+                   Op == "FLOGD_f32" || Op == "S32_TO_F32") {
+            emitPaddedMir(Op, {srcTok(1), "0", "0"});
+        } else if (Op == "FREXPE_f32") {
+            emitPaddedMir(Op, {srcTok(1), "0", "223233"});
+        } else if (Op == "F32_TO_S32") {
+            emitPaddedMir(Op, {srcTok(1), "0", "291841"});
+        } else if (Op == "FADD_f32" || Op == "FADD.f32" || Op == "FADD_LSCALE_f32" ||
+                   Op == "FMAX_f32" || Op == "FMAX.f32" || Op == "OR_i32") {
+            std::string MOp = (Op == "FADD.f32") ? "FADD_f32" : ((Op == "FMAX.f32") ? "FMAX_f32" : Op);
+            std::string OutM = !ClampMod.empty() ? "67585" : "0";
+            emitPaddedMir(MOp, {srcTok(1), "0", srcTok(2), "0", OutM});
+        } else if (Op == "FMIN_f32" || Op == "FMIN.f32") {
+            std::string OutM = !ClampMod.empty() ? "35359746" : "232449";
+            emitPaddedMir("FMIN_f32", {srcTok(1), "0", srcTok(2), "0", OutM});
+        } else if (Op == "ICMP_u32") {
+            emitPaddedMir(Op, {srcTok(1), "0", srcTok(2), "0", "117151746"});
+        } else if (Op == "CSEL_v2u16") {
+            emitPaddedMir(Op, {srcTok(1), "0", "0", "0", srcTok(2), "0", srcTok(3), "0", "235521"});
+        } else if (Op == "DISCARD_f32") {
+            std::string BTok = (Operands.size() > 1) ? srcTok(1) : "0";
+            emitPaddedMir(Op, {srcTok(0), "0", BTok, "0", "124929"});
+            oss << " :: (store (s8) into Dependency, !alias.scope !10, !noalias !15)";
+        } else if (Op == "PSEUDO_ATEST_XHX") {
+            emitPaddedMir(Op, {srcTok(1), "0", srcTok(2), "0", "0"});
+            oss << " :: (store (s8) into Dependency, !alias.scope !20, !noalias !23)";
+        } else if (Op == "ATEST_XXHX" || Op == "ATEST") {
+            emitPaddedMir(Op, {srcTok(1), "0", srcTok(2), "0", "$atestdatumw0", "0", "0"});
+            oss << " :: (store (s8) into Dependency, !alias.scope !20, !noalias !23)";
+        } else if (Op == "LD_PKA_i64") {
+            std::string OffT = (Operands.size() > 1 && Operands[1].Kind == MachineOperand::MO_FAU) ? "$ur1" : srcTok(1);
+            std::string DscT = (Operands.size() > 2 && Operands[2].Kind == MachineOperand::MO_FAU) ? "$ur0" : srcTok(2);
+            emitPaddedMir("LD_PKA_i64", {OffT, "0", DscT, "0", "0"});
+        } else if (Op.find("TEX_SINGLE_NOCONV_") == 0) {
+            emitPaddedMir(Op, {srcTok(1), "0", srcTok(2), "0", "45105256122372"});
+        } else if (Op == "BRANCH") {
+            emitPaddedMir(Op, {srcTok(0), "0", srcTok(1), "0", "0"});
+        } else if (Op == "JUMP_LOCAL") {
+            emitPaddedMir(Op, {"-1", "0", srcTok(0), "0", "0"});
         } else {
             return print(IncludeAttr, /*IncludeFMF=*/true);
         }

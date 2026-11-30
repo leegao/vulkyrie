@@ -446,6 +446,43 @@ PreservedAnalyses MaliIC::run(Function& F, FunctionAnalysisManager& FAM) {
     DCEPass DCE;
     DCE.run(F, FAM);
     
+    for (int SelectIter = 0; SelectIter < 4; ++SelectIter) {
+        bool LocalChanged = false;
+        // Rule B0: Unwrap bitcast(float, select(c, bitcast(i32, X), bitcast(i32, Y))) -> select(c, X, Y)
+        // and bitcast(float, select(c, bitcast(i32, X), 0)) -> select(c, X, 0.0).
+        for (auto& BB : F.Blocks) {
+            for (size_t i = 0; i < BB->InstList.size(); ++i) {
+                Instruction* I = BB->InstList[i].get();
+                if (I->OpcodeName != "bitcast" || I->getNumOperands() != 1 ||
+                    !I->getType() || !I->getType()->isFloatTy()) continue;
+                auto* Sel = dynamic_cast<Instruction*>(I->getOperand(0));
+                if (!Sel || Sel->OpcodeName != "select" || Sel->getNumOperands() < 3) continue;
+                auto unwrapToFloat = [&](Value* V) -> Value* {
+                    if (!V) return nullptr;
+                    if (V->IsConstant && V->getType() && V->getType()->isIntegerTy(32) && V->ConstInt == 0) {
+                        return F.getOrCreateConstFloat(0.0, I->getType());
+                    }
+                    if (auto* BC = dynamic_cast<Instruction*>(V)) {
+                        if (BC->OpcodeName == "bitcast" && BC->getNumOperands() == 1 &&
+                            BC->getOperand(0)->getType() && BC->getOperand(0)->getType()->isFloatTy()) {
+                            return BC->getOperand(0);
+                        }
+                    }
+                    if (V->getType() && V->getType()->isFloatTy()) return V;
+                    return nullptr;
+                };
+                Value* TF = unwrapToFloat(Sel->getOperand(1));
+                Value* FF = unwrapToFloat(Sel->getOperand(2));
+                if (TF && FF) {
+                    Sel->setType(I->getType());
+                    Sel->setOperand(1, TF);
+                    Sel->setOperand(2, FF);
+                    I->doRAUW(Sel);
+                    LocalChanged = true;
+                    Changed = true;
+                }
+            }
+        }
     // Rule A: Fold nested same-condition selects:
     //   select(c, T, select(c, _, B)) -> select(c, T, B)
     //   select(c, select(c, A, _), F) -> select(c, A, F)
@@ -625,6 +662,35 @@ PreservedAnalyses MaliIC::run(Function& F, FunctionAnalysisManager& FAM) {
         }
     }
 
+        DCE.run(F, FAM);
+        if (!LocalChanged && SelectIter > 0) break;
+    }
+
+    // Rule D0: Recombine surviving or(fcmp olt a, b, fcmp ogt a, b) into single fcmp une a, b
+    // when GVN did not eliminate either half via range analysis.
+    for (auto& BB : F.Blocks) {
+        for (auto& I : BB->InstList) {
+            if (I->OpcodeName != "or" || I->getNumOperands() != 2) continue;
+            auto* L = dynamic_cast<Instruction*>(I->getOperand(0));
+            auto* R = dynamic_cast<Instruction*>(I->getOperand(1));
+            if (L && R && L->OpcodeName == "fcmp" && R->OpcodeName == "fcmp" &&
+                L->getNumOperands() == 2 && R->getNumOperands() == 2 &&
+                L->getOperand(0) == R->getOperand(0) && L->getOperand(1) == R->getOperand(1) &&
+                ((L->CmpPredicate == "olt" && R->CmpPredicate == "ogt") ||
+                 (L->CmpPredicate == "ogt" && R->CmpPredicate == "olt"))) {
+                I->OpcodeName = "fcmp";
+                I->CmpPredicate = "une";
+                I->FastMathContract = L->FastMathContract;
+                I->FastMathNSZ = L->FastMathNSZ;
+                I->FastMathMaliNNan = L->FastMathMaliNNan;
+                I->setOperand(0, L->getOperand(0));
+                I->setOperand(1, L->getOperand(1));
+                Changed = true;
+            }
+        }
+    }
+    DCE.run(F, FAM);
+
     // Rule D: fcmp une %x, 0.0 -> fcmp ogt %x, 0.0 when %x is provably >= 0.0 via maxnum(..., 0.0).
     auto isProvablyNonNegative = [](const Value* V) -> bool {
         auto check = [](auto& self, const Value* Cur, int Depth) -> bool {
@@ -658,31 +724,7 @@ PreservedAnalyses MaliIC::run(Function& F, FunctionAnalysisManager& FAM) {
         }
     }
 
-    // Hoist @llvm.bifrost.atest.f16 to immediately before entry's condbr when entry contains discard(s)
-    // and atest sits in a post-merge block (matching r54p3 early-ATEST placement).
-    if (!F.Blocks.empty() && F.Blocks.size() >= 3) {
-        BasicBlock* EntryBB = F.Blocks[0].get();
-        Instruction* EntryTerm = EntryBB->getTerminator();
-        bool EntryHasDiscard = false;
-        for (auto& I : EntryBB->InstList) {
-            if (mali::intrinsics::isDiscard(I->IntrinsicName)) EntryHasDiscard = true;
-        }
-        if (EntryHasDiscard && EntryTerm && EntryTerm->OpcodeName == "condbr") {
-            for (size_t bi = 1; bi < F.Blocks.size(); ++bi) {
-                BasicBlock* B = F.Blocks[bi].get();
-                for (auto it = B->InstList.begin(); it != B->InstList.end(); ++it) {
-                    if ((*it)->IntrinsicName.find("atest") != std::string::npos) {
-                        auto Moved = std::move(*it);
-                        B->InstList.erase(it);
-                        Moved->Parent = EntryBB;
-                        EntryBB->InstList.insert(EntryBB->InstList.end() - 1, std::move(Moved));
-                        Changed = true;
-                        break;
-                    }
-                }
-            }
-        }
-    }
+    // Note: early-ATEST hoisting happens in MaliUniformAllocation (matching r54p3).
 
     // In r54p3 mode, select instructions carry no fast-math flags at DummyModulePassExit.
     if (!F.ReferenceR55p0) {

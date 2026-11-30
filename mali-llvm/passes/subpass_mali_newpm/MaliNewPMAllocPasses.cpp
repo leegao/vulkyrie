@@ -151,6 +151,30 @@ PreservedAnalyses MaliIndexAllocation::run(Module& M, ModuleAnalysisManager&) {
 
     for (auto& F : M.Functions) {
         if (F->isDeclaration()) continue;
+        // Hoist @llvm.bifrost.atest.f16 to immediately before entry's condbr when entry contains discard(s)
+        // and atest sits in a post-merge block (matching r54p3 MaliUniformAllocation early-ATEST placement).
+        if (!F->ReferenceR55p0 && F->Blocks.size() >= 3) {
+            BasicBlock* EntryBB = F->Blocks[0].get();
+            Instruction* EntryTerm = EntryBB->getTerminator();
+            bool EntryHasDiscard = false;
+            for (auto& I : EntryBB->InstList) {
+                if (mali::intrinsics::isDiscard(I->IntrinsicName)) EntryHasDiscard = true;
+            }
+            if (EntryHasDiscard && EntryTerm && EntryTerm->OpcodeName == "condbr") {
+                for (size_t bi = 1; bi < F->Blocks.size(); ++bi) {
+                    BasicBlock* B = F->Blocks[bi].get();
+                    for (auto it = B->InstList.begin(); it != B->InstList.end(); ++it) {
+                        if ((*it)->IntrinsicName.find("atest") != std::string::npos) {
+                            auto Moved = std::move(*it);
+                            B->InstList.erase(it);
+                            Moved->Parent = EntryBB;
+                            EntryBB->InstList.insert(EntryBB->InstList.end() - 1, std::move(Moved));
+                            break;
+                        }
+                    }
+                }
+            }
+        }
         for (auto& BB : F->Blocks) {
             for (auto it = BB->InstList.begin(); it != BB->InstList.end();) {
                 Instruction* I = it->get();

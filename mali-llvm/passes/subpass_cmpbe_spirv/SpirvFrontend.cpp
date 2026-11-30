@@ -1695,8 +1695,14 @@ int spirv_compile_shader(cmpbe_shader_context* ctx) {
                 }
             }
             if (SampNode != 0) TexArgs.push_back(SampNode);
+            uint32_t TexSymId = SampId;
+            if (SpvToNode.count(SampId)) {
+                if (const cmpbe_node* SN = ctx->lir.findNode(SpvToNode[SampId])) {
+                    if (SN->sym_id != 0) TexSymId = SN->sym_id;
+                }
+            }
             uint32_t TId = appendNodeToBB(*CurBB, cmpbe_op::TEX_2D, "tex2d_" + std::to_string(ResId),
-                                          ResTyId, std::move(TexArgs), SampId, ResId);
+                                          ResTyId, std::move(TexArgs), TexSymId, ResId);
             CurBB->nodes.back().sampler_node = SampNode;
             CurBB->nodes.back().bias_node = BiasNode;
             CurBB->nodes.back().lod_node = LodNode;
@@ -2176,7 +2182,8 @@ int spirv_compile_shader(cmpbe_shader_context* ctx) {
                                           Words[PC + 1], {SpvToNode[Words[PC + 3]], SpvToNode[Words[PC + 4]]}, 0, ResId);
             const char* Pred = "olt";
             if (Opcode == OpFOrdEqual || Opcode == OpFUnordEqual) Pred = "oeq";
-            else if (Opcode == OpFOrdNotEqual || Opcode == OpFUnordNotEqual) Pred = "une";
+            else if (Opcode == OpFOrdNotEqual) Pred = "one";
+            else if (Opcode == OpFUnordNotEqual) Pred = "une";
             else if (Opcode == OpFOrdGreaterThan || Opcode == OpFUnordGreaterThan) Pred = "ogt";
             else if (Opcode == OpFOrdLessThanEqual || Opcode == OpFUnordLessThanEqual) Pred = "ole";
             else if (Opcode == OpFOrdGreaterThanEqual || Opcode == OpFUnordGreaterThanEqual) Pred = "oge";

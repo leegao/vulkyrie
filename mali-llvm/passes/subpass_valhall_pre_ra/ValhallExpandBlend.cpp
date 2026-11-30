@@ -30,7 +30,7 @@ bool ValhallExpandBlend::runOnMachineFunction(MachineFunction& MF) {
             else if (MBB->Instrs[i]->Mnemonic.find("ATEST") == 0) AtestIdx = static_cast<int>(i);
             else if (MBB->Instrs[i]->Mnemonic.find("BLEND") == 0) BlendIdx = static_cast<int>(i);
         }
-        if (DiscardIdx >= 0 && AtestIdx >= 0) {
+        if (!MF.UseR54MirMode && DiscardIdx >= 0 && AtestIdx >= 0) {
             (void)BlendIdx;
             // Move ATEST immediately after DISCARD so sinkNonDiscardAluAfterAtest can
             // place all non-discard-critical post-TEX ALU after DISCARD + ATEST.
@@ -87,8 +87,10 @@ bool ValhallExpandBlend::runOnMachineFunction(MachineFunction& MF) {
             Changed = true;
         }
     }
-    Changed |= mali::subpass_valhall_mir::sinkNonDiscardAluAfterAtest(MF);
-    Changed |= mali::subpass_valhall_mir::sinkFrcpBeforeConsumers(MF);
+    if (!MF.UseR54MirMode) {
+        Changed |= mali::subpass_valhall_mir::sinkNonDiscardAluAfterAtest(MF);
+        Changed |= mali::subpass_valhall_mir::sinkFrcpBeforeConsumers(MF);
+    }
     Changed |= mali::subpass_valhall_mir::mergeTrailingBlendExits(MF);
     Changed |= mali::subpass_valhall_mir::expandBlendTrampoline(MF);
     Changed |= mali::subpass_valhall_mir::runR54ExpandBlend(MF);

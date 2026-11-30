@@ -1,4 +1,5 @@
 #include "ValhallR54MirSubpasses.h"
+#include "ValhallR54MultiBlockSubpass.h"
 
 #include <algorithm>
 #include <cmath>
@@ -29,7 +30,7 @@ bool decodeInlineFPImm(int64_t imm, double& outFP, bool& isIntZero) {
     uint32_t u = static_cast<uint32_t>(imm);
     float f = 0.0f;
     std::memcpy(&f, &u, sizeof(f));
-    if (f == 1.0f || f == -1.0f || f == 2.0f || f == -2.0f || f == 0.5f || f == -0.5f) {
+    if (f == 1.0f || f == -1.0f || f == 2.0f || f == -2.0f || f == 0.5f || f == -0.5f || f == 256.0f) {
         outFP = static_cast<double>(f);
         return true;
     }
@@ -40,7 +41,7 @@ bool isAluSmallConstConsumer(const MachineInstr& MI) {
     const std::string& M = MI.Mnemonic;
     return M.find("CSEL") == 0 || M.find("FMA") == 0 || M.find("FMUL") == 0 ||
            M.find("FADD") == 0 || M.find("FMIN") == 0 || M.find("FMAX") == 0 ||
-           M.find("FCMP") == 0;
+           M.find("FCMP") == 0 || M.find("ICMP") == 0 || M.find("ATEST") == 0;
 }
 
 bool usesVReg(const MachineInstr& MI, uint32_t Reg) {
@@ -108,6 +109,7 @@ bool isR54FragmentTexBlendPattern(const MachineFunction& MF) {
 } // namespace
 
 bool materializeR54SsaMirAtISel(MachineFunction& MF) {
+    if (isR54MultiBlockFragTexBlendPattern(MF)) return materializeR54MultiBlockSsaMirAtISel(MF);
     if (!isR54FragmentTexBlendPattern(MF)) return false;
 
     MF.UseR54MirMode = true;
@@ -417,6 +419,7 @@ bool materializeR54SsaMirAtISel(MachineFunction& MF) {
 
 bool runR54ShrinkSamplePosAndPreTexCombine(MachineFunction& MF) {
     if (!MF.UseR54MirMode || MF.Blocks.empty()) return false;
+    if (MF.Blocks.size() == 3) return runR54MultiBlockPreTexCombine(MF);
     bool Changed = false;
     auto& MBB = MF.Blocks[0];
 
@@ -504,10 +507,12 @@ bool foldAndEraseSubregCopiesR54(MachineFunction& MF) {
             if (MI && MI->MirOpcode == "COPY" && MI->Operands.size() == 2 &&
                 MI->Operands[0].Kind == MachineOperand::MO_Register &&
                 MI->Operands[1].Kind == MachineOperand::MO_Register &&
-                MI->Operands[1].SubReg > 0) {
+                (MI->Operands[1].SubReg > 0 || MI->Operands[1].RegNum >= 100)) {
                 uint32_t Dst = MI->Operands[0].RegNum;
                 MachineOperand Src = MI->Operands[1];
-                replaceVRegUses(*MBB, Dst, Src);
+                for (auto& UseBB : MF.Blocks) {
+                    replaceVRegUses(*UseBB, Dst, Src);
+                }
                 MBB->Instrs.erase(MBB->Instrs.begin() + static_cast<long>(i));
                 Changed = true;
             } else {
@@ -521,23 +526,31 @@ bool foldAndEraseSubregCopiesR54(MachineFunction& MF) {
 bool runR54ConstCSE(MachineFunction& MF) {
     if (!MF.UseR54MirMode) return false;
     bool Changed = false;
-    for (auto& MBB : MF.Blocks) {
+    std::unordered_map<uint32_t, uint32_t> EntrySeenImm;
+    for (size_t bi = 0; bi < MF.Blocks.size(); ++bi) {
+        auto& MBB = MF.Blocks[bi];
         if (MBB->IsBlendTrampoline) continue;
-        std::unordered_map<int64_t, uint32_t> SeenImm;
+        std::unordered_map<uint32_t, uint32_t> SeenImm;
         for (size_t i = 0; i < MBB->Instrs.size();) {
             MachineInstr* MI = MBB->Instrs[i].get();
             if (MI && MI->MirOpcode == "MOV_IMM_i32" && MI->Operands.size() >= 2 &&
                 MI->Operands[0].Kind == MachineOperand::MO_Register &&
                 MI->Operands[1].Kind == MachineOperand::MO_Immediate) {
-                int64_t Val = MI->Operands[1].ImmVal;
-                auto It = SeenImm.find(Val);
-                if (It != SeenImm.end()) {
+                uint32_t ValBits = static_cast<uint32_t>(MI->Operands[1].ImmVal);
+                auto It = SeenImm.find(ValBits);
+                if (It == SeenImm.end() && bi > 0 && ValBits != 0) {
+                    It = EntrySeenImm.find(ValBits);
+                }
+                if (It != SeenImm.end() && It != EntrySeenImm.end()) {
                     replaceVRegUses(*MBB, MI->Operands[0].RegNum, MachineOperand::CreateReg(It->second));
                     MBB->Instrs.erase(MBB->Instrs.begin() + static_cast<long>(i));
                     Changed = true;
                     continue;
                 }
-                SeenImm[Val] = MI->Operands[0].RegNum;
+                SeenImm[ValBits] = MI->Operands[0].RegNum;
+                if (bi == 0 && !EntrySeenImm.count(ValBits)) {
+                    EntrySeenImm[ValBits] = MI->Operands[0].RegNum;
+                }
             }
             ++i;
         }
@@ -547,6 +560,7 @@ bool runR54ConstCSE(MachineFunction& MF) {
 
 bool runR54UpdateMode(MachineFunction& MF) {
     if (!MF.UseR54MirMode || MF.Blocks.empty()) return false;
+    if (MF.Blocks.size() >= 2) return runR54MultiBlockUpdateMode(MF);
     auto& MBB = MF.Blocks[0];
     bool Changed = false;
 
@@ -585,17 +599,21 @@ bool runR54UpdateMode(MachineFunction& MF) {
 bool runR54SmallConstantPropagation(MachineFunction& MF) {
     if (!MF.UseR54MirMode) return false;
     bool Changed = false;
-    for (auto& MBB : MF.Blocks) {
+    std::unordered_map<uint32_t, std::pair<double, bool>> EntrySmallImms;
+    for (size_t bi = 0; bi < MF.Blocks.size(); ++bi) {
+        auto& MBB = MF.Blocks[bi];
         if (MBB->IsBlendTrampoline) continue;
-        std::unordered_map<uint32_t, std::pair<double, bool>> SmallImms;
+        std::unordered_map<uint32_t, std::pair<double, bool>> SmallImms = EntrySmallImms;
         for (const auto& MI : MBB->Instrs) {
-            if (MI && MI->MirOpcode == "MOV_IMM_i32" && MI->Operands.size() >= 2 &&
+            if (MI && (MI->MirOpcode == "MOV_IMM_i32" || MI->MirOpcode == "MOV_IMM_HX_v2i16") &&
+                MI->Operands.size() >= 2 &&
                 MI->Operands[0].Kind == MachineOperand::MO_Register &&
                 MI->Operands[1].Kind == MachineOperand::MO_Immediate) {
                 double fp = 0.0;
                 bool isIntZ = false;
                 if (decodeInlineFPImm(MI->Operands[1].ImmVal, fp, isIntZ)) {
                     SmallImms[MI->Operands[0].RegNum] = {fp, isIntZ};
+                    if (bi == 0) EntrySmallImms[MI->Operands[0].RegNum] = {fp, isIntZ};
                 }
             }
         }
@@ -613,18 +631,30 @@ bool runR54SmallConstantPropagation(MachineFunction& MF) {
                 }
             }
         }
-
-        // Erase MOV_IMM_i32 instructions that no longer have any users.
+    }
+    // Erase dead MOV_IMM_i32 / MOV_IMM_HX_v2i16 in bb.0 and bb.1 (leaving merge block's dead MOV_IMM 0
+    // for dead-mi-elimination before ValhallExpandBlend, matching r54p3).
+    for (size_t bi = 0; bi < MF.Blocks.size(); ++bi) {
+        auto& MBB = MF.Blocks[bi];
+        if (MBB->IsBlendTrampoline) continue;
+        if (MF.Blocks.size() >= 3 && bi == MF.Blocks.size() - 1) continue;
         for (size_t i = 0; i < MBB->Instrs.size();) {
             MachineInstr* MI = MBB->Instrs[i].get();
-            if (MI && MI->MirOpcode == "MOV_IMM_i32" && !MI->Operands.empty() &&
-                SmallImms.count(MI->Operands[0].RegNum) &&
-                countVRegUses(*MBB, MI->Operands[0].RegNum) == 0) {
-                MBB->Instrs.erase(MBB->Instrs.begin() + static_cast<long>(i));
-                Changed = true;
-            } else {
-                ++i;
+            if (MI && (MI->MirOpcode == "MOV_IMM_i32" || MI->MirOpcode == "MOV_IMM_HX_v2i16") &&
+                MI->Operands.size() >= 2 && MI->Operands[1].Kind == MachineOperand::MO_Immediate) {
+                double fp = 0.0;
+                bool isIntZ = false;
+                if (decodeInlineFPImm(MI->Operands[1].ImmVal, fp, isIntZ)) {
+                    unsigned totalUses = 0;
+                    for (const auto& ScanBB : MF.Blocks) totalUses += countVRegUses(*ScanBB, MI->Operands[0].RegNum);
+                    if (totalUses == 0) {
+                        MBB->Instrs.erase(MBB->Instrs.begin() + static_cast<long>(i));
+                        Changed = true;
+                        continue;
+                    }
+                }
             }
+            ++i;
         }
     }
     return Changed;
@@ -632,6 +662,7 @@ bool runR54SmallConstantPropagation(MachineFunction& MF) {
 
 bool runR54GlobalConstProp(MachineFunction& MF) {
     if (!MF.UseR54MirMode || MF.Blocks.empty()) return false;
+    if (MF.Blocks.size() >= 2) return runR54MultiBlockGlobalConstProp(MF);
     bool Changed = false;
     auto& MBB = MF.Blocks[0];
 
@@ -702,6 +733,7 @@ bool runR54GlobalConstProp(MachineFunction& MF) {
 
 bool runR54ExpandBlend(MachineFunction& MF) {
     if (!MF.UseR54MirMode || MF.Blocks.empty()) return false;
+    if (MF.Blocks.size() >= 2) return runR54MultiBlockExpandBlend(MF);
     bool Changed = false;
     auto& MBB = MF.Blocks[0];
 
@@ -749,6 +781,7 @@ bool runR54ExpandBlend(MachineFunction& MF) {
 
 bool coalesceR54MirPreRegAllocPatch(MachineFunction& MF) {
     if (!MF.UseR54MirMode || MF.Blocks.empty()) return false;
+    if (MF.Blocks.size() >= 3) return coalesceR54MultiBlockPostRA(MF);
     bool Changed = false;
     auto& MBB = MF.Blocks[0];
 
@@ -820,6 +853,7 @@ bool coalesceR54MirPreRegAllocPatch(MachineFunction& MF) {
 
 bool finalizeR54MirOpcodes(MachineFunction& MF) {
     if (!MF.UseR54MirMode) return false;
+    if (MF.Blocks.size() >= 3) return finalizeR54MultiBlockMirAndIsa(MF);
     bool Changed = false;
     for (auto& MBB : MF.Blocks) {
         for (auto& MI : MBB->Instrs) {

@@ -530,8 +530,73 @@ PreservedAnalyses GVNPass::run(Function& F, FunctionAnalysisManager&) {
     for (auto& BB : F.Blocks) {
         std::map<std::string, Instruction*> LocalExprTable;
         bool IsEntry = (BB.get() == EntryBB);
+        auto isKnownNonNegativeFloat = [](Value* V, auto& self, int Depth) -> bool {
+            if (!V || Depth > 6) return false;
+            if (V->IsConstant && V->getType() && V->getType()->isFloatingPointTy()) {
+                return !std::isnan(V->ConstFP) && V->ConstFP >= 0.0;
+            }
+            auto* Inst = dynamic_cast<Instruction*>(V);
+            if (!Inst) return false;
+            if (Inst->OpcodeName == "call" && Inst->IntrinsicName.find("llvm.maxnum") == 0 &&
+                Inst->getNumOperands() >= 2) {
+                return self(Inst->getOperand(0), self, Depth + 1) ||
+                       self(Inst->getOperand(1), self, Depth + 1);
+            }
+            if (Inst->OpcodeName == "call" && Inst->IntrinsicName.find("llvm.minnum") == 0 &&
+                Inst->getNumOperands() >= 2) {
+                return self(Inst->getOperand(0), self, Depth + 1) &&
+                       self(Inst->getOperand(1), self, Depth + 1);
+            }
+            return false;
+        };
         for (auto it = BB->InstList.begin(); it != BB->InstList.end();) {
             Instruction* I = it->get();
+            // SimplifyInstruction-equivalent folds in GVNPass:
+            //   1) isnan(const_fp) -> const i1 (false for finite constants)
+            if (I->OpcodeName == "call" && I->IntrinsicName.find("isnan") != std::string::npos &&
+                I->getNumOperands() == 1 && I->getOperand(0) && I->getOperand(0)->IsConstant &&
+                I->getOperand(0)->getType() && I->getOperand(0)->getType()->isFloatingPointTy() &&
+                I->getType() && I->getType()->isIntegerTy(1)) {
+                Value* ResC = F.getOrCreateConstInt(std::isnan(I->getOperand(0)->ConstFP) ? 1 : 0, I->getType());
+                I->replaceAllUsesWith(ResC);
+                for (Value* Op : I->Operands) if (Op) Op->removeUser(I);
+                it = BB->InstList.erase(it);
+                Changed = true;
+                continue;
+            }
+            //   2) fcmp olt x, 0.0 -> false when x is proven >= 0.0 (via maxnum/minnum clamp chain)
+            if (I->OpcodeName == "fcmp" && I->CmpPredicate == "olt" && I->getNumOperands() == 2 &&
+                I->getOperand(1) && I->getOperand(1)->IsConstant &&
+                I->getOperand(1)->getType() && I->getOperand(1)->getType()->isFloatingPointTy() &&
+                I->getOperand(1)->ConstFP <= 0.0 &&
+                isKnownNonNegativeFloat(I->getOperand(0), isKnownNonNegativeFloat, 0)) {
+                Value* FalseC = F.getOrCreateConstInt(0, I->getType());
+                I->replaceAllUsesWith(FalseC);
+                for (Value* Op : I->Operands) if (Op) Op->removeUser(I);
+                it = BB->InstList.erase(it);
+                Changed = true;
+                continue;
+            }
+            //   3) or i1 x, false -> x  and  or i1 false, x -> x
+            if (I->OpcodeName == "or" && I->getNumOperands() == 2 &&
+                I->getType() && I->getType()->isIntegerTy(1)) {
+                Value* A = I->getOperand(0);
+                Value* B = I->getOperand(1);
+                if (A && A->IsConstant && A->ConstInt == 0) {
+                    I->replaceAllUsesWith(B);
+                    for (Value* Op : I->Operands) if (Op) Op->removeUser(I);
+                    it = BB->InstList.erase(it);
+                    Changed = true;
+                    continue;
+                }
+                if (B && B->IsConstant && B->ConstInt == 0) {
+                    I->replaceAllUsesWith(A);
+                    for (Value* Op : I->Operands) if (Op) Op->removeUser(I);
+                    it = BB->InstList.erase(it);
+                    Changed = true;
+                    continue;
+                }
+            }
             if (I->isBinaryOp() || I->OpcodeName == "extractelement" ||
                 I->OpcodeName == "insertelement" || I->OpcodeName == "select" ||
                 I->OpcodeName == "fcmp" || I->OpcodeName == "icmp" ||

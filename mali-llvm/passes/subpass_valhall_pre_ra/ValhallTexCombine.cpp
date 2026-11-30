@@ -48,19 +48,26 @@ bool ValhallTexCombine::runOnMachineFunction(MachineFunction& MF) {
     for (auto& MBB : MF.Blocks) {
         for (size_t i = 0; i + 1 < MBB->Instrs.size(); ++i) {
             auto& A = MBB->Instrs[i];
-            auto& B = MBB->Instrs[i + 1];
-            if (A->Mnemonic.find("TEX_SINGLE") == 0 && B->Mnemonic.find("TEX_SINGLE") == 0 &&
-                A->Operands.size() >= 2 && B->Operands.size() >= 2 &&
-                A->Operands[1].isIdenticalTo(B->Operands[1])) {
-                if (A->Mnemonic.find(".r.2d.computed") != std::string::npos &&
-                    B->Mnemonic.find(".r.2d.computed") != std::string::npos) {
-                    A->Mnemonic = "TEX_DUAL.s.32.32.r.2d.computed";
-                } else {
-                    A->Mnemonic = "TEX_DUAL.2d.v4.f32";
+            if (A->Mnemonic.find("TEX_SINGLE") != 0 || A->Operands.size() < 2) continue;
+            size_t j = i + 1;
+            while (j < MBB->Instrs.size() && MBB->Instrs[j]->Mnemonic == "MOV.i32" &&
+                   MBB->Instrs[j]->Operands.size() == 2 && MBB->Instrs[j]->Operands[1].SubReg > 0) {
+                ++j;
+            }
+            if (j < MBB->Instrs.size()) {
+                auto& B = MBB->Instrs[j];
+                if (B->Mnemonic.find("TEX_SINGLE") == 0 && B->Operands.size() >= 2 &&
+                    A->Operands[1].isIdenticalTo(B->Operands[1])) {
+                    if (A->Mnemonic.find(".r.2d.computed") != std::string::npos &&
+                        B->Mnemonic.find(".r.2d.computed") != std::string::npos) {
+                        A->Mnemonic = "TEX_DUAL.s.32.32.r.2d.computed";
+                    } else {
+                        A->Mnemonic = "TEX_DUAL.2d.v4.f32";
+                    }
+                    A->Opcode = 0x68C;
+                    MBB->Instrs.erase(MBB->Instrs.begin() + static_cast<long>(j));
+                    Changed = true;
                 }
-                A->Opcode = 0x68C;
-                MBB->Instrs.erase(MBB->Instrs.begin() + static_cast<long>(i + 1));
-                Changed = true;
             }
         }
         {

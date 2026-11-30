@@ -13,6 +13,7 @@ namespace {
 /// Bit layout matches libGLES_mali.so r54p3 `lir2llvm` emission for 2D RGBA32F
 /// normalized-coordinate implicit-LOD sampling (0x04787000 = 75002112).
 constexpr int64_t kDefaultTex2DConvFlags = 75002112;
+constexpr int64_t kDefaultTex2DExplicitLodFlags = 71856384;
 
 bool isNodeConstZero(const cmpbe::cmpbe_node* N) {
     if (!N) return false;
@@ -181,7 +182,7 @@ Instruction* lowerTextureSample(
         Tex->IntrinsicName = "llvm.bifrost.texture.v4f32.f32";
         Tex->addOperand(UVal);
         Tex->addOperand(VVal);
-        Tex->addOperand(F->getOrCreateConstInt(kDefaultTex2DConvFlags, I64));
+        Tex->addOperand(F->getOrCreateConstInt(kDefaultTex2DExplicitLodFlags, I64));
         Tex->addOperand(F->getOrCreateConstInt(TexIdx, I32));
         Tex->addOperand(F->getOrCreateConstInt(SmpIdx, I32));
         if (LodBits) {
@@ -214,6 +215,24 @@ void sinkSingleUseExtracts(Function* F) {
                 Instruction* Ext = BB->InstList[i].get();
                 if (Ext->OpcodeName != "extractelement" || Ext->users().size() != 1) {
                     continue;
+                }
+                if (Ext->getNumOperands() >= 1) {
+                    if (auto* SrcI = dynamic_cast<Instruction*>(Ext->getOperand(0))) {
+                        if (intrinsics::isLdVar(SrcI->IntrinsicName)) {
+                            continue;
+                        }
+                        if (intrinsics::isTexture2D(SrcI->IntrinsicName) &&
+                            Ext->users()[0] && Ext->users()[0]->OpcodeName != "bitcast") {
+                            bool HasLdUniformBetween = false;
+                            for (size_t k = i + 1; k < BB->InstList.size() && BB->InstList[k].get() != Ext->users()[0]; ++k) {
+                                if (intrinsics::isLdUniform(BB->InstList[k]->IntrinsicName)) {
+                                    HasLdUniformBetween = true;
+                                    break;
+                                }
+                            }
+                            if (HasLdUniformBetween) continue;
+                        }
+                    }
                 }
                 Instruction* User = Ext->users()[0];
                 if (!User || User->Parent != BB.get() || User->OpcodeName == "phi") {

@@ -7,6 +7,7 @@
 #include "mali/MaliIntrinsics.h"
 #include "subpass_valhall_mir/ValhallMirParitySubpasses.h"
 #include "subpass_valhall_mir/ValhallR54MirSubpasses.h"
+#include "subpass_valhall_mir/ValhallR54MultiBlockSubpass.h"
 
 #include <algorithm>
 #include <cmath>
@@ -25,13 +26,16 @@ bool ValhallGlobalOutputModifiers::runOnMachineFunction(MachineFunction& MF) {
         for (size_t i = 0; i < MBB->Instrs.size(); ++i) {
             MachineInstr* MI = MBB->Instrs[i].get();
             bool IsPseudoClamp01 = (MI->MirOpcode == "PSEUDO_FCLAMP_0_1_f32" && MI->Operands.size() >= 2);
+            bool IsPseudoClamp0Inf = (MI->MirOpcode == "PSEUDO_FCLAMP_0_inf_f32" && MI->Operands.size() >= 2);
             bool IsImmClamp = (MI->Mnemonic == "FCLAMP.f32" && MI->Operands.size() >= 4 &&
                                MI->Operands[2].Kind == MachineOperand::MO_FPImmediate &&
                                MI->Operands[3].Kind == MachineOperand::MO_FPImmediate);
-            if (IsPseudoClamp01 || IsImmClamp) {
+            if (IsPseudoClamp01 || IsPseudoClamp0Inf || IsImmClamp) {
                 std::string TargetClamp;
                 if (IsPseudoClamp01) {
                     TargetClamp = ".clamp_0_1";
+                } else if (IsPseudoClamp0Inf) {
+                    TargetClamp = ".clamp_0_inf";
                 } else if (std::abs(MI->Operands[2].FPImmVal - 0.0) < 1e-9 &&
                            std::abs(MI->Operands[3].FPImmVal - 1.0) < 1e-9) {
                     TargetClamp = ".clamp_0_1";
@@ -59,7 +63,7 @@ bool ValhallGlobalOutputModifiers::runOnMachineFunction(MachineFunction& MF) {
                             Prod->Operands[0].Kind == MachineOperand::MO_Register &&
                             Prod->Operands[0].RegNum == SrcReg &&
                             (Prod->Mnemonic.find("FMA") == 0 || Prod->Mnemonic.find("FMUL") == 0 || Prod->Mnemonic.find("FADD") == 0 ||
-                             Prod->Mnemonic.find("FMUL") == 0 || Prod->Mnemonic.find("V2F") == 0)) {
+                             Prod->Mnemonic.find("FMIN") == 0 || Prod->Mnemonic.find("V2F") == 0)) {
                             Prod->ClampMod = TargetClamp;
                             Prod->Operands[0].RegNum = ClampedDst;
                             MBB->Instrs.erase(MBB->Instrs.begin() + static_cast<long>(i));
@@ -71,6 +75,7 @@ bool ValhallGlobalOutputModifiers::runOnMachineFunction(MachineFunction& MF) {
                     }
                     if (!Folded) {
                         MI->Mnemonic = "FADD.f32";
+                        if (!MI->MirOpcode.empty()) MI->MirOpcode = "FADD_f32";
                         MI->Opcode = 0x380;
                         MI->ClampMod = TargetClamp;
                         MI->Operands.resize(2);
@@ -141,6 +146,7 @@ bool ValhallGlobalInputModifiers::runOnMachineFunction(MachineFunction& MF) {
 // ----------------------------------------------------------------------------
 bool ValhallPeepholeOptimizer::runOnMachineFunction(MachineFunction& MF) {
     bool Changed = mali::subpass_valhall_mir::fuseFcmpCselPeephole(MF);
+    Changed |= mali::subpass_valhall_mir::fuseR54IcmpCselV2u16(MF);
 
     // Fold double bitwise negation: LSHIFT_XOR(LSHIFT_XOR(x, -1, -1), -1, -1) -> x
     std::unordered_map<uint32_t, uint32_t> XorNotSrc;

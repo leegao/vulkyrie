@@ -520,6 +520,7 @@ struct cmpbe_node {
     bool is_signed = true;
     bool relaxed_precision = false;
     bool no_contraction = false;
+    bool is_if_convert_select = false;
     std::vector<uint32_t> args; // IDs of operand cmpbe_nodes
     std::vector<std::pair<uint32_t, uint32_t>> phi_incomings; // (pred_label_id, val_node_id)
     std::vector<double> const_floats;
