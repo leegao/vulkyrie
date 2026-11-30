@@ -488,6 +488,37 @@ PreservedAnalyses SimplifyCFGPass::run(Function& F, FunctionAnalysisManager&) {
             break;
         }
     }
+    // Match r54p3 CFG block ordering: in a triangle (Header -> Then -> Merge, Header -> Merge)
+    // where Merge is an exit block (ret) and Then is a single-predecessor side block ending in br Merge,
+    // place Merge before Then in the function block list.
+    if (!F.ReferenceR55p0 && F.Blocks.size() >= 3) {
+        for (size_t hi = 0; hi < F.Blocks.size(); ++hi) {
+            BasicBlock* Hdr = F.Blocks[hi].get();
+            Instruction* HT = Hdr->getTerminator();
+            if (!HT || HT->OpcodeName != "condbr" || HT->getNumOperands() < 3) continue;
+            auto* TrueBB = dynamic_cast<BasicBlock*>(HT->getOperand(1));
+            auto* FalseBB = dynamic_cast<BasicBlock*>(HT->getOperand(2));
+            if (!TrueBB || !FalseBB || TrueBB == FalseBB) continue;
+            Instruction* TT = TrueBB->getTerminator();
+            Instruction* FT = FalseBB->getTerminator();
+            if (!TT || !FT) continue;
+            if (TT->OpcodeName == "br" && TT->getNumOperands() == 1 && TT->getOperand(0) == FalseBB &&
+                FT->OpcodeName == "ret") {
+                size_t ti = F.Blocks.size(), fi = F.Blocks.size();
+                for (size_t k = 0; k < F.Blocks.size(); ++k) {
+                    if (F.Blocks[k].get() == TrueBB) ti = k;
+                    if (F.Blocks[k].get() == FalseBB) fi = k;
+                }
+                if (ti < fi && fi < F.Blocks.size()) {
+                    auto MergePtr = std::move(F.Blocks[fi]);
+                    F.Blocks.erase(F.Blocks.begin() + static_cast<long>(fi));
+                    F.Blocks.insert(F.Blocks.begin() + static_cast<long>(ti), std::move(MergePtr));
+                    Changed = true;
+                    break;
+                }
+            }
+        }
+    }
     return Changed ? PreservedAnalyses::none() : PreservedAnalyses::all();
 }
 

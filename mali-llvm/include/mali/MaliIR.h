@@ -437,63 +437,7 @@ public:
         IsExact = Other.IsExact;
     }
 
-    std::string print(bool IncludeAttr = false) const {
-        std::ostringstream oss;
-        if (VTy && !VTy->isVoidTy() && !Name.empty()) {
-            oss << "%" << Name << " = ";
-        }
-        oss << OpcodeName;
-        if (FastMathNSZ) oss << " nsz";
-        if (FastMathContract) oss << " contract";
-        if (FastMathMaliNNan) oss << " malinnan";
-        else if (FastMathNNan) oss << " nnan";
-        if (NoSignedWrap) oss << " nsw";
-        if (IsExact) oss << " exact";
-        if (!CmpPredicate.empty()) oss << " " << CmpPredicate;
-        if (OpcodeName == "ret" && Operands.empty()) {
-            oss << " void";
-        } else if ((OpcodeName == "shufflevector" || OpcodeName == "extractelement" || OpcodeName == "select" || OpcodeName == "fcmp" || OpcodeName == "icmp") &&
-                   !Operands.empty() && Operands[0] && Operands[0]->getType()) {
-            oss << " " << Operands[0]->getType()->str();
-        } else if (VTy && !VTy->isVoidTy()) {
-            oss << " " << VTy->str();
-        }
-        if (!IntrinsicName.empty()) oss << " @" << IntrinsicName;
-        for (size_t i = 0; i < Operands.size(); ++i) {
-            oss << (i == 0 ? " " : ", ");
-            if (Operands[i]) oss << Operands[i]->getRefStr();
-            else oss << "null";
-        }
-        if (!ShuffleMask.empty()) {
-            bool AllZero = true;
-            for (int m : ShuffleMask) {
-                if (m != 0) { AllZero = false; break; }
-            }
-            oss << ", <" << ShuffleMask.size() << " x i32> ";
-            if (AllZero) {
-                oss << "zeroinitializer";
-            } else {
-                oss << "<";
-                for (size_t i = 0; i < ShuffleMask.size(); ++i) {
-                    if (i) oss << ", ";
-                    oss << "i32 ";
-                    if (ShuffleMask[i] < 0) oss << "undef";
-                    else oss << ShuffleMask[i];
-                }
-                oss << ">";
-            }
-        }
-        if (ByteOffset != 0) {
-            oss << " [offset=" << ByteOffset << "]";
-        }
-        for (const auto& kv : getAllMetadata()) {
-            oss << " !" << kv.first;
-        }
-        if (IncludeAttr) {
-            oss << Attr.formatComment();
-        }
-        return oss.str();
-    }
+    std::string print(bool IncludeAttr = false) const;
 };
 
 inline void Value::doRAUW(Value* NewVal) {
@@ -568,6 +512,82 @@ public:
         }
     }
 };
+
+inline std::string Instruction::print(bool IncludeAttr) const {
+        std::ostringstream oss;
+        if (VTy && !VTy->isVoidTy() && !Name.empty()) {
+            oss << "%" << Name << " = ";
+        }
+        if (OpcodeName == "condbr" && Operands.size() >= 3) {
+            oss << "br i1 " << (Operands[0] ? Operands[0]->getRefStr() : "null")
+                << ", label " << (Operands[1] ? Operands[1]->getRefStr() : "null")
+                << ", label " << (Operands[2] ? Operands[2]->getRefStr() : "null");
+        } else if (OpcodeName == "phi" && !PhiIncoming.empty() && VTy) {
+            oss << "phi " << VTy->str();
+            for (size_t i = 0; i < PhiIncoming.size(); ++i) {
+                oss << (i == 0 ? " " : ", ") << "[ "
+                    << (PhiIncoming[i].second ? PhiIncoming[i].second->getRefStr() : "null")
+                    << ", " << (PhiIncoming[i].first ? PhiIncoming[i].first->getRefStr() : "null")
+                    << " ]";
+            }
+        } else if (OpcodeName == "bitcast" && Operands.size() == 1 && Operands[0] && Operands[0]->getType() && VTy) {
+            oss << "bitcast " << Operands[0]->getType()->str() << " " << Operands[0]->getRefStr()
+                << " to " << VTy->str();
+        } else {
+            oss << OpcodeName;
+            if (FastMathNSZ) oss << " nsz";
+            if (FastMathContract) oss << " contract";
+            if (FastMathMaliNNan) oss << " malinnan";
+            else if (FastMathNNan) oss << " nnan";
+            if (NoSignedWrap) oss << " nsw";
+            if (IsExact) oss << " exact";
+            if (!CmpPredicate.empty()) oss << " " << CmpPredicate;
+            if (OpcodeName == "ret" && Operands.empty()) {
+                oss << " void";
+            } else if ((OpcodeName == "shufflevector" || OpcodeName == "extractelement" || OpcodeName == "select" || OpcodeName == "fcmp" || OpcodeName == "icmp") &&
+                       !Operands.empty() && Operands[0] && Operands[0]->getType()) {
+                oss << " " << Operands[0]->getType()->str();
+            } else if (VTy && !VTy->isVoidTy()) {
+                oss << " " << VTy->str();
+            }
+            if (!IntrinsicName.empty()) oss << " @" << IntrinsicName;
+            for (size_t i = 0; i < Operands.size(); ++i) {
+                oss << (i == 0 ? " " : ", ");
+                if (Operands[i]) oss << Operands[i]->getRefStr();
+                else oss << "null";
+            }
+        }
+        if (!ShuffleMask.empty()) {
+            bool AllZero = true;
+            for (int m : ShuffleMask) {
+                if (m != 0) { AllZero = false; break; }
+            }
+            oss << ", <" << ShuffleMask.size() << " x i32> ";
+            if (AllZero) {
+                oss << "zeroinitializer";
+            } else {
+                oss << "<";
+                for (size_t i = 0; i < ShuffleMask.size(); ++i) {
+                    if (i) oss << ", ";
+                    oss << "i32 ";
+                    if (ShuffleMask[i] < 0) oss << "undef";
+                    else oss << ShuffleMask[i];
+                }
+                oss << ">";
+            }
+        }
+        if (ByteOffset != 0) {
+            oss << " [offset=" << ByteOffset << "]";
+        }
+        for (const auto& kv : getAllMetadata()) {
+            oss << " !" << kv.first;
+        }
+        if (IncludeAttr) {
+            oss << Attr.formatComment();
+        }
+        return oss.str();
+    }
+
 
 /// Global variable descriptor (e.g., WLS addrspace 3 or TLS addrspace 5).
 class GlobalVariable : public Value {

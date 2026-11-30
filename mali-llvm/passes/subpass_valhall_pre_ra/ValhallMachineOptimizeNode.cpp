@@ -243,6 +243,42 @@ bool ValhallOptimizeRegSequence::runOnMachineFunction(MachineFunction& MF) {
                 LastUses.clear();
                 continue;
             }
+            // In fragment blocks with DISCARDs, keep post-FRCP LD_PKA (used by DISCARD) after FRCP,
+            // and keep a secondary LD_VAR_IMM whose non-MOV uses are all after the first DISCARD ordered after that DISCARD.
+            if (MF.getFunction() && MF.getFunction()->StageKind == "fragment") {
+                size_t firstDisc = N;
+                for (size_t d = 0; d < N; ++d) {
+                    if (MBB->Instrs[d] && MBB->Instrs[d]->Mnemonic.find("DISCARD") == 0) { firstDisc = d; break; }
+                }
+                if (firstDisc < N && MI->Mnemonic.find("LD_PKA") == 0) {
+                    for (size_t prev = 0; prev < i; ++prev) {
+                        if (MBB->Instrs[prev] && MBB->Instrs[prev]->Mnemonic.find("FRCP") == 0) {
+                            addEdge(prev, i);
+                            break;
+                        }
+                    }
+                }
+                if (firstDisc < N && i < firstDisc && MI->Mnemonic.find("LD_VAR_IMM") == 0 && i > 0 &&
+                    !MI->Operands.empty() && MI->Operands[0].Kind == MachineOperand::MO_Register) {
+                    uint32_t vReg = MI->Operands[0].RegNum;
+                    bool usedBeforeDisc = false;
+                    for (size_t u = i + 1; u <= firstDisc; ++u) {
+                        MachineInstr* U = MBB->Instrs[u].get();
+                        if (!U || U->Mnemonic == "MOV.i32") continue;
+                        size_t uStart = isStoreLike(U) ? 0 : 1;
+                        for (size_t k = uStart; k < U->Operands.size(); ++k) {
+                            if (U->Operands[k].Kind == MachineOperand::MO_Register && U->Operands[k].RegNum == vReg) {
+                                usedBeforeDisc = true;
+                                break;
+                            }
+                        }
+                        if (usedBeforeDisc) break;
+                    }
+                    if (!usedBeforeDisc) {
+                        addEdge(firstDisc, i);
+                    }
+                }
+            }
             bool storeLike = isStoreLike(MI);
             size_t useStart = storeLike ? 0 : 1;
             for (size_t k = useStart; k < MI->Operands.size(); ++k) {

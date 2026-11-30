@@ -77,6 +77,39 @@ bool ValhallClauseDepAnalysis::runOnMachineFunction(MachineFunction& MF) {
 // `.slot0` / `.slot1` producers and `.wait(slot0)` / `.wait(slot1)` barriers.
 // ----------------------------------------------------------------------------
 bool ValhallFinalize::runOnMachineFunction(MachineFunction& MF) {
+    // Post-RA MachineBlockPlacement: in a triangle (entry -> Merge/BLEND -> Then),
+    // place Then before Merge so BRANCHZ.eq falls through into Then and jumps over it to Merge.
+    if (!MF.ReferenceR55p0 && MF.Blocks.size() >= 3) {
+        auto endsWithBlend = [](const MachineBasicBlock* B) {
+            return B && !B->Instrs.empty() && B->Instrs.back() &&
+                   B->Instrs.back()->Mnemonic.find("BLEND") == 0;
+        };
+        auto endsWithBranch = [](const MachineBasicBlock* B) {
+            return B && !B->Instrs.empty() && B->Instrs.back() &&
+                   (B->Instrs.back()->Mnemonic.find("BRANCHZ") == 0 ||
+                    B->Instrs.back()->Mnemonic.find("B.") == 0);
+        };
+        for (size_t bi = 0; bi + 2 < MF.Blocks.size(); ++bi) {
+            if (endsWithBranch(MF.Blocks[bi].get()) &&
+                endsWithBlend(MF.Blocks[bi + 1].get()) &&
+                !endsWithBlend(MF.Blocks[bi + 2].get())) {
+                std::swap(MF.Blocks[bi + 1], MF.Blocks[bi + 2]);
+                if (!MF.Blocks[bi + 1]->Instrs.empty() && MF.Blocks[bi + 1]->Instrs.back()) {
+                    const std::string& LastM = MF.Blocks[bi + 1]->Instrs.back()->Mnemonic;
+                    if (LastM == "BRANCHZ" || LastM == "BRANCHZ.reconverge" || LastM == "B") {
+                        MF.Blocks[bi + 1]->Instrs.pop_back();
+                    }
+                }
+                if (!MF.Blocks[bi + 1]->Instrs.empty() && MF.Blocks[bi + 1]->Instrs.back()) {
+                    MachineInstr* LastThen = MF.Blocks[bi + 1]->Instrs.back().get();
+                    if (LastThen->Mnemonic.find("TEX_SINGLE") == 0 &&
+                        LastThen->UpdateModeMod.find("reconverge") == std::string::npos) {
+                        LastThen->UpdateModeMod += ".reconverge";
+                    }
+                }
+            }
+        }
+    }
     for (auto& MBB : MF.Blocks) {
         MBB->Clauses.clear();
         ValhallClause CurClause;

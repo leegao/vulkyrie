@@ -577,6 +577,12 @@ bool ValhallDAGToDAGISel::runOnMachineFunction(MachineFunction& MF) {
                             MI->addOperand(lowerValueOperand(I->getOperand(1), MF, VRegMap));
                             MI->addOperand(lowerValueOperand(I->getOperand(2), MF, VRegMap));
                         }
+                    } else if (!MF.ReferenceR55p0 && Mnem == "CSEL.u32.ne" &&
+                               (!CmpI || (CmpI->OpcodeName != "fcmp" && CmpI->OpcodeName != "icmp"))) {
+                        MI->addOperand(lowerValueOperand(I->getOperand(0), MF, VRegMap));
+                        MI->addOperand(MachineOperand::CreateImm(0));
+                        MI->addOperand(lowerValueOperand(I->getOperand(1), MF, VRegMap));
+                        MI->addOperand(lowerValueOperand(I->getOperand(2), MF, VRegMap));
                     } else {
                         MI->addOperand(lowerValueOperand(I->getOperand(1), MF, VRegMap));
                         MI->addOperand(lowerValueOperand(I->getOperand(2), MF, VRegMap));
@@ -1930,6 +1936,38 @@ bool ValhallDAGToDAGISel::runOnMachineFunction(MachineFunction& MF) {
                     }
                 }
             } else if (I->OpcodeName == "condbr" && I->getNumOperands() >= 1) {
+                // Materialize constant-zero PHI incoming-edge values for MergeBB before branching
+                // (prevents uninitialized registers when the branch skips ThenBB, matching r54p3 IADD_IMM + MOVs).
+                if (!MF.ReferenceR55p0 && I->getNumOperands() >= 3) {
+                    if (auto* MergeBB = dynamic_cast<BasicBlock*>(I->getOperand(2))) {
+                        int ZeroPhiCount = 0;
+                        for (auto& MI_ir : MergeBB->InstList) {
+                            if (MI_ir->OpcodeName != "phi") break;
+                            for (const auto& inc : MI_ir->PhiIncoming) {
+                                if (inc.first == BB && inc.second && inc.second->IsConstant &&
+                                    std::abs(inc.second->ConstFP) < 1e-12 && inc.second->ConstInt == 0) {
+                                    ++ZeroPhiCount;
+                                    break;
+                                }
+                            }
+                        }
+                        if (ZeroPhiCount >= 1) {
+                            uint32_t ZeroReg = MF.createVirtualRegister();
+                            auto ZInit = std::make_unique<MachineInstr>(0x110, "IADD_IMM.i32");
+                            ZInit->addOperand(MachineOperand::CreateReg(ZeroReg, true));
+                            ZInit->addOperand(MachineOperand::CreateImm(0));
+                            ZInit->addOperand(MachineOperand::CreateImm(0));
+                            MBB->Instrs.push_back(std::move(ZInit));
+                            for (int k = 1; k < ZeroPhiCount; ++k) {
+                                uint32_t CopyReg = MF.createVirtualRegister();
+                                auto Mv = std::make_unique<MachineInstr>(0x091, "MOV.i32");
+                                Mv->addOperand(MachineOperand::CreateReg(CopyReg, true));
+                                Mv->addOperand(MachineOperand::CreateReg(ZeroReg));
+                                MBB->Instrs.push_back(std::move(Mv));
+                            }
+                        }
+                    }
+                }
                 auto MI = std::make_unique<MachineInstr>(0x098, "B.eq");
                 MI->addOperand(lowerValueOperand(I->getOperand(0), MF, VRegMap));
                 MI->addOperand(MachineOperand::CreateImm(1));

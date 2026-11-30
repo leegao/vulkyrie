@@ -390,26 +390,33 @@ PreservedAnalyses MaliLoadStoreVectorizer::run(Function& F, FunctionAnalysisMana
                 }
                 auto VecLd = std::make_unique<Instruction>("call", F.nextName("ld.uni.v" + std::to_string(Width)), VecTy);
                 VecLd->IntrinsicName = F.ReferenceR55p0 ? R55Name : R54Name;
-                VecLd->FastMathContract = true;
-                VecLd->FastMathNNan = true;
+                if (F.ReferenceR55p0) {
+                    VecLd->FastMathContract = true;
+                    VecLd->FastMathNNan = true;
+                }
                 VecLd->ByteOffset = BaseOff;
                 if (UniqueLoads[i].Inst->getMetadata("mali.ubo.large")) {
                     VecLd->setMetadata("mali.ubo.large", std::make_shared<MDNode>(MDNode{"mali.ubo.large", {"1"}}));
                 }
                 VecLd->addOperand(TableVal);
                 VecLd->addOperand(F.getOrCreateConstInt(BaseOff, I32));
-                VecLd->addOperand(F.getOrCreateConstInt(Width, I32));
+                VecLd->addOperand(F.getOrCreateConstInt(F.ReferenceR55p0 ? Width : 4, I32));
                 Instruction* VecLdPtr = BB->insertBefore(Earliest, std::move(VecLd));
+                std::vector<Instruction*> ToErase;
                 for (int k = Width - 1; k >= 0; --k) {
                     Instruction* Lk = UniqueLoads[i + k].Inst;
                     auto Ext = std::make_unique<Instruction>(
                         "extractelement", F.nextName("uni.ext" + std::to_string(k)), F32);
                     Ext->addOperand(VecLdPtr);
                     Ext->addOperand(F.getOrCreateConstInt(k, I64));
-                    Instruction* ExtPtr = BB->insertBefore(Lk, std::move(Ext));
+                    Instruction* InsertPt = F.ReferenceR55p0 ? Lk : Earliest;
+                    Instruction* ExtPtr = BB->insertBefore(InsertPt, std::move(Ext));
                     Lk->doRAUW(ExtPtr);
-                    BB->eraseInstruction(Lk);
+                    ToErase.push_back(Lk);
                     Consumed.insert(Lk);
+                }
+                for (Instruction* Lk : ToErase) {
+                    BB->eraseInstruction(Lk);
                 }
                 Changed = true;
                 i += static_cast<size_t>(Width);

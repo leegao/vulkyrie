@@ -128,10 +128,20 @@ bool hoistIndependentFragmentLdPkaPostRA(MachineFunction& MF) {
         }
         if (FirstVarImm == MBB->Instrs.size()) continue;
         size_t HoistLimit = MBB->Instrs.size();
+        bool HasDiscard = false;
         for (size_t i = FirstVarImm + 1; i < MBB->Instrs.size(); ++i) {
             if (MBB->Instrs[i] && MBB->Instrs[i]->Mnemonic.find("DISCARD") == 0) {
+                HasDiscard = true;
                 HoistLimit = i;
                 break;
+            }
+        }
+        if (HasDiscard) {
+            for (size_t i = FirstVarImm + 1; i < HoistLimit; ++i) {
+                if (MBB->Instrs[i] && MBB->Instrs[i]->Mnemonic.find("FRCP") == 0) {
+                    HoistLimit = i;
+                    break;
+                }
             }
         }
         size_t InsertPos = FirstVarImm + 1;
@@ -175,6 +185,78 @@ bool hoistIndependentFragmentLdPkaPostRA(MachineFunction& MF) {
             ++InsertPos;
             Changed = true;
         }
+        }
+        // Sink any pre-DISCARD LD_PKA whose first use is DISCARD (not FMA/ALU before FRCP) to right before DISCARD,
+        // and sink any secondary LD_VAR_IMM whose first use is AFTER DISCARD to right after DISCARD (matching r54p3).
+        size_t DiscPos = MBB->Instrs.size();
+        for (size_t i = 0; i < MBB->Instrs.size(); ++i) {
+            if (MBB->Instrs[i] && MBB->Instrs[i]->Mnemonic.find("DISCARD") == 0) { DiscPos = i; break; }
+        }
+        if (DiscPos < MBB->Instrs.size()) {
+            // (a) Sink secondary LD_VAR_IMM used only after DiscPos to after DiscPos (after first post-discard LD_PKA if any).
+            for (size_t i = FirstVarImm + 1; i < DiscPos; ++i) {
+                MachineInstr* MI = MBB->Instrs[i].get();
+                if (!MI || MI->Mnemonic.find("LD_VAR_IMM") != 0 || MI->Operands.empty() ||
+                    MI->Operands[0].Kind != MachineOperand::MO_Register) continue;
+                uint32_t BaseR = MI->Operands[0].RegNum;
+                uint32_t Width = (MI->Mnemonic.find(".v4.") != std::string::npos) ? 4
+                               : (MI->Mnemonic.find(".v3.") != std::string::npos) ? 3
+                               : (MI->Mnemonic.find(".v2.") != std::string::npos) ? 2 : 1;
+                bool UsedBeforeOrAtDisc = false;
+                for (size_t j = i + 1; j <= DiscPos && !UsedBeforeOrAtDisc; ++j) {
+                    for (uint32_t r = 0; r < Width; ++r) {
+                        if (MBB->Instrs[j] && touchesReg(*MBB->Instrs[j], BaseR + r)) {
+                            UsedBeforeOrAtDisc = true;
+                            break;
+                        }
+                    }
+                }
+                if (!UsedBeforeOrAtDisc) {
+                    auto Moved = std::move(MBB->Instrs[i]);
+                    MBB->Instrs.erase(MBB->Instrs.begin() + static_cast<long>(i));
+                    --DiscPos;
+                    size_t dstPos = DiscPos + 1;
+                    if (dstPos < MBB->Instrs.size() && MBB->Instrs[dstPos] &&
+                        MBB->Instrs[dstPos]->Mnemonic.find("LD_PKA") == 0) {
+                        ++dstPos;
+                    }
+                    MBB->Instrs.insert(MBB->Instrs.begin() + static_cast<long>(dstPos), std::move(Moved));
+                    Changed = true;
+                    break;
+                }
+            }
+            // (b) Sink any LD_PKA before TEX_SINGLE whose first use is at DiscPos to right before DiscPos.
+            size_t TexPos = MBB->Instrs.size();
+            for (size_t i = 0; i < DiscPos; ++i) {
+                if (MBB->Instrs[i] && MBB->Instrs[i]->Mnemonic.find("TEX_") == 0) { TexPos = i; break; }
+            }
+            if (TexPos < DiscPos) {
+                for (size_t i = FirstVarImm + 1; i < TexPos; ++i) {
+                    MachineInstr* MI = MBB->Instrs[i].get();
+                    if (!MI || MI->Mnemonic.find("LD_PKA") != 0 || MI->Operands.empty() ||
+                        MI->Operands[0].Kind != MachineOperand::MO_Register) continue;
+                    uint32_t BaseR = MI->Operands[0].RegNum;
+                    uint32_t Width = (MI->Mnemonic.find(".i64") != std::string::npos) ? 2 : 1;
+                    bool UsedBeforeDisc = false;
+                    for (size_t j = i + 1; j < DiscPos && !UsedBeforeDisc; ++j) {
+                        for (uint32_t r = 0; r < Width; ++r) {
+                            if (MBB->Instrs[j] && touchesReg(*MBB->Instrs[j], BaseR + r)) {
+                                UsedBeforeDisc = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (!UsedBeforeDisc) {
+                        auto Moved = std::move(MBB->Instrs[i]);
+                        MBB->Instrs.erase(MBB->Instrs.begin() + static_cast<long>(i));
+                        --DiscPos;
+                        --TexPos;
+                        MBB->Instrs.insert(MBB->Instrs.begin() + static_cast<long>(DiscPos), std::move(Moved));
+                        Changed = true;
+                        break;
+                    }
+                }
+            }
         }
     }
     return Changed;

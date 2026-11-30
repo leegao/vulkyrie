@@ -684,6 +684,175 @@ PreservedAnalyses MaliIC::run(Function& F, FunctionAnalysisManager& FAM) {
         }
     }
 
+    // In r54p3 mode, select instructions carry no fast-math flags at DummyModulePassExit.
+    if (!F.ReferenceR55p0) {
+        for (auto& BB : F.Blocks) {
+            for (auto& I : BB->InstList) {
+                if (I->OpcodeName == "select" &&
+                    (I->FastMathContract || I->FastMathNSZ || I->FastMathNNan || I->FastMathMaliNNan)) {
+                    I->FastMathContract = false;
+                    I->FastMathNSZ = false;
+                    I->FastMathNNan = false;
+                    I->FastMathMaliNNan = false;
+                    Changed = true;
+                }
+            }
+        }
+    }
+
+    // Canonical intra-block scheduling in r54p3 mode:
+    // (1) Place extractelement(texture, lane) right after its texture call.
+    // (2) Sink a second ld.var (+ its single extractelement) that is unused before the first discard
+    //     to immediately before that discard (matching r54p3 entry layout).
+    // (3) In a merge block with PHIs, place maxnum->minnum->select clamp chains ahead of
+    //     independent extractelement->select chains (matching r54p3 merge-block & FinalISA bb.2 order).
+    if (!F.ReferenceR55p0) {
+        for (auto& BB : F.Blocks) {
+            // (1) extractelement(texture, lane) right after texture
+            for (size_t i = 0; i < BB->InstList.size(); ++i) {
+                Instruction* Ext = BB->InstList[i].get();
+                if (Ext->OpcodeName != "extractelement" || Ext->getNumOperands() < 1) continue;
+                auto* Tex = dynamic_cast<Instruction*>(Ext->getOperand(0));
+                if (!Tex || Tex->Parent != BB.get() || Tex->IntrinsicName.find("texture") == std::string::npos) continue;
+                size_t texIdx = BB->InstList.size();
+                for (size_t j = 0; j < i; ++j) {
+                    if (BB->InstList[j].get() == Tex) { texIdx = j; break; }
+                }
+                if (texIdx + 1 < i && BB->InstList[texIdx + 1]->OpcodeName != "extractelement" &&
+                    BB->InstList[texIdx + 1]->IntrinsicName.find("texture") == std::string::npos) {
+                    auto Moved = std::move(BB->InstList[i]);
+                    BB->InstList.erase(BB->InstList.begin() + static_cast<long>(i));
+                    BB->InstList.insert(BB->InstList.begin() + static_cast<long>(texIdx + 1), std::move(Moved));
+                    Changed = true;
+                }
+            }
+
+            // (1b) Hoist independent ld.uniform (and its immediate extractelements) immediately after recip.fast to before recip.fast
+            for (size_t i = 0; i + 1 < BB->InstList.size(); ++i) {
+                Instruction* Recip = BB->InstList[i].get();
+                Instruction* Next = BB->InstList[i + 1].get();
+                if (Recip->IntrinsicName.find("recip.fast") == std::string::npos) continue;
+                if (Next->IntrinsicName.find("ld.uniform") == std::string::npos) continue;
+                bool DepOnRecip = false;
+                for (unsigned oi = 0; oi < Next->getNumOperands(); ++oi) {
+                    if (Next->getOperand(oi) == Recip) DepOnRecip = true;
+                }
+                if (!DepOnRecip) {
+                    size_t endGrp = i + 1;
+                    while (endGrp + 1 < BB->InstList.size() &&
+                           BB->InstList[endGrp + 1]->OpcodeName == "extractelement" &&
+                           BB->InstList[endGrp + 1]->getOperand(0) == Next) {
+                        ++endGrp;
+                    }
+                    // Move [i+1 .. endGrp] ahead of i
+                    std::vector<std::unique_ptr<Instruction>> Grp;
+                    for (size_t k = i + 1; k <= endGrp; ++k) {
+                        Grp.push_back(std::move(BB->InstList[k]));
+                    }
+                    BB->InstList.erase(BB->InstList.begin() + static_cast<long>(i + 1),
+                                       BB->InstList.begin() + static_cast<long>(endGrp + 1));
+                    for (size_t k = 0; k < Grp.size(); ++k) {
+                        BB->InstList.insert(BB->InstList.begin() + static_cast<long>(i + k), std::move(Grp[k]));
+                    }
+                    Changed = true;
+                    break;
+                }
+            }
+
+            // (2) Sink second ld.var + its extractelement unused before first discard to right before first discard
+            size_t firstDisc = BB->InstList.size();
+            for (size_t i = 0; i < BB->InstList.size(); ++i) {
+                if (mali::intrinsics::isDiscard(BB->InstList[i]->IntrinsicName)) { firstDisc = i; break; }
+            }
+            if (firstDisc < BB->InstList.size()) {
+                int varSeen = 0;
+                for (size_t i = 0; i < firstDisc; ++i) {
+                    Instruction* LV = BB->InstList[i].get();
+                    if (LV->IntrinsicName.find("ld.var") == std::string::npos) continue;
+                    ++varSeen;
+                    if (varSeen < 2) continue;
+                    // Check if LV or its immediate extractelement is used before firstDisc
+                    Instruction* ImmExt = (i + 1 < firstDisc &&
+                                           BB->InstList[i + 1]->OpcodeName == "extractelement" &&
+                                           BB->InstList[i + 1]->getOperand(0) == LV)
+                                              ? BB->InstList[i + 1].get()
+                                              : nullptr;
+                    bool UsedBeforeDisc = false;
+                    for (size_t j = i + 1; j <= firstDisc; ++j) {
+                        Instruction* U = BB->InstList[j].get();
+                        if (U == ImmExt) continue;
+                        for (unsigned oi = 0; oi < U->getNumOperands(); ++oi) {
+                            if (U->getOperand(oi) == LV || (ImmExt && U->getOperand(oi) == ImmExt)) {
+                                UsedBeforeDisc = true;
+                                break;
+                            }
+                        }
+                        if (UsedBeforeDisc) break;
+                    }
+                    size_t endOfGroup = ImmExt ? (i + 1) : i;
+                    if (!UsedBeforeDisc && endOfGroup + 1 < firstDisc) {
+                        if (ImmExt) {
+                            auto ExtPtr = std::move(BB->InstList[i + 1]);
+                            auto LvPtr = std::move(BB->InstList[i]);
+                            BB->InstList.erase(BB->InstList.begin() + static_cast<long>(i + 1));
+                            BB->InstList.erase(BB->InstList.begin() + static_cast<long>(i));
+                            size_t ins = firstDisc - 2;
+                            BB->InstList.insert(BB->InstList.begin() + static_cast<long>(ins), std::move(ExtPtr));
+                            BB->InstList.insert(BB->InstList.begin() + static_cast<long>(ins), std::move(LvPtr));
+                        } else {
+                            auto LvPtr = std::move(BB->InstList[i]);
+                            BB->InstList.erase(BB->InstList.begin() + static_cast<long>(i));
+                            BB->InstList.insert(BB->InstList.begin() + static_cast<long>(firstDisc - 1), std::move(LvPtr));
+                        }
+                        Changed = true;
+                        break;
+                    }
+                }
+            }
+
+            // (3) In merge block with PHIs, place maxnum->minnum->select clamp chain before extractelement->select chains
+            size_t firstNonPhi = 0;
+            while (firstNonPhi < BB->InstList.size() && BB->InstList[firstNonPhi]->OpcodeName == "phi") {
+                ++firstNonPhi;
+            }
+            if (firstNonPhi > 0 && firstNonPhi + 4 < BB->InstList.size()) {
+                for (size_t i = firstNonPhi + 1; i + 2 < BB->InstList.size(); ++i) {
+                    Instruction* Mx = BB->InstList[i].get();
+                    Instruction* Mn = BB->InstList[i + 1].get();
+                    Instruction* Sl = BB->InstList[i + 2].get();
+                    if (Mx->IntrinsicName == "llvm.maxnum.f32" &&
+                        Mn->IntrinsicName == "llvm.minnum.f32" && Mn->getOperand(0) == Mx &&
+                        Sl->OpcodeName == "select" && Sl->getNumOperands() >= 3 && Sl->getOperand(1) == Mn) {
+                        // Ensure Mx's operands are defined outside [firstNonPhi, i)
+                        bool Indep = true;
+                        for (size_t j = firstNonPhi; j < i && Indep; ++j) {
+                            Instruction* Prior = BB->InstList[j].get();
+                            for (unsigned oi = 0; oi < Mx->getNumOperands(); ++oi) {
+                                if (Mx->getOperand(oi) == Prior) Indep = false;
+                            }
+                            for (unsigned oi = 0; oi < Sl->getNumOperands(); ++oi) {
+                                if (Sl->getOperand(oi) == Prior) Indep = false;
+                            }
+                        }
+                        if (Indep && BB->InstList[firstNonPhi]->OpcodeName == "extractelement") {
+                            auto pSl = std::move(BB->InstList[i + 2]);
+                            auto pMn = std::move(BB->InstList[i + 1]);
+                            auto pMx = std::move(BB->InstList[i]);
+                            BB->InstList.erase(BB->InstList.begin() + static_cast<long>(i + 2));
+                            BB->InstList.erase(BB->InstList.begin() + static_cast<long>(i + 1));
+                            BB->InstList.erase(BB->InstList.begin() + static_cast<long>(i));
+                            BB->InstList.insert(BB->InstList.begin() + static_cast<long>(firstNonPhi), std::move(pSl));
+                            BB->InstList.insert(BB->InstList.begin() + static_cast<long>(firstNonPhi), std::move(pMn));
+                            BB->InstList.insert(BB->InstList.begin() + static_cast<long>(firstNonPhi), std::move(pMx));
+                            Changed = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     // Deduplicate redundant identical @llvm.bifrost.atest calls within the same block.
     for (auto& BB : F.Blocks) {
         Instruction* FirstAtest = nullptr;

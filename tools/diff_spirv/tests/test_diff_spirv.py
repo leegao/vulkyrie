@@ -531,5 +531,30 @@ class BisectTests(unittest.TestCase):
         ]:
             self.assertEqual(vm_ops.count(op), cnt, f"Expected {cnt} {op} in FinalISA, got {vm_ops.count(op)}")
 
+    def test_v18_d0625ed6_per_layer_parity(self):
+        """Regression test for v18 exact 0.00 NEWPM parity (4 passes) and MIR/FinalISA convergence on d0625ed6e74d."""
+        from pathlib import Path
+        from tools.diff_spirv.runners import discover_compilers
+        from tools.diff_spirv.waterfall import run_waterfall_diff
+
+        repo_root = Path(__file__).resolve().parents[3]
+        shader = repo_root / "shaders" / "sweep-200" / "d0625ed6e74d74160a400770aa47aed83de2e74bd330061db79f386c1a3781f9.spv"
+        paths = discover_compilers(str(repo_root))
+        if not (paths.r54_oracle and paths.mali_llvm and shader.exists()):
+            self.skipTest("r54p3 oracle, mali-valhall-opt, or d0625ed6e74d.spv not present")
+        rep = run_waterfall_diff(paths, str(shader), stage="fragment", stop_on_first=False)
+        by_pass = {cp.pass_name: cp for cp in rep.checkpoints}
+        for pname in ("MaliUniformAllocation", "MaliLoadStoreVectorizer", "MaliSplitSelects"):
+            self.assertEqual(
+                by_pass[pname].alignment.ied,
+                0.0,
+                f"Expected IED=0.0 at NEWPM:{pname}, got {by_pass[pname].alignment.ied}",
+            )
+        exit_cp = [cp for cp in rep.checkpoints if cp.layer == "NEWPM"][-1]
+        self.assertEqual(exit_cp.alignment.ied, 0.0)
+        isa_cp = by_pass["FinalISA"]
+        self.assertLessEqual(isa_cp.alignment.ied, 7.5)
+        self.assertGreaterEqual(isa_cp.alignment.similarity_pct, 83.0)
+
 if __name__ == "__main__":
     unittest.main()
