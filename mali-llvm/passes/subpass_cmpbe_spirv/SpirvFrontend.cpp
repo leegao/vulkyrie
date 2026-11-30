@@ -2048,8 +2048,17 @@ int spirv_compile_shader(cmpbe_shader_context* ctx) {
                 SpvToNode[Words[PC + 2]] = NId;
             }
             break;
-        case OpAtomicExchange:
         case OpAtomicCompareExchange:
+            if (WC >= 9) {
+                uint32_t NId = appendNodeToBB(*CurBB, cmpbe_op::ATOMIC_RMW, "atomic_" + std::to_string(Words[PC + 2]),
+                                              Words[PC + 1],
+                                              {SpvToNode[Words[PC + 3]], SpvToNode[Words[PC + 8]], SpvToNode[Words[PC + 7]]},
+                                              0, Words[PC + 2]);
+                CurBB->nodes.back().sub_pred = "acmpxchg";
+                SpvToNode[Words[PC + 2]] = NId;
+            }
+            break;
+        case OpAtomicExchange:
         case OpAtomicIAdd:
         case OpAtomicISub:
         case OpAtomicSMin:
@@ -2270,7 +2279,14 @@ int spirv_compile_shader(cmpbe_shader_context* ctx) {
             } else if (ExtOp == GLSL_InverseSqrt && WC >= 6) {
                 SpvToNode[ResId] = appendNodeToBB(*CurBB, cmpbe_op::FRSQ, "frsq_" + std::to_string(ResId),
                                                   ResTyId, {SpvToNode[Words[PC + 5]]}, 0, ResId);
-            } else if ((ExtOp == GLSL_Exp2 || ExtOp == GLSL_Exp || ExtOp == GLSL_Pow) && WC >= 6) {
+            } else if (ExtOp == GLSL_Pow && WC >= 7) {
+                uint32_t LogN = appendNodeToBB(*CurBB, cmpbe_op::FLOG2, "pow_log2_" + std::to_string(ResId),
+                                               ResTyId, {SpvToNode[Words[PC + 5]]}, 0, ResId);
+                uint32_t MulN = appendNodeToBB(*CurBB, cmpbe_op::FMUL, "pow_mul_" + std::to_string(ResId),
+                                               ResTyId, {LogN, SpvToNode[Words[PC + 6]]}, 0, ResId);
+                SpvToNode[ResId] = appendNodeToBB(*CurBB, cmpbe_op::FEXP2, "pow_exp2_" + std::to_string(ResId),
+                                                  ResTyId, {MulN}, 0, ResId);
+            } else if ((ExtOp == GLSL_Exp2 || ExtOp == GLSL_Exp) && WC >= 6) {
                 SpvToNode[ResId] = appendNodeToBB(*CurBB, cmpbe_op::FEXP2, "fexp2_" + std::to_string(ResId),
                                                   ResTyId, {SpvToNode[Words[PC + 5]]}, 0, ResId);
             } else if ((ExtOp == GLSL_Log2 || ExtOp == GLSL_Log) && WC >= 6) {

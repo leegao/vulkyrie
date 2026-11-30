@@ -150,7 +150,8 @@ bool ValhallGlobalInputModifiers::runOnMachineFunction(MachineFunction& MF) {
 // Eliminates dead MOV.i32 and folded modifier instructions after FAU & modifier propagation.
 // ----------------------------------------------------------------------------
 bool ValhallPeepholeOptimizer::runOnMachineFunction(MachineFunction& MF) {
-    if (mali::subpass_valhall_mir::isR54ComputeSsaMir(MF)) return false;
+    if (mali::subpass_valhall_mir::isR54ComputeSsaMir(MF))
+        return mali::subpass_valhall_mir::runR54ComputePeephole(MF);
     bool Changed = mali::subpass_valhall_mir::fuseFcmpCselPeephole(MF);
     Changed |= mali::subpass_valhall_mir::fuseR54IcmpCselV2u16(MF);
 

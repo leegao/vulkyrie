@@ -403,7 +403,7 @@ public:
                OpcodeName == "unreachable";
     }
     bool mayWriteToMemory() const {
-        return OpcodeName == "store" ||
+        return OpcodeName == "store" || OpcodeName == "atomicrmw" || OpcodeName == "cmpxchg" ||
                IntrinsicName.find(".st.") != std::string::npos ||
                IntrinsicName.find("blend") != std::string::npos ||
                IntrinsicName.find("barrier") != std::string::npos ||
@@ -550,6 +550,19 @@ inline std::string Instruction::print(bool IncludeAttr) const {
                    Operands[0] && Operands[0]->getType() && Operands[1] && Operands[1]->getType()) {
             oss << "store " << Operands[0]->getType()->str() << " " << Operands[0]->getRefStr()
                 << ", " << Operands[1]->getType()->str() << " " << Operands[1]->getRefStr() << ", align 4";
+        } else if (OpcodeName == "atomicrmw" && Operands.size() >= 2 &&
+                   Operands[0] && Operands[0]->getType() && Operands[1] && Operands[1]->getType()) {
+            oss << "atomicrmw " << (CmpPredicate.empty() ? "add" : CmpPredicate) << " "
+                << Operands[0]->getType()->str() << " " << Operands[0]->getRefStr() << ", "
+                << Operands[1]->getType()->str() << " " << Operands[1]->getRefStr() << " seq_cst, align 4";
+        } else if (OpcodeName == "cmpxchg" && Operands.size() >= 3 &&
+                   Operands[0] && Operands[0]->getType() && Operands[1] && Operands[1]->getType() &&
+                   Operands[2] && Operands[2]->getType()) {
+            oss << "cmpxchg " << Operands[0]->getType()->str() << " " << Operands[0]->getRefStr() << ", "
+                << Operands[1]->getType()->str() << " " << Operands[1]->getRefStr() << ", "
+                << Operands[2]->getType()->str() << " " << Operands[2]->getRefStr() << " seq_cst seq_cst, align 4";
+        } else if (OpcodeName == "extractvalue" && Operands.size() >= 2 && Operands[0]) {
+            oss << "extractvalue { i32, i1 } " << Operands[0]->getRefStr() << ", " << Operands[1]->ConstInt;
         } else {
             oss << OpcodeName;
             if (FastMathNSZ) oss << " nsz";

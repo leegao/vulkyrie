@@ -659,5 +659,69 @@ class BisectTests(unittest.TestCase):
                     f"{name} non-zero IED at {cp.layer}:{cp.pass_name}: {cp.ied}",
                 )
 
+    def test_v19_canonical_mir_memop_stripping_and_b4_disasm(self):
+        """Checkpoint v19: verify MIR :: (...) memop stripping and 0xB4 RROT/LROT fallback decoding."""
+        from tools.diff_spirv.ir.canonical import parse_mir_dump
+        from tools.diff_spirv.disasm_norm import parse_oracle_disasm
+
+        mir_r54 = "bb.0:\n  ATOM1_i32 %10:gp64regs, 0, 0, 0, 11265 :: (load store seq_cst (s32) on %ir.17, addrspace 1)\n"
+        mir_vm = "bb.0:\n  ATOM1_i32 %vreg10, 0, 0, 0, 11265\n"
+        p1 = parse_mir_dump(mir_r54, "ValhallTexCombine", "r54p3")
+        p2 = parse_mir_dump(mir_vm, "ValhallTexCombine", "mali-llvm")
+        self.assertEqual(len(p1.insts), 1)
+        self.assertEqual(len(p2.insts), 1)
+        self.assertEqual(p1.insts[0].operands, p2.insts[0].operands)
+
+        isa_text = "  10 [0x0050] 00B4FF0211C04445   \n   6 [0x0030] 00B4FF0315C0C944   \n"
+        vinsts = parse_oracle_disasm(isa_text)
+        self.assertEqual([v.op for v in vinsts], ["RROT", "LROT"])
+
+    def test_v19_synthesized_probes_full_pipeline_zero_ied(self):
+        """Checkpoint v19: verify representative newly-aligned synthesized compute probes at 0.00 IED across all passes."""
+        from pathlib import Path
+        from tools.diff_spirv.runners import discover_compilers
+        from tools.diff_spirv.waterfall import run_waterfall_diff
+
+        repo_root = Path(__file__).resolve().parents[3]
+        paths = discover_compilers(str(repo_root))
+        if not (paths.r54_oracle and paths.mali_llvm):
+            self.skipTest("r54p3 oracle or mali-valhall-opt not built")
+
+        # Representative cross-section covering all 25 v19 probes:
+        # packed byte->half/i16, unpack/pack half2x16, mkvec, clz, rrot/lrot, csel,
+        # frexpe/frexpm, idpadd, wmask, pow->FMUL_RSCALE, atan2/mux, and all atomic classes.
+        probes = [
+            "cs_v2s8_to_v2f16.spv",
+            "cs_v2f32_to_v2f16.spv",
+            "cs_clz.spv",
+            "cs_rrot.spv",
+            "cs_csel.spv",
+            "cs_fmul_rscale.spv",
+            "cs_fatan_assist.spv",
+            "cs_acmpxchg.spv",
+        ]
+        import concurrent.futures
+
+        def _check(name):
+            spv = repo_root / "shaders" / "synthesized" / name
+            if not spv.exists():
+                return (name, None)
+            return (name, run_waterfall_diff(paths, str(spv), stage="compute", stop_on_first=False))
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
+            results = list(ex.map(_check, probes))
+        for name, rep in results:
+            if rep is None:
+                self.skipTest(f"Missing probe {name}")
+            self.assertGreaterEqual(len(rep.checkpoints), 20, f"{name}: too few checkpoints")
+            for cp in rep.checkpoints:
+                if cp.r54_insts == 0 or cp.vm_insts == 0:
+                    continue
+                self.assertEqual(
+                    cp.ied, 0.0,
+                    f"{name} non-zero IED at {cp.layer}:{cp.pass_name}: {cp.ied}",
+                )
+
+
 if __name__ == "__main__":
     unittest.main()

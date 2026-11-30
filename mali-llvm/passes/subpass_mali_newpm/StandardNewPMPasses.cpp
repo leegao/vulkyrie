@@ -597,7 +597,7 @@ PreservedAnalyses GVNPass::run(Function& F, FunctionAnalysisManager&) {
                     continue;
                 }
             }
-            if (I->isBinaryOp() || I->OpcodeName == "extractelement" ||
+            if (I->isBinaryOp() || I->OpcodeName == "bitcast" || I->OpcodeName == "extractelement" ||
                 I->OpcodeName == "insertelement" || I->OpcodeName == "select" ||
                 I->OpcodeName == "fcmp" || I->OpcodeName == "icmp" ||
                 I->IntrinsicName.find("llvm.mali.ld.uni") == 0 ||

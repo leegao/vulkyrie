@@ -32,6 +32,9 @@ bool runR54ComputePropagateOutputModifiers(MachineFunction& MF);
 
 bool runR54ComputePropagateInputModifiers(MachineFunction& MF);
 
+/// Fuses `ICMP_u32` + `CSEL_v2u16` into `CSEL_u32` in `ValhallPeepholeOptimizer`.
+bool runR54ComputePeephole(MachineFunction& MF);
+
 /// Propagates small inline immediates (`65535` into `AND_i64`, `16`/`4`/etc. into
 /// `IMUL_XHX_u32` and `IADD_u32`) and erases dead constant materializations in
 /// `ValhallSmallConstantPropagation`.

@@ -377,6 +377,25 @@ public:
             for (auto& I : BB->InstList) OrigInsts.push_back(I.get());
 
             for (Instruction* I : OrigInsts) {
+                // Lower <2 x i8> -> <2 x half> sitofp/uitofp to @llvm.bifrost.{s,u}itofp.te.v2f16.v2i8
+                // matching r54p3's MaliScalarizer on Valhall.
+                if (!F.ReferenceR55p0 && (I->OpcodeName == "sitofp" || I->OpcodeName == "uitofp") &&
+                    I->getNumOperands() == 1 && I->getOperand(0) && I->getOperand(0)->getType() &&
+                    I->getType() && I->getType()->isVectorTy() && I->getType()->getNumElements() == 2 &&
+                    I->getType()->getElementType() && I->getType()->getElementType()->isHalfTy() &&
+                    I->getOperand(0)->getType()->isVectorTy() && I->getOperand(0)->getType()->getNumElements() == 2 &&
+                    I->getOperand(0)->getType()->getElementType() && I->getOperand(0)->getType()->getElementType()->isIntegerTy(8)) {
+                    auto CallI = std::make_unique<Instruction>("call", I->getName().str(), I->getType());
+                    CallI->IntrinsicName = (I->OpcodeName == "sitofp")
+                                               ? "llvm.bifrost.sitofp.te.v2f16.v2i8"
+                                               : "llvm.bifrost.uitofp.te.v2f16.v2i8";
+                    CallI->addOperand(I->getOperand(0));
+                    Instruction* CallPtr = I->Parent->insertBefore(I, std::move(CallI));
+                    I->doRAUW(CallPtr);
+                    DeadInsts.push_back(I);
+                    Changed = true;
+                    continue;
+                }
                 Changed |= scalarize(I);
             }
         }
@@ -401,10 +420,11 @@ bool shouldScalarizeVectorOp(const Instruction* I) {
     if (I->getType() && I->getType()->isVectorTy() && I->getType()->getElementType()) {
         Type* ET = I->getType()->getElementType();
         unsigned NE = I->getType()->getNumElements();
-        bool IsPacked32 = ((NE == 2 && (ET->isIntegerTy(16) || ET->isHalfTy() || ET->isIntegerTy(8))) ||
+        bool IsPacked32 = ((NE == 1 && ET->isHalfTy()) ||
+                           (NE == 2 && (ET->isIntegerTy(16) || ET->isHalfTy() || ET->isIntegerTy(8))) ||
                            (NE == 4 && ET->isIntegerTy(8)));
         if (IsPacked32) {
-            if (I->OpcodeName == "shufflevector") return false;
+            if (I->OpcodeName == "shufflevector" || I->OpcodeName == "insertelement") return false;
             if (I->OpcodeName == "sext" || I->OpcodeName == "zext" ||
                 I->OpcodeName == "sitofp" || I->OpcodeName == "uitofp") return false;
             if (I->OpcodeName == "call" &&

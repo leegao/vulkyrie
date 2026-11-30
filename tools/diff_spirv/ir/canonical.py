@@ -536,7 +536,8 @@ def parse_mir_dump(
 
         # Parse operand list
         rest = " ".join(toks[idx + 1 :])
-        # Strip LLVM MIR implicit/debug tails
+        # Strip LLVM MIR memory-operand (:: (...)) and implicit/debug tails
+        rest = re.sub(r"\s*::\s*\(.*$", "", rest)
         rest = re.sub(r",\s*implicit(?:-def)?\s+.*$", "", rest)
         operands: List[str] = []
         if dst_tok:

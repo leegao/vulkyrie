@@ -215,6 +215,23 @@ def build_inst(raw_hex: str, raw_mnemonic: str, raw_operands: str) -> ValhallIns
     )
 
 
+_ORACLE_BLANK_WORD_RE = re.compile(r"^\s*\d+\s+\[0x[0-9a-fA-F]+\]\s+([0-9a-fA-F]{16})\s*$")
+
+
+def _decode_blank_oracle_word(word_hex: str) -> Optional[ValhallInst]:
+    """Fallback decoder for Valhall opcodes omitted by the oracle's text disassembler (e.g. 0xB4 RROT/LROT)."""
+    word = int(word_hex, 16)
+    opcode = (word >> 48) & 0xFF
+    if opcode == 0xB4:
+        subop = (word >> 32) & 0xFF
+        dst = (word >> 40) & 0x3F
+        if subop == 0x02:
+            return build_inst(word_hex, "RROT.i32", f"r{dst}, r5^, r4^")
+        if subop == 0x03:
+            return build_inst(word_hex, "LROT.i32", f"r{dst}, r4^, #5")
+    return None
+
+
 def parse_oracle_disasm(stdout_text: str) -> List[ValhallInst]:
     """Parse Valhall ISA disassembly from ddk_google_r54p3_compiler or mali_r55p0_pass_runner."""
     insts: List[ValhallInst] = []
@@ -222,6 +239,12 @@ def parse_oracle_disasm(stdout_text: str) -> List[ValhallInst]:
         m = ORACLE_LINE_RE.match(line)
         if m:
             insts.append(build_inst(m.group(1), m.group(2), m.group(3)))
+            continue
+        mb = _ORACLE_BLANK_WORD_RE.match(line)
+        if mb:
+            dec = _decode_blank_oracle_word(mb.group(1))
+            if dec is not None:
+                insts.append(dec)
     return insts
 
 

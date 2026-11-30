@@ -195,7 +195,7 @@ PreservedAnalyses MaliIC::run(Function& F, FunctionAnalysisManager& FAM) {
                 if (Sh->OpcodeName == "shufflevector" && Sh->Operands.size() >= 2 &&
                     Sh->getType() && Sh->getType()->isVectorTy() &&
                     Sh->getType()->getNumElements() == 2 &&
-                    Sh->getType()->getElementType() && Sh->getType()->getElementType()->isIntegerTy(16) &&
+                    Sh->getType()->getElementType() && (Sh->getType()->getElementType()->isIntegerTy(16) || Sh->getType()->getElementType()->isIntegerTy(8)) &&
                     Sh->ShuffleMask.size() == 2) {
                     Type* VTy = Sh->getType();
                     Type* ETy = VTy->getElementType();
@@ -219,7 +219,157 @@ PreservedAnalyses MaliIC::run(Function& F, FunctionAnalysisManager& FAM) {
                     si += 4;
                 }
             }
+            // Collapse <2 x half> merge shufflevector(shuf(ins<1xhalf>(h0)), shuf(ins<1xhalf>(h1)), <0, 3>)
+            // into insertelement <2 x half> undef, h0, 0 + insertelement %v0, h1, 1 (matching r54p3 MaliIC)
+            for (size_t si = 0; si < BB->InstList.size(); ++si) {
+                Instruction* Sh = BB->InstList[si].get();
+                if (Sh->OpcodeName == "shufflevector" && Sh->Operands.size() >= 2 &&
+                    Sh->getType() && Sh->getType()->isVectorTy() &&
+                    Sh->getType()->getNumElements() == 2 &&
+                    Sh->getType()->getElementType() && Sh->getType()->getElementType()->isHalfTy() &&
+                    Sh->ShuffleMask.size() == 2 && Sh->ShuffleMask[0] == 0 && Sh->ShuffleMask[1] == 3) {
+                    auto* S0 = dynamic_cast<Instruction*>(Sh->Operands[0]);
+                    auto* S1 = dynamic_cast<Instruction*>(Sh->Operands[1]);
+                    if (S0 && S1 && S0->OpcodeName == "shufflevector" && S1->OpcodeName == "shufflevector" &&
+                        !S0->Operands.empty() && !S1->Operands.empty()) {
+                        auto* I0 = dynamic_cast<Instruction*>(S0->Operands[0]);
+                        auto* I1 = dynamic_cast<Instruction*>(S1->Operands[0]);
+                        if (I0 && I1 && I0->OpcodeName == "insertelement" && I1->OpcodeName == "insertelement" &&
+                            I0->Operands.size() >= 2 && I1->Operands.size() >= 2) {
+                            Type* V2H = Sh->getType();
+                            Type* I64T = Type::getInt64Ty(F.getParent()->getContext());
+                            auto Ins0 = std::make_unique<Instruction>("insertelement", F.nextName("p2h.0"), V2H);
+                            Ins0->addOperand(F.getOrCreateUndef(V2H));
+                            Ins0->addOperand(I0->Operands[1]);
+                            Ins0->addOperand(F.getOrCreateConstInt(0, I64T));
+                            Value* V0 = BB->insertBefore(Sh, std::move(Ins0));
+                            auto Ins1 = std::make_unique<Instruction>("insertelement", F.nextName("p2h.1"), V2H);
+                            Ins1->addOperand(V0);
+                            Ins1->addOperand(I1->Operands[1]);
+                            Ins1->addOperand(F.getOrCreateConstInt(1, I64T));
+                            Value* V1 = BB->insertBefore(Sh, std::move(Ins1));
+                            Sh->doRAUW(V1);
+                            ShufErase.push_back(Sh);
+                            ShufErase.push_back(S0);
+                            ShufErase.push_back(S1);
+                            ShufErase.push_back(I0);
+                            ShufErase.push_back(I1);
+                            ComputeIcChanged = true;
+                        }
+                    }
+                }
+                // Collapse <4 x i8> mkvec 3-shufflevector chain into extractelement(a,0), extractelement(b,0), insertelement x4
+                if (Sh->OpcodeName == "shufflevector" && Sh->Operands.size() >= 2 &&
+                    Sh->getType() && Sh->getType()->isVectorTy() &&
+                    Sh->getType()->getNumElements() == 4 &&
+                    Sh->getType()->getElementType() && Sh->getType()->getElementType()->isIntegerTy(8) &&
+                    Sh->ShuffleMask == std::vector<int>({0, 5, 2, 7})) {
+                    auto* SA = dynamic_cast<Instruction*>(Sh->Operands[0]);
+                    auto* SB = dynamic_cast<Instruction*>(Sh->Operands[1]);
+                    if (SA && SB && SA->OpcodeName == "shufflevector" && SB->OpcodeName == "shufflevector" &&
+                        !SA->Operands.empty() && !SB->Operands.empty()) {
+                        Value* VA = SA->Operands[0];
+                        Value* VB = SB->Operands[0];
+                        Type* V4I8 = Sh->getType();
+                        Type* I8T = V4I8->getElementType();
+                        Type* I64T = Type::getInt64Ty(F.getParent()->getContext());
+                        auto insertAfterVal = [&](Value* DefV, std::unique_ptr<Instruction> NewI) -> Value* {
+                            if (auto* DI = dynamic_cast<Instruction*>(DefV)) {
+                                for (size_t k = 0; k + 1 < BB->InstList.size(); ++k) {
+                                    if (BB->InstList[k].get() == DI)
+                                        return BB->insertBefore(BB->InstList[k + 1].get(), std::move(NewI));
+                                }
+                            }
+                            return BB->insertBefore(Sh, std::move(NewI));
+                        };
+                        auto EA = std::make_unique<Instruction>("extractelement", F.nextName("mk.ea"), I8T);
+                        EA->addOperand(VA); EA->addOperand(F.getOrCreateConstInt(0, I64T));
+                        Value* EAV = insertAfterVal(VA, std::move(EA));
+                        auto EB = std::make_unique<Instruction>("extractelement", F.nextName("mk.eb"), I8T);
+                        EB->addOperand(VB); EB->addOperand(F.getOrCreateConstInt(0, I64T));
+                        Value* EBV = insertAfterVal(VB, std::move(EB));
+
+                        Value* Cur = F.getOrCreateUndef(V4I8);
+                        Value* Lanes[4] = {EAV, EBV, EAV, EBV};
+                        for (int ln = 0; ln < 4; ++ln) {
+                            auto Ins = std::make_unique<Instruction>("insertelement", F.nextName("mk.i" + std::to_string(ln)), V4I8);
+                            Ins->addOperand(Cur); Ins->addOperand(Lanes[ln]); Ins->addOperand(F.getOrCreateConstInt(ln, I64T));
+                            Cur = BB->insertBefore(Sh, std::move(Ins));
+                        }
+                        Sh->doRAUW(Cur);
+                        ShufErase.push_back(Sh);
+                        ShufErase.push_back(SA);
+                        ShufErase.push_back(SB);
+                        ComputeIcChanged = true;
+                    }
+                }
+            }
             for (Instruction* Dead : ShufErase) eraseInstSafe(BB.get(), Dead);
+
+            // (a1c) Infer nsw on sub i32 31, (llvm.ctlz.i32 x, false) and fold
+            //       constant-amount rotate idioms or(mul(x, 1<<K), lshr(x, 32-K)) -> llvm.fshl.i32
+            std::vector<Instruction*> FshlErase;
+            for (size_t si = 0; si < BB->InstList.size(); ++si) {
+                Instruction* Cur = BB->InstList[si].get();
+                if (Cur->OpcodeName == "sub" && Cur->Operands.size() == 2 &&
+                    Cur->Operands[0] && Cur->Operands[0]->IsConstant && Cur->Operands[0]->ConstInt == 31) {
+                    if (auto* ClzI = dynamic_cast<Instruction*>(Cur->Operands[1])) {
+                        if (ClzI->OpcodeName == "call" && ClzI->IntrinsicName == "llvm.ctlz.i32" && !Cur->NoSignedWrap) {
+                            Cur->NoSignedWrap = true;
+                            ComputeIcChanged = true;
+                        }
+                    }
+                }
+                if (Cur->OpcodeName == "or" && Cur->Operands.size() == 2 &&
+                    Cur->getType() && Cur->getType()->isIntegerTy(32)) {
+                    auto* Op0 = dynamic_cast<Instruction*>(Cur->Operands[0]);
+                    auto* Op1 = dynamic_cast<Instruction*>(Cur->Operands[1]);
+                    auto matchLeftShift = [](Instruction* I, Value*& Base, int64_t& K) -> bool {
+                        if (!I || I->Operands.size() != 2 || !I->Operands[1] || !I->Operands[1]->IsConstant) return false;
+                        if (I->OpcodeName == "shl" && I->Operands[1]->ConstInt >= 1 && I->Operands[1]->ConstInt <= 31) {
+                            Base = I->Operands[0]; K = I->Operands[1]->ConstInt; return true;
+                        }
+                        if (I->OpcodeName == "mul" && I->Operands[1]->ConstInt > 1 &&
+                            (I->Operands[1]->ConstInt & (I->Operands[1]->ConstInt - 1)) == 0) {
+                            int64_t v = I->Operands[1]->ConstInt; int64_t sh = 0;
+                            while ((v >>= 1) != 0) ++sh;
+                            if (sh >= 1 && sh <= 31) { Base = I->Operands[0]; K = sh; return true; }
+                        }
+                        return false;
+                    };
+                    auto matchRightShift = [](Instruction* I, Value*& Base, int64_t& R) -> bool {
+                        if (!I || I->OpcodeName != "lshr" || I->Operands.size() != 2 ||
+                            !I->Operands[1] || !I->Operands[1]->IsConstant) return false;
+                        if (I->Operands[1]->ConstInt >= 1 && I->Operands[1]->ConstInt <= 31) {
+                            Base = I->Operands[0]; R = I->Operands[1]->ConstInt; return true;
+                        }
+                        return false;
+                    };
+                    Value *BL = nullptr, *BR = nullptr;
+                    int64_t K = 0, R = 0;
+                    Instruction *LInst = nullptr, *RInst = nullptr;
+                    if (matchLeftShift(Op0, BL, K) && matchRightShift(Op1, BR, R) && BL == BR && K + R == 32) {
+                        LInst = Op0; RInst = Op1;
+                    } else if (matchLeftShift(Op1, BL, K) && matchRightShift(Op0, BR, R) && BL == BR && K + R == 32) {
+                        LInst = Op1; RInst = Op0;
+                    }
+                    if (LInst && RInst) {
+                        Type* I32T = Type::getInt32Ty(F.getParent()->getContext());
+                        auto Fshl = std::make_unique<Instruction>("call", Cur->getName().str(), I32T);
+                        Fshl->IntrinsicName = "llvm.fshl.i32";
+                        Fshl->addOperand(BL);
+                        Fshl->addOperand(BL);
+                        Fshl->addOperand(F.getOrCreateConstInt(K, I32T));
+                        Value* FshlV = BB->insertBefore(Cur, std::move(Fshl));
+                        Cur->doRAUW(FshlV);
+                        FshlErase.push_back(Cur);
+                        if (LInst->use_empty()) FshlErase.push_back(LInst);
+                        if (RInst->use_empty()) FshlErase.push_back(RInst);
+                        ComputeIcChanged = true;
+                    }
+                }
+            }
+            for (Instruction* Dead : FshlErase) eraseInstSafe(BB.get(), Dead);
 
             // (a2) Fold select i1 %c, i32 1, i32 0 -> zext i1 %c to i32
             for (auto& IPtr : BB->InstList) {
@@ -327,18 +477,33 @@ PreservedAnalyses MaliIC::run(Function& F, FunctionAnalysisManager& FAM) {
                                 BaseShl = M32;
                             }
                             int64_t NewK = Src32->Operands[1]->ConstInt * (1LL << Sh2);
+                            bool ZextAdjacent = (idx > 0 && BB->InstList[idx - 1].get() == Zext64);
                             auto NewAdd = std::make_unique<Instruction>("add", F.nextName("idx_add"), Src32->getType());
                             // First MaliIC creates plain `add`; second MaliIC (after GVN) infers `nuw nsw`.
                             NewAdd->addOperand(BaseShl);
                             NewAdd->addOperand(F.getOrCreateConstInt(NewK, Src32->getType()));
-                            Value* NewAddVal = BB->insertBefore(Zext64, std::move(NewAdd));
-                            Zext64->setOperand(0, NewAddVal);
+                            if (ZextAdjacent) {
+                                Value* NewAddVal = BB->insertBefore(Zext64, std::move(NewAdd));
+                                Zext64->setOperand(0, NewAddVal);
+                                Mul64->doRAUW(Zext64);
+                            } else {
+                                Value* NewAddVal = BB->insertBefore(Mul64, std::move(NewAdd));
+                                auto NewZext = std::make_unique<Instruction>("zext", F.nextName("idx_zext"), Zext64->getType());
+                                NewZext->addOperand(NewAddVal);
+                                Value* NewZextVal = BB->insertBefore(Mul64, std::move(NewZext));
+                                Mul64->doRAUW(NewZextVal);
+                                if (Zext64->use_empty()) {
+                                    for (Value* Op : Zext64->Operands) if (Op) Op->removeUser(Zext64);
+                                    Zext64->Operands.clear();
+                                    MulErase.push_back(Zext64);
+                                }
+                                ++idx;
+                            }
                             if (Src32->use_empty()) {
                                 for (Value* Op : Src32->Operands) if (Op) Op->removeUser(Src32);
                                 Src32->Operands.clear();
                                 MulErase.push_back(Src32);
                             }
-                            Mul64->doRAUW(Zext64);
                             MulErase.push_back(Mul64);
                             ComputeIcChanged = true;
                             ++idx;
