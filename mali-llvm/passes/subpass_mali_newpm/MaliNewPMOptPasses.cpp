@@ -445,6 +445,280 @@ PreservedAnalyses MaliIC::run(Function& F, FunctionAnalysisManager& FAM) {
 
     DCEPass DCE;
     DCE.run(F, FAM);
+    
+    // Rule A: Fold nested same-condition selects:
+    //   select(c, T, select(c, _, B)) -> select(c, T, B)
+    //   select(c, select(c, A, _), F) -> select(c, A, F)
+    //   select(c, fadd(select(c, A, B), K), B) -> select(c, fadd(A, K), B)
+    for (auto& BB : F.Blocks) {
+        for (auto& I : BB->InstList) {
+            if (I->OpcodeName != "select" || I->getNumOperands() < 3) continue;
+            Value* Cond = I->getOperand(0);
+            if (auto* FalseSel = dynamic_cast<Instruction*>(I->getOperand(2))) {
+                if (FalseSel->OpcodeName == "select" && FalseSel->getNumOperands() >= 3 &&
+                    FalseSel->getOperand(0) == Cond) {
+                    I->setOperand(2, FalseSel->getOperand(2));
+                    Changed = true;
+                }
+            }
+            if (auto* TrueSel = dynamic_cast<Instruction*>(I->getOperand(1))) {
+                if (TrueSel->OpcodeName == "select" && TrueSel->getNumOperands() >= 3 &&
+                    TrueSel->getOperand(0) == Cond) {
+                    I->setOperand(1, TrueSel->getOperand(1));
+                    Changed = true;
+                } else if (TrueSel->OpcodeName == "fadd" && TrueSel->getNumOperands() >= 2) {
+                    for (unsigned opk = 0; opk < 2; ++opk) {
+                        if (auto* InnerSel = dynamic_cast<Instruction*>(TrueSel->getOperand(opk))) {
+                            if (InnerSel->OpcodeName == "select" && InnerSel->getNumOperands() >= 3 &&
+                                InnerSel->getOperand(0) == Cond && InnerSel->getNumUses() == 1) {
+                                TrueSel->setOperand(opk, InnerSel->getOperand(1));
+                                Changed = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Rule B: Cancel bitcast(float <-> i32) across select(c, bitcast(X), 0) and
+    // push select(c, phi(BB0: V0, BB1: V1), 0) into phi when condbr c, BB1, MergeBB.
+    for (auto& BB : F.Blocks) {
+        for (size_t i = 0; i < BB->InstList.size(); ++i) {
+            Instruction* I = BB->InstList[i].get();
+            // bitcast(float, select(c, bitcast(i32, X), 0)) -> select(c, X, 0.0)
+            if (I->OpcodeName == "bitcast" && I->getNumOperands() == 1 &&
+                I->getType() && I->getType()->isFloatTy()) {
+                if (auto* Sel = dynamic_cast<Instruction*>(I->getOperand(0))) {
+                    if (Sel->OpcodeName == "select" && Sel->getNumOperands() >= 3 &&
+                        Sel->getOperand(2)->IsConstant && Sel->getOperand(2)->ConstInt == 0) {
+                        if (auto* InnerBC = dynamic_cast<Instruction*>(Sel->getOperand(1))) {
+                            if (InnerBC->OpcodeName == "bitcast" && InnerBC->getNumOperands() == 1 &&
+                                InnerBC->getOperand(0)->getType() && InnerBC->getOperand(0)->getType()->isFloatTy()) {
+                                Sel->setType(I->getType());
+                                Sel->setOperand(1, InnerBC->getOperand(0));
+                                Sel->setOperand(2, F.getOrCreateConstFloat(0.0, I->getType()));
+                                I->doRAUW(Sel);
+                                Changed = true;
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
+            // select(c, phi([V0, Hdr], [V1, Then]), 0) where Hdr ends in condbr c, Then, BB
+            if (I->OpcodeName == "select" && I->getNumOperands() >= 3 &&
+                I->getOperand(2)->IsConstant && I->getOperand(2)->ConstInt == 0) {
+                Value* Cond = I->getOperand(0);
+                if (auto* Phi = dynamic_cast<Instruction*>(I->getOperand(1))) {
+                    if (Phi->OpcodeName == "phi" && Phi->getNumOperands() == 2 &&
+                        Phi->Parent == BB.get() && Phi->PhiIncoming.size() == 2) {
+                        BasicBlock* B0 = Phi->PhiIncoming[0].first;
+                        BasicBlock* B1 = Phi->PhiIncoming[1].first;
+                        Instruction* T0 = B0 ? B0->getTerminator() : nullptr;
+                        if (T0 && T0->OpcodeName == "condbr" && T0->getNumOperands() >= 3 &&
+                            T0->getOperand(0) == Cond && T0->getOperand(1) == B1 && T0->getOperand(2) == BB.get()) {
+                            Phi->setOperand(0, I->getOperand(2));
+                            Phi->PhiIncoming[0].second = I->getOperand(2);
+                            I->doRAUW(Phi);
+                            Changed = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Rule B2: Unwrap bitcast(float, phi(i32 [0, B0], [bitcast(i32, F1), B1])) -> phi(float [0.0, B0], [F1, B1])
+    for (auto& BB : F.Blocks) {
+        for (size_t i = 0; i < BB->InstList.size(); ++i) {
+            Instruction* I = BB->InstList[i].get();
+            if (I->OpcodeName != "bitcast" || I->getNumOperands() != 1 ||
+                !I->getType() || !I->getType()->isFloatTy()) continue;
+            auto* Phi = dynamic_cast<Instruction*>(I->getOperand(0));
+            if (!Phi || Phi->OpcodeName != "phi" || Phi->getNumOperands() != 2) continue;
+            bool AllZeroOrFloatBC = true;
+            std::vector<Value*> FloatVals(2, nullptr);
+            for (unsigned k = 0; k < 2; ++k) {
+                Value* Op = Phi->getOperand(k);
+                if (Op->IsConstant && Op->ConstInt == 0) {
+                    FloatVals[k] = F.getOrCreateConstFloat(0.0, I->getType());
+                } else if (auto* BC = dynamic_cast<Instruction*>(Op)) {
+                    if (BC->OpcodeName == "bitcast" && BC->getNumOperands() == 1 &&
+                        BC->getOperand(0)->getType() && BC->getOperand(0)->getType()->isFloatTy()) {
+                        FloatVals[k] = BC->getOperand(0);
+                    } else {
+                        AllZeroOrFloatBC = false;
+                    }
+                } else {
+                    AllZeroOrFloatBC = false;
+                }
+            }
+            if (AllZeroOrFloatBC && Phi->getNumUses() == 1) {
+                Phi->setType(I->getType());
+                Phi->setOperand(0, FloatVals[0]);
+                Phi->setOperand(1, FloatVals[1]);
+                if (Phi->PhiIncoming.size() >= 2) { Phi->PhiIncoming[0].second = FloatVals[0]; Phi->PhiIncoming[1].second = FloatVals[1]; }
+                I->doRAUW(Phi);
+                Changed = true;
+            }
+        }
+    }
+
+    // Rule C: Branch-condition select simplification + single-use producer sinking into ThenBB.
+    for (auto& Hdr : F.Blocks) {
+        Instruction* Term = Hdr->getTerminator();
+        if (!Term || Term->OpcodeName != "condbr" || Term->getNumOperands() < 3) continue;
+        Value* Cond = Term->getOperand(0);
+        auto* ThenBB = dynamic_cast<BasicBlock*>(Term->getOperand(1));
+        if (!ThenBB || ThenBB == Hdr.get()) continue;
+        int ThenPreds = 0;
+        for (auto& ScanB : F.Blocks) {
+            Instruction* ST = ScanB->getTerminator();
+            if (!ST) continue;
+            for (unsigned oi = 0; oi < ST->getNumOperands(); ++oi) {
+                if (ST->getOperand(oi) == ThenBB) ++ThenPreds;
+            }
+        }
+        if (ThenPreds != 1) continue;
+        for (auto& TI : ThenBB->InstList) {
+            for (unsigned opi = 0; opi < TI->getNumOperands(); ++opi) {
+                auto* Sel = dynamic_cast<Instruction*>(TI->getOperand(opi));
+                if (!Sel || Sel->OpcodeName != "select" || Sel->getNumOperands() < 3 ||
+                    Sel->getOperand(0) != Cond) continue;
+                Value* TrueV = Sel->getOperand(1);
+                TI->setOperand(opi, TrueV);
+                Changed = true;
+            }
+        }
+        // Sink single-use pure fadd/fsub/fmul in Hdr whose sole user is inside ThenBB.
+        std::vector<Instruction*> ToSink;
+        for (auto& HI : Hdr->InstList) {
+            if (HI->OpcodeName != "fadd" && HI->OpcodeName != "fsub" && HI->OpcodeName != "fmul") continue;
+            int UsesInThen = 0, TotalUses = 0;
+            for (auto& ScanB : F.Blocks) {
+                for (auto& SI : ScanB->InstList) {
+                    for (unsigned oi = 0; oi < SI->getNumOperands(); ++oi) {
+                        if (SI->getOperand(oi) == HI.get()) {
+                            ++TotalUses;
+                            if (ScanB.get() == ThenBB) ++UsesInThen;
+                        }
+                    }
+                }
+            }
+            if (TotalUses == 1 && UsesInThen == 1) {
+                ToSink.push_back(HI.get());
+            }
+        }
+        for (auto it = ToSink.rbegin(); it != ToSink.rend(); ++it) {
+            Instruction* Prod = *it;
+            for (auto hit = Hdr->InstList.begin(); hit != Hdr->InstList.end(); ++hit) {
+                if (hit->get() == Prod) {
+                    auto Moved = std::move(*hit);
+                    Hdr->InstList.erase(hit);
+                    Moved->Parent = ThenBB;
+                    ThenBB->InstList.insert(ThenBB->InstList.begin(), std::move(Moved));
+                    Changed = true;
+                    break;
+                }
+            }
+        }
+    }
+
+    // Rule D: fcmp une %x, 0.0 -> fcmp ogt %x, 0.0 when %x is provably >= 0.0 via maxnum(..., 0.0).
+    auto isProvablyNonNegative = [](const Value* V) -> bool {
+        auto check = [](auto& self, const Value* Cur, int Depth) -> bool {
+            if (!Cur || Depth > 4) return false;
+            auto* Inst = dynamic_cast<const Instruction*>(Cur);
+            if (!Inst) return false;
+            if (Inst->IntrinsicName == "llvm.maxnum.f32" && Inst->getNumOperands() >= 2) {
+                if (Inst->getOperand(1)->IsConstant && Inst->getOperand(1)->ConstFP >= 0.0) return true;
+                if (Inst->getOperand(0)->IsConstant && Inst->getOperand(0)->ConstFP >= 0.0) return true;
+                return self(self, Inst->getOperand(0), Depth + 1) || self(self, Inst->getOperand(1), Depth + 1);
+            }
+            if (Inst->IntrinsicName == "llvm.minnum.f32" && Inst->getNumOperands() >= 2) {
+                bool lhsNN = (Inst->getOperand(0)->IsConstant && Inst->getOperand(0)->ConstFP >= 0.0) ||
+                             self(self, Inst->getOperand(0), Depth + 1);
+                bool rhsNN = (Inst->getOperand(1)->IsConstant && Inst->getOperand(1)->ConstFP >= 0.0) ||
+                             self(self, Inst->getOperand(1), Depth + 1);
+                return lhsNN && rhsNN;
+            }
+            return false;
+        };
+        return check(check, V, 0);
+    };
+    for (auto& BB : F.Blocks) {
+        for (auto& I : BB->InstList) {
+            if (I->OpcodeName == "fcmp" && I->CmpPredicate == "une" && I->getNumOperands() >= 2 &&
+                I->getOperand(1)->IsConstant && std::abs(I->getOperand(1)->ConstFP) < 1e-12 &&
+                isProvablyNonNegative(I->getOperand(0))) {
+                I->CmpPredicate = "ogt";
+                Changed = true;
+            }
+        }
+    }
+
+    // Hoist @llvm.bifrost.atest.f16 to immediately before entry's condbr when entry contains discard(s)
+    // and atest sits in a post-merge block (matching r54p3 early-ATEST placement).
+    if (!F.Blocks.empty() && F.Blocks.size() >= 3) {
+        BasicBlock* EntryBB = F.Blocks[0].get();
+        Instruction* EntryTerm = EntryBB->getTerminator();
+        bool EntryHasDiscard = false;
+        for (auto& I : EntryBB->InstList) {
+            if (mali::intrinsics::isDiscard(I->IntrinsicName)) EntryHasDiscard = true;
+        }
+        if (EntryHasDiscard && EntryTerm && EntryTerm->OpcodeName == "condbr") {
+            for (size_t bi = 1; bi < F.Blocks.size(); ++bi) {
+                BasicBlock* B = F.Blocks[bi].get();
+                for (auto it = B->InstList.begin(); it != B->InstList.end(); ++it) {
+                    if ((*it)->IntrinsicName.find("atest") != std::string::npos) {
+                        auto Moved = std::move(*it);
+                        B->InstList.erase(it);
+                        Moved->Parent = EntryBB;
+                        EntryBB->InstList.insert(EntryBB->InstList.end() - 1, std::move(Moved));
+                        Changed = true;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    // Deduplicate redundant identical @llvm.bifrost.atest calls within the same block.
+    for (auto& BB : F.Blocks) {
+        Instruction* FirstAtest = nullptr;
+        std::vector<Instruction*> DupAtests;
+        for (auto& I : BB->InstList) {
+            if (I->OpcodeName == "call" && I->IntrinsicName.find("atest") != std::string::npos) {
+                if (!FirstAtest) {
+                    FirstAtest = I.get();
+                } else if (I->getNumOperands() == FirstAtest->getNumOperands()) {
+                    bool SameOps = true;
+                    for (unsigned oi = 0; oi < I->getNumOperands(); ++oi) {
+                        Value* A = I->getOperand(oi);
+                        Value* B = FirstAtest->getOperand(oi);
+                        if (A == B) continue;
+                        if (A && B && A->IsConstant && B->IsConstant && std::abs(A->ConstFP - B->ConstFP) < 1e-12) continue;
+                        SameOps = false;
+                        break;
+                    }
+                    if (SameOps) DupAtests.push_back(I.get());
+                }
+            }
+        }
+        for (Instruction* Dup : DupAtests) {
+            for (auto& ScanB : F.Blocks) {
+                for (auto& SI : ScanB->InstList) {
+                    for (unsigned oi = 0; oi < SI->getNumOperands(); ++oi) {
+                        if (SI->getOperand(oi) == Dup) SI->setOperand(oi, FirstAtest);
+                    }
+                }
+            }
+            BB->eraseInstruction(Dup);
+            Changed = true;
+        }
+    }
+
     return Changed ? PreservedAnalyses::none() : PreservedAnalyses::all();
 }
 
@@ -947,8 +1221,13 @@ PreservedAnalyses MaliSplitSelects::run(Function& F, FunctionAnalysisManager&) {
                                    I->getOperand(1)->getType()->isFloatingPointTy()) ||
                                   (I->getOperand(2) && I->getOperand(2)->getType() &&
                                    I->getOperand(2)->getType()->isFloatingPointTy());
-                std::string PredKind = IsFloatSel ? "f32.ne" : "i32.ne";
-                if (auto* CmpI = dynamic_cast<Instruction*>(I->getOperand(0))) {
+                auto* CmpI = dynamic_cast<Instruction*>(I->getOperand(0));
+                bool CondIsIsnan = (CmpI && CmpI->OpcodeName == "call" &&
+                                    CmpI->IntrinsicName.find("llvm.bifrost.isnan") == 0);
+                std::string PredKind = (!F.ReferenceR55p0 && !CondIsIsnan)
+                                           ? "u32.ne"
+                                           : (IsFloatSel ? "f32.ne" : "i32.ne");
+                if (CmpI) {
                     if (CmpI->OpcodeName == "fcmp") {
                         PredKind = "f32." + (CmpI->CmpPredicate.empty() ? "olt" : CmpI->CmpPredicate);
                     } else if (CmpI->OpcodeName == "icmp") {

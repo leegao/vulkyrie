@@ -892,13 +892,170 @@ int pass_cse_nodes(cmpbep_pass_manager_context* pm_ctx) {
     return 0;
 }
 
+static bool isSafeToSpeculateForIfConvert(cmpbe_op op) {
+    switch (op) {
+        case cmpbe_op::TEX_2D:
+        case cmpbe_op::TEX_FETCH:
+        case cmpbe_op::TEX_GATHER:
+        case cmpbe_op::IMAGE_WRITE:
+        case cmpbe_op::IMAGE_QUERY_SIZE:
+        case cmpbe_op::ST_ATTR:
+        case cmpbe_op::ST_BUFFER:
+        case cmpbe_op::ST_TILE:
+        case cmpbe_op::STORE_VAR:
+        case cmpbe_op::ATOMIC_RMW:
+        case cmpbe_op::CONTROL_BARRIER:
+        case cmpbe_op::DISCARD:
+        case cmpbe_op::CONDBR:
+        case cmpbe_op::SWITCH:
+        case cmpbe_op::RET:
+        case cmpbe_op::PHI:
+        case cmpbe_op::EMIT_VERTEX:
+        case cmpbe_op::END_PRIMITIVE:
+        case cmpbe_op::ZS_EMIT:
+            return false;
+        default:
+            return true;
+    }
+}
+
 // 0x01d38e30: conditional_select
-// Simplifies ICMP(ne, SELECT(cond, -1, 0), 0) -> cond
+// If-converts small side-effect-free triangle branches (Header -> SideBB -> MergeBB,
+// Header -> MergeBB) into cmpbe_op::SELECT nodes and merges the collapsed blocks.
 int pass_conditional_select(cmpbep_pass_manager_context* pm_ctx) {
-    (void)pm_ctx;
-    // Note: in r55p0, select(fcmp, -1, 0) + icmp ne 0 is preserved into lir2llvm
-    // (see Stage 1 of opselect_full_oracle.txt: %26 = select i1 %25, i32 -1, i32 0; %27 = icmp ne i32 %26, 0)
-    // and folded by MaliTexGatherOptimize / MaliIC during DummyModulePass!
+    if (!pm_ctx || !pm_ctx->shader_ctx) return 0;
+    auto& LIR = pm_ctx->shader_ctx->lir;
+    if (LIR.blocks.size() < 3) return 0;
+
+    bool ChangedAny = false;
+    bool Progress = true;
+    while (Progress) {
+        Progress = false;
+
+        // Build predecessor counts by label_id.
+        std::unordered_map<uint32_t, std::vector<uint32_t>> Preds;
+        std::unordered_map<uint32_t, size_t> LblToIdx;
+        for (size_t i = 0; i < LIR.blocks.size(); ++i) {
+            LblToIdx[LIR.blocks[i].label_id] = i;
+        }
+        for (const auto& BB : LIR.blocks) {
+            if (BB.nodes.empty()) continue;
+            const auto& Term = BB.nodes.back();
+            if (Term.erased) continue;
+            if (Term.op == cmpbe_op::BR && Term.target_bb != 0) {
+                Preds[Term.target_bb].push_back(BB.label_id);
+            } else if (Term.op == cmpbe_op::CONDBR) {
+                if (Term.target_bb != 0) Preds[Term.target_bb].push_back(BB.label_id);
+                if (Term.false_bb != 0 && Term.false_bb != Term.target_bb) {
+                    Preds[Term.false_bb].push_back(BB.label_id);
+                }
+            }
+        }
+
+        for (size_t hi = 0; hi < LIR.blocks.size(); ++hi) {
+            auto& Hdr = LIR.blocks[hi];
+            if (Hdr.nodes.empty()) continue;
+            auto& Term = Hdr.nodes.back();
+            if (Term.erased || Term.op != cmpbe_op::CONDBR || Term.args.empty()) continue;
+
+            uint32_t CondId = Term.args[0];
+            uint32_t TrueLbl = Term.target_bb;
+            uint32_t FalseLbl = Term.false_bb;
+            if (TrueLbl == 0 || FalseLbl == 0 || TrueLbl == FalseLbl) continue;
+
+            auto tryTriangle = [&](uint32_t SideLbl, uint32_t MergeLbl, bool SideIsTrue) -> bool {
+                auto sIt = LblToIdx.find(SideLbl);
+                auto mIt = LblToIdx.find(MergeLbl);
+                if (sIt == LblToIdx.end() || mIt == LblToIdx.end()) return false;
+                size_t si = sIt->second;
+                size_t mi = mIt->second;
+                if (si == hi || mi == hi || si == mi) return false;
+
+                // SideBB must have Header as its sole predecessor and end in BR(MergeLbl).
+                const auto& SidePreds = Preds[SideLbl];
+                if (SidePreds.size() != 1 || SidePreds[0] != Hdr.label_id) return false;
+                auto& SideBB = LIR.blocks[si];
+                if (SideBB.nodes.empty()) return false;
+                const auto& SideTerm = SideBB.nodes.back();
+                if (SideTerm.erased || SideTerm.op != cmpbe_op::BR || SideTerm.target_bb != MergeLbl) {
+                    return false;
+                }
+
+                // MergeBB must have ONLY {Header, SideBB} as predecessors.
+                const auto& MergePreds = Preds[MergeLbl];
+                if (MergePreds.size() != 2) return false;
+                bool hasHdr = (MergePreds[0] == Hdr.label_id || MergePreds[1] == Hdr.label_id);
+                bool hasSide = (MergePreds[0] == SideLbl || MergePreds[1] == SideLbl);
+                if (!hasHdr || !hasSide) return false;
+
+                // Check SideBB is small and safe to speculate.
+                size_t activeNonBr = 0;
+                for (size_t k = 0; k + 1 < SideBB.nodes.size(); ++k) {
+                    const auto& N = SideBB.nodes[k];
+                    if (N.erased) continue;
+                    if (!isSafeToSpeculateForIfConvert(N.op)) return false;
+                    ++activeNonBr;
+                }
+                if (activeNonBr > 8) return false;
+
+                // Perform if-conversion: erase Header's CONDBR, hoist SideBB nodes, convert MergeBB PHIs -> SELECT.
+                auto& MergeBB = LIR.blocks[mi];
+                Hdr.nodes.pop_back();
+                for (size_t k = 0; k + 1 < SideBB.nodes.size(); ++k) {
+                    if (!SideBB.nodes[k].erased) {
+                        Hdr.nodes.push_back(std::move(SideBB.nodes[k]));
+                    }
+                }
+
+                for (auto& MN : MergeBB.nodes) {
+                    if (MN.erased) continue;
+                    if (MN.op == cmpbe_op::PHI) {
+                        uint32_t ValHdr = 0, ValSide = 0;
+                        bool FoundHdr = false, FoundSide = false;
+                        for (const auto& inc : MN.phi_incomings) {
+                            if (inc.first == Hdr.label_id) { ValHdr = inc.second; FoundHdr = true; }
+                            else if (inc.first == SideLbl) { ValSide = inc.second; FoundSide = true; }
+                        }
+                        if (FoundHdr && FoundSide) {
+                            MN.op = cmpbe_op::SELECT;
+                            MN.args = {CondId, SideIsTrue ? ValSide : ValHdr, SideIsTrue ? ValHdr : ValSide};
+                            MN.phi_incomings.clear();
+                        }
+                    }
+                    Hdr.nodes.push_back(std::move(MN));
+                }
+
+                // Rewrite any PHI incoming labels in downstream blocks from MergeLbl -> Hdr.label_id.
+                for (auto& B : LIR.blocks) {
+                    for (auto& N : B.nodes) {
+                        if (N.erased || N.op != cmpbe_op::PHI) continue;
+                        for (auto& inc : N.phi_incomings) {
+                            if (inc.first == MergeLbl || inc.first == SideLbl) {
+                                inc.first = Hdr.label_id;
+                            }
+                        }
+                    }
+                }
+
+                // Erase SideBB and MergeBB (erase higher index first).
+                size_t hiDel = std::max(si, mi);
+                size_t loDel = std::min(si, mi);
+                LIR.blocks.erase(LIR.blocks.begin() + static_cast<ptrdiff_t>(hiDel));
+                LIR.blocks.erase(LIR.blocks.begin() + static_cast<ptrdiff_t>(loDel));
+                return true;
+            };
+
+            if (tryTriangle(TrueLbl, FalseLbl, true) || tryTriangle(FalseLbl, TrueLbl, false)) {
+                ChangedAny = true;
+                Progress = true;
+                break;
+            }
+        }
+    }
+
+    if (ChangedAny) {
+        LIR.recomputeUseCounts();
+    }
     return 0;
 }
 

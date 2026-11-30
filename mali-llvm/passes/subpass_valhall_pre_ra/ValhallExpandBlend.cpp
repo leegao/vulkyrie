@@ -30,7 +30,8 @@ bool ValhallExpandBlend::runOnMachineFunction(MachineFunction& MF) {
             else if (MBB->Instrs[i]->Mnemonic.find("ATEST") == 0) AtestIdx = static_cast<int>(i);
             else if (MBB->Instrs[i]->Mnemonic.find("BLEND") == 0) BlendIdx = static_cast<int>(i);
         }
-        if (DiscardIdx >= 0 && AtestIdx >= 0 && BlendIdx >= 0) {
+        if (DiscardIdx >= 0 && AtestIdx >= 0) {
+            (void)BlendIdx;
             // Move ATEST immediately after DISCARD so sinkNonDiscardAluAfterAtest can
             // place all non-discard-critical post-TEX ALU after DISCARD + ATEST.
             if (AtestIdx > DiscardIdx + 1) {
@@ -112,7 +113,8 @@ bool ValhallConvergence::runOnMachineFunction(MachineFunction& MF) {
         MachineBasicBlock* MBB = MF.Blocks[bbi].get();
         if ((MBB->Predecessors.size() >= 2 || MBB->Successors.size() >= 2) && !MBB->Instrs.empty()) {
             MachineInstr* Term = MBB->Instrs.back().get();
-            if (Term->Mnemonic.find("reconverge") == std::string::npos) {
+            if (Term->Mnemonic.find("reconverge") == std::string::npos &&
+                Term->Mnemonic.find(".end") == std::string::npos) {
                 Term->UpdateModeMod += ".reconverge";
                 Changed = true;
             }

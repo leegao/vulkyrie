@@ -298,6 +298,7 @@ bool materializeR54SsaMirAtISel(MachineFunction& MF) {
         MI->MirOpcode = "TEX_SINGLE_CONV_i128_i64";
         if (MI->Operands.size() > 1) MI->Operands[1] = MachineOperand::CreateReg(CoordSeqReg);
         if (MI->Operands.size() > 2) MI->Operands[2] = MachineOperand::CreateReg(DescSeqReg);
+        if (MI->Operands.size() > 3) MI->Operands.resize(3);
 
         MBB->Instrs.insert(MBB->Instrs.begin() + static_cast<long>(i), std::move(DescSeq));
         MBB->Instrs.insert(MBB->Instrs.begin() + static_cast<long>(i), std::move(DescLo));

@@ -379,6 +379,18 @@ bool ValhallDAGToDAGISel::runOnMachineFunction(MachineFunction& MF) {
                     Mnem = "LSHIFT_OR.i32"; Opc = 0x232;
                 }
                 else if (I->OpcodeName == "xor") {
+                    bool IsBoolNot = (I->getType() && I->getType()->isIntegerTy(1)) &&
+                                     I->getOperand(1) && I->getOperand(1)->IsConstant &&
+                                     (I->getOperand(1)->ConstInt == -1 || I->getOperand(1)->ConstInt == 1);
+                    if (IsBoolNot && !MF.ReferenceR55p0) {
+                        auto NotMI = std::make_unique<MachineInstr>(0x3C0, "ICMP_OR.u32.eq.m1");
+                        NotMI->addOperand(MachineOperand::CreateReg(Dst, true));
+                        NotMI->addOperand(lowerValueOperand(Op0Val, MF, VRegMap));
+                        NotMI->addOperand(MachineOperand::CreateImm(0));
+                        NotMI->addOperand(MachineOperand::CreateImm(0));
+                        MBB->Instrs.push_back(std::move(NotMI));
+                        continue;
+                    }
                     Mnem = "LSHIFT_XOR.i32"; Opc = 0x234;
                 }
                 else if (I->OpcodeName == "shl") {
@@ -530,7 +542,11 @@ bool ValhallDAGToDAGISel::runOnMachineFunction(MachineFunction& MF) {
                                        I->getOperand(1)->getType()->isFloatingPointTy()) ||
                                       (I->getOperand(2) && I->getOperand(2)->getType() &&
                                        I->getOperand(2)->getType()->isFloatingPointTy());
-                    std::string Mnem = IsFloatSel ? "CSEL.f32.ne" : "CSEL.i32.ne";
+                    bool CondIsIsnan = (CmpI && CmpI->OpcodeName == "call" &&
+                                        CmpI->IntrinsicName.find("llvm.bifrost.isnan") == 0);
+                    std::string Mnem = (!MF.ReferenceR55p0 && !CondIsIsnan)
+                                           ? "CSEL.u32.ne"
+                                           : (IsFloatSel ? "CSEL.f32.ne" : "CSEL.i32.ne");
                     if (CmpI && (CmpI->OpcodeName == "fcmp" || CmpI->OpcodeName == "icmp")) {
                         std::string Pred = CmpI->CmpPredicate.empty() ? "gt" : CmpI->CmpPredicate;
                         if (Pred.size() >= 3 && (Pred[0] == 'o' || Pred[0] == 'u' || Pred[0] == 's')) Pred = Pred.substr(1);
@@ -1043,9 +1059,9 @@ bool ValhallDAGToDAGISel::runOnMachineFunction(MachineFunction& MF) {
                         MBB->Instrs.push_back(std::move(MI));
                         return r;
                     };
+                    uint32_t rLogD = emitStep(0x3EC, "FLOGD.f32",       {Src});
                     uint32_t rExp  = emitStep(0x3EA, "FREXPE.f32.log",  {Src});
                     uint32_t rExpF = emitStep(0x3D4, "S32_TO_F32",      {MachineOperand::CreateReg(rExp)});
-                    uint32_t rLogD = emitStep(0x3EC, "FLOGD.f32",       {Src});
                     uint32_t rAddL = emitStep(0x3AC, "FADD_LSCALE.f32", {Src, MachineOperand::CreateReg(rLogD)});
                     uint32_t Dst   = emitStep(0x3A2, "FMA.f32",         {MachineOperand::CreateReg(rAddL), MachineOperand::CreateReg(rLogD), MachineOperand::CreateReg(rExpF)});
                     VRegMap[I] = Dst;
@@ -1626,7 +1642,8 @@ bool ValhallDAGToDAGISel::runOnMachineFunction(MachineFunction& MF) {
                     auto MI = std::make_unique<MachineInstr>(0x688, Mnem);
                     MI->IsMessagePassing = true;
                     MI->addOperand(MachineOperand::CreateReg(Dst, true));
-                    if (Intr.find("llvm.bifrost.texture.v4f32") == 0) {
+                    if (Intr.find("llvm.bifrost.texture.v4f32") == 0 ||
+                        (!MF.UseR54MirMode && Intr.find("llvm.bifrost.texture.conv.v4f32") == 0)) {
                         if (I->getNumOperands() >= 1) MI->addOperand(lowerValueOperand(I->getOperand(0), MF, VRegMap));
                         if (I->getNumOperands() >= 2) MI->addOperand(lowerValueOperand(I->getOperand(1), MF, VRegMap));
                         if (I->getNumOperands() >= 6) MI->addOperand(lowerValueOperand(I->getOperand(5), MF, VRegMap));
@@ -1645,6 +1662,8 @@ bool ValhallDAGToDAGISel::runOnMachineFunction(MachineFunction& MF) {
                                 else if (CmpI->CmpPredicate == "ogt" || CmpI->CmpPredicate == "ugt") DiscMnem = "DISCARD.f32.gt";
                                 else if (CmpI->CmpPredicate == "oeq" || CmpI->CmpPredicate == "ueq") DiscMnem = "DISCARD.f32.eq";
                                 else if (CmpI->CmpPredicate == "one" || CmpI->CmpPredicate == "une") DiscMnem = "DISCARD.f32.ne";
+                            } else if (!MF.ReferenceR55p0 && CmpI->getType() && CmpI->getType()->isIntegerTy(1)) {
+                                DiscMnem = "DISCARD.f32.ne";
                             }
                         }
                     }

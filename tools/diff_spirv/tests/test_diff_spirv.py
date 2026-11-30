@@ -505,5 +505,31 @@ class BisectTests(unittest.TestCase):
                 f"Expected IED=0.0 at {cp.layer}:{cp.pass_name}, got {cp.alignment.ied}",
             )
 
+    def test_v17_d0625ed6_parity(self):
+        """Regression test for v17 d0625ed6e74d LIR if-conversion, 4B v2f32 LSV, MaliIC, and MIR/FinalISA parity."""
+        from pathlib import Path
+        from tools.diff_spirv.runners import discover_compilers
+        from tools.diff_spirv.waterfall import run_waterfall_diff
+
+        repo_root = Path(__file__).resolve().parents[3]
+        shader = repo_root / "shaders" / "sweep-200" / "d0625ed6e74d74160a400770aa47aed83de2e74bd330061db79f386c1a3781f9.spv"
+        paths = discover_compilers(str(repo_root))
+        if not (paths.r54_oracle and paths.mali_llvm and shader.exists()):
+            self.skipTest("r54p3 oracle, mali-valhall-opt, or d0625ed6e74d.spv not present")
+        rep = run_waterfall_diff(paths, str(shader), stage="fragment", stop_on_first=False)
+        exit_cp = [cp for cp in rep.checkpoints if cp.layer == "NEWPM"][-1]
+        self.assertEqual(exit_cp.r54_insts, 73)
+        self.assertEqual(exit_cp.vm_insts, 73)
+        isa_cp = next(cp for cp in rep.checkpoints if cp.pass_name == "FinalISA")
+        self.assertLessEqual(isa_cp.alignment.ied, 13.0)
+        self.assertGreaterEqual(isa_cp.alignment.similarity_pct, 70.0)
+        vm_ops = [inst.op for inst in isa_cp.vm_prog.insts]
+        for op, cnt in [
+            ("LD_PKA", 4), ("LD_VAR_IMM", 2), ("TEX_SINGLE", 2), ("DISCARD", 2),
+            ("ICMP_OR", 1), ("LSHIFT_OR", 1), ("ATEST", 1), ("FLOGD", 1),
+            ("FREXPE", 1), ("FADD_LSCALE", 1), ("CSEL", 8), ("BRANCHZ", 1), ("BLEND", 1),
+        ]:
+            self.assertEqual(vm_ops.count(op), cnt, f"Expected {cnt} {op} in FinalISA, got {vm_ops.count(op)}")
+
 if __name__ == "__main__":
     unittest.main()

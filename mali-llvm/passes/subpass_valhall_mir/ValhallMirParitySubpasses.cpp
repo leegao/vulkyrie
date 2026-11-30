@@ -15,8 +15,9 @@ bool isFpInputModConsumer(const std::string& Mnem) {
 }
 
 bool usesReg(const MachineInstr& MI, uint32_t Reg) {
-    for (size_t k = 1; k < MI.Operands.size(); ++k) {
+    for (size_t k = 0; k < MI.Operands.size(); ++k) {
         if (MI.Operands[k].Kind == MachineOperand::MO_Register &&
+            !MI.Operands[k].IsDef &&
             MI.Operands[k].RegNum == Reg) {
             return true;
         }
@@ -126,9 +127,16 @@ bool hoistIndependentFragmentLdPkaPostRA(MachineFunction& MF) {
             }
         }
         if (FirstVarImm == MBB->Instrs.size()) continue;
+        size_t HoistLimit = MBB->Instrs.size();
+        for (size_t i = FirstVarImm + 1; i < MBB->Instrs.size(); ++i) {
+            if (MBB->Instrs[i] && MBB->Instrs[i]->Mnemonic.find("DISCARD") == 0) {
+                HoistLimit = i;
+                break;
+            }
+        }
         size_t InsertPos = FirstVarImm + 1;
         for (int Pass = 0; Pass < 2; ++Pass) {
-        for (size_t i = InsertPos; i < MBB->Instrs.size(); ++i) {
+        for (size_t i = InsertPos; i < HoistLimit; ++i) {
             MachineInstr* MI = MBB->Instrs[i].get();
             if (!MI || MI->Operands.empty() || MI->Operands[0].Kind != MachineOperand::MO_Register) {
                 continue;
@@ -136,7 +144,7 @@ bool hoistIndependentFragmentLdPkaPostRA(MachineFunction& MF) {
             bool IsPka = (MI->Mnemonic.find("LD_PKA") == 0);
             bool IsVarImm = (MI->Mnemonic.find("LD_VAR_IMM") == 0);
             if (Pass == 0 && !IsPka) continue;
-            if (Pass == 1 && !IsVarImm) continue;
+            if (Pass == 1 && (!IsVarImm || HoistLimit < MBB->Instrs.size())) continue;
             bool Indep = true;
             for (size_t k = 1; k < MI->Operands.size(); ++k) {
                 if (MI->Operands[k].Kind == MachineOperand::MO_Register) {
@@ -390,7 +398,7 @@ bool sinkNonDiscardAluAfterAtest(MachineFunction& MF) {
             if (NewAtest == MBB->Instrs.size() && MBB->Instrs[i]->Mnemonic == "ATEST") NewAtest = i;
             else if (NewAtest < MBB->Instrs.size() && MBB->Instrs[i]->Mnemonic.find("BLEND") == 0) { NewBlend = i; break; }
         }
-        if (NewAtest + 2 < NewBlend) {
+        if (NewBlend < MBB->Instrs.size() && NewAtest + 2 < NewBlend) {
             std::vector<std::unique_ptr<MachineInstr>> AlphaPost;
             std::vector<std::unique_ptr<MachineInstr>> ColorPost;
             for (size_t i = NewAtest + 1; i < NewBlend; ++i) {

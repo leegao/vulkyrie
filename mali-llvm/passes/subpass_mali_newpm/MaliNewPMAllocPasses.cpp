@@ -418,7 +418,7 @@ PreservedAnalyses MaliLoadStoreVectorizer::run(Function& F, FunctionAnalysisMana
         Type* V3F32 = Type::getVectorTy(F32, 3);
         coalesceRun(4, 16, V4F32, "llvm.bifrost.2665.v4f32", "llvm.bifrost.2665.v4f32");
         coalesceRun(3, 4,  V3F32, "llvm.bifrost.2665.v3f32", "llvm.bifrost.ld.uniform.v3f32");
-        coalesceRun(2, 8,  V2F32, "llvm.bifrost.2665.v2f32", "llvm.bifrost.2665.v2f32");
+        coalesceRun(2, 4,  V2F32, "llvm.bifrost.2665.v2f32", "llvm.bifrost.ld.uniform.v2f32");
 
         // Also coalesce adjacent <2 x float> @llvm.bifrost.2665.v4f32 loads at (base, base + 8)
         std::vector<Instruction*> Vec2UniLoads;

@@ -417,7 +417,7 @@ bool ValhallUpdateMode::runOnMachineFunction(MachineFunction& MF) {
     if (MF.UseR54MirMode) return mali::subpass_valhall_mir::runR54UpdateMode(MF);
     for (auto& MBB : MF.Blocks) {
         for (auto& MI : MBB->Instrs) {
-            if (MI->Mnemonic.find("TEX_") == 0 && MI->Mnemonic.find(".reserved") == std::string::npos) MI->UpdateModeMod = ".retrieve";
+            if (MF.ReferenceR55p0 && MI->Mnemonic.find("TEX_") == 0 && MI->Mnemonic.find(".reserved") == std::string::npos) MI->UpdateModeMod = ".retrieve";
         }
     }
     return false;

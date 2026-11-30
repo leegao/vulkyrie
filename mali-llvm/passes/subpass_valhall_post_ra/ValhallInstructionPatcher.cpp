@@ -606,6 +606,7 @@ bool ValhallPostRAOptimizeNode::runOnMachineFunction(MachineFunction& MF) {
             std::unordered_set<uint32_t> ClobberedRegs;
             for (size_t i = 0; i < MBB->Instrs.size(); ++i) {
                 MachineInstr* MI = MBB->Instrs[i].get();
+                if (IsFragStage && MI->Mnemonic.find("DISCARD") == 0) break;
                 if (i > insertPos && MI->Mnemonic.find("LD_PKA") == 0 &&
                     (IsFragStage || MI->Mnemonic.find("LD_PKA.i128") != 0) &&
                     !MI->Operands.empty() &&
