@@ -25,6 +25,7 @@ bool runR54ComputePreTexCombine(MachineFunction& MF);
 /// Folds half-register `COPY %dst, %src.halfreg_0` into consuming instructions
 /// and erases the dead copy in `ValhallMachineOptimizeNode`.
 bool runR54ComputeMachineOpt(MachineFunction& MF);
+bool runR54ComputeAllocateFAU(MachineFunction& MF);
 
 /// Folds `U16_TO_U32_XH` feeding `IMUL_u32` into `IMUL_XHX_u32` in
 /// `ValhallGlobalInputModifiers` (`ValhallPropagateInputModifiers`).

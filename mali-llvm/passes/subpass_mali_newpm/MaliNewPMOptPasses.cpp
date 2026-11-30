@@ -255,6 +255,8 @@ PreservedAnalyses MaliIC::run(Function& F, FunctionAnalysisManager& FAM) {
                             ShufErase.push_back(I0);
                             ShufErase.push_back(I1);
                             ComputeIcChanged = true;
+                            si += 2;
+                            continue;
                         }
                     }
                 }
@@ -301,10 +303,129 @@ PreservedAnalyses MaliIC::run(Function& F, FunctionAnalysisManager& FAM) {
                         ShufErase.push_back(SA);
                         ShufErase.push_back(SB);
                         ComputeIcChanged = true;
+                        si += 6;
+                        continue;
                     }
                 }
             }
             for (Instruction* Dead : ShufErase) eraseInstSafe(BB.get(), Dead);
+
+            // Wave 5 MaliIC: narrow load i32 + and i32 15 feeding subgroup.shuffle.xor.i32 -> load i16 + and i16 15 + zext i16 to i32
+            if (!F.ReferenceR55p0 && F.StageKind == "compute") {
+                LLVMContext& Ctx = F.getParent()->getContext();
+                Type* I16 = Type::getInt16Ty(Ctx);
+                Type* I32 = Type::getInt32Ty(Ctx);
+                Type* P1I16 = Type::getPointerTy(I16, 1);
+                for (size_t i = 0; i < BB->InstList.size(); ++i) {
+                    Instruction* Shuf = BB->InstList[i].get();
+                    if (Shuf->OpcodeName == "call" && Shuf->IntrinsicName == "llvm.bifrost.subgroup.shuffle.xor.i32" &&
+                        Shuf->Operands.size() == 2) {
+                        auto* AndI = dynamic_cast<Instruction*>(Shuf->Operands[1]);
+                        if (AndI && AndI->OpcodeName == "and" && AndI->Operands.size() == 2 &&
+                            AndI->getType() == I32 && AndI->Operands[1] && AndI->Operands[1]->IsConstant &&
+                            AndI->Operands[1]->ConstInt == 15) {
+                            auto* LdI = dynamic_cast<Instruction*>(AndI->Operands[0]);
+                            if (LdI && LdI->OpcodeName == "load" && LdI->getType() == I32 &&
+                                LdI->Operands.size() >= 1 && LdI->users().size() == 1) {
+                                auto* BcI = dynamic_cast<Instruction*>(LdI->Operands[0]);
+                                if (BcI && BcI->OpcodeName == "bitcast") {
+                                    BcI->setType(P1I16);
+                                    LdI->setType(I16);
+                                    AndI->setType(I16);
+                                    AndI->setOperand(1, F.getOrCreateConstInt(15, I16));
+                                    auto Zx = std::make_unique<Instruction>("zext", AndI->getName().str() + ".zext", I32);
+                                    Zx->addOperand(AndI);
+                                    Instruction* ZxP = Zx.get();
+                                    Shuf->setOperand(1, ZxP);
+                                    BB->InstList.insert(BB->InstList.begin() + static_cast<ptrdiff_t>(i), std::move(Zx));
+                                    ++i;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            // Wave 3 MaliIC canonicalizations (identity bitcast, mul 1 / add 0, broadcast-add hoist)
+            if (!F.ReferenceR55p0 && F.StageKind == "compute") {
+                std::vector<Instruction*> W3Dead;
+                for (size_t i = 0; i < BB->InstList.size(); ++i) {
+                    Instruction* I = BB->InstList[i].get();
+                    if (I->OpcodeName == "bitcast" && I->Operands.size() == 1) {
+                        if (I->users().empty()) {
+                            W3Dead.push_back(I);
+                            continue;
+                        }
+                        if (auto* Inner = dynamic_cast<Instruction*>(I->Operands[0])) {
+                            if (Inner->OpcodeName == "bitcast" && Inner->Operands.size() == 1 &&
+                                Inner->Operands[0] && Inner->Operands[0]->getType() == I->getType()) {
+                                I->doRAUW(Inner->Operands[0]);
+                                W3Dead.push_back(I);
+                                if (Inner->users().empty()) W3Dead.push_back(Inner);
+                                continue;
+                            }
+                        }
+                    }
+                    if (I->OpcodeName == "mul" && I->Operands.size() == 2) {
+                        if (I->Operands[0] && I->Operands[0]->IsConstant && I->Operands[0]->ConstInt == 1) {
+                            I->doRAUW(I->Operands[1]);
+                            W3Dead.push_back(I);
+                            continue;
+                        }
+                        if (I->Operands[1] && I->Operands[1]->IsConstant && I->Operands[1]->ConstInt == 1) {
+                            I->doRAUW(I->Operands[0]);
+                            W3Dead.push_back(I);
+                            continue;
+                        }
+                    }
+                    if (I->OpcodeName == "add" && I->Operands.size() == 2) {
+                        if (I->Operands[0] && I->Operands[0]->IsConstant && I->Operands[0]->ConstInt == 0) {
+                            I->doRAUW(I->Operands[1]);
+                            W3Dead.push_back(I);
+                            continue;
+                        }
+                        if (I->Operands[1] && I->Operands[1]->IsConstant && I->Operands[1]->ConstInt == 0) {
+                            I->doRAUW(I->Operands[0]);
+                            W3Dead.push_back(I);
+                            continue;
+                        }
+                        if (I->Operands[0] && I->Operands[0]->IsConstant &&
+                            I->Operands[1] && !I->Operands[1]->IsConstant &&
+                            I->users().size() == 1) {
+                            auto* U = dynamic_cast<Instruction*>(*I->users().begin());
+                            if (U && U->OpcodeName == "call" &&
+                                U->IntrinsicName == "llvm.bifrost.subgroup.broadcast.any.i32") {
+                                std::swap(I->Operands[0], I->Operands[1]);
+                            }
+                        }
+                    }
+                }
+                for (Instruction* D : W3Dead) eraseInstSafe(BB.get(), D);
+                // Hoist add(x, C) out of subgroup.broadcast.any(add(x, C)) -> add(subgroup.broadcast.any(x), C)
+                for (size_t i = 0; i < BB->InstList.size(); ++i) {
+                    Instruction* I = BB->InstList[i].get();
+                    if (I->OpcodeName == "call" && I->IntrinsicName == "llvm.bifrost.subgroup.broadcast.any.i32" &&
+                        I->Operands.size() == 1) {
+                        if (auto* AddI = dynamic_cast<Instruction*>(I->Operands[0])) {
+                            if (AddI->OpcodeName == "add" && AddI->Operands.size() == 2 &&
+                                AddI->Operands[1] && AddI->Operands[1]->IsConstant &&
+                                AddI->users().size() == 1) {
+                                Value* BaseX = AddI->Operands[0];
+                                Value* ConstC = AddI->Operands[1];
+                                I->setOperand(0, BaseX);
+                                auto NewAdd = std::make_unique<Instruction>("add", I->getName().str() + ".add", I->getType());
+                                NewAdd->addOperand(I);
+                                NewAdd->addOperand(ConstC);
+                                Instruction* NewAddP = NewAdd.get();
+                                I->doRAUW(NewAddP);
+                                NewAddP->setOperand(0, I);
+                                BB->InstList.insert(BB->InstList.begin() + static_cast<ptrdiff_t>(i + 1), std::move(NewAdd));
+                                eraseInstSafe(BB.get(), AddI);
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
 
             // Wave 2 MaliIC canonicalizations (dynamic SSBO array offset, rodata narrowing, workgroup GEP)
             if (!F.ReferenceR55p0 && F.StageKind == "compute") {
@@ -504,6 +625,8 @@ PreservedAnalyses MaliIC::run(Function& F, FunctionAnalysisManager& FAM) {
                         if (LInst->use_empty()) FshlErase.push_back(LInst);
                         if (RInst->use_empty()) FshlErase.push_back(RInst);
                         ComputeIcChanged = true;
+                        ++si;
+                        continue;
                     }
                 }
             }
@@ -1434,6 +1557,59 @@ PreservedAnalyses MaliIC::run(Function& F, FunctionAnalysisManager& FAM) {
         }
     }
 
+    // Wave 4 MaliIC: sink invariant SSBO load chains from entry into a single successor block if only used there
+    if (!F.ReferenceR55p0 && F.StageKind == "compute" && F.Blocks.size() >= 3) {
+        BasicBlock* EntryBB = F.Blocks[0].get();
+        std::vector<Instruction*> LoadsToSink;
+        for (auto& Inst : EntryBB->InstList) {
+            if (Inst->OpcodeName == "load" && Inst->users().size() == 1) {
+                Instruction* OnlyUser = Inst->users()[0];
+                if (OnlyUser && OnlyUser->Parent && OnlyUser->Parent != EntryBB &&
+                    OnlyUser->OpcodeName != "phi") {
+                    LoadsToSink.push_back(Inst.get());
+                }
+            }
+        }
+        for (Instruction* Ld : LoadsToSink) {
+            BasicBlock* DestBB = Ld->users()[0]->Parent;
+            std::vector<Instruction*> Chain;
+            Chain.push_back(Ld);
+            Instruction* Bc = (!Ld->Operands.empty()) ? dynamic_cast<Instruction*>(Ld->Operands[0]) : nullptr;
+            if (Bc && Bc->Parent == EntryBB && Bc->OpcodeName == "bitcast" && Bc->users().size() == 1) {
+                Chain.push_back(Bc);
+                Instruction* Gep = (!Bc->Operands.empty()) ? dynamic_cast<Instruction*>(Bc->Operands[0]) : nullptr;
+                if (Gep && Gep->Parent == EntryBB && Gep->OpcodeName == "getelementptr" && Gep->users().size() == 1) {
+                    Chain.push_back(Gep);
+                    Instruction* Zx = (Gep->Operands.size() >= 2) ? dynamic_cast<Instruction*>(Gep->Operands[1]) : nullptr;
+                    if (Zx && Zx->Parent == EntryBB && Zx->OpcodeName == "zext" && Zx->users().size() == 1) {
+                        Chain.push_back(Zx);
+                        Instruction* Add = (!Zx->Operands.empty()) ? dynamic_cast<Instruction*>(Zx->Operands[0]) : nullptr;
+                        if (Add && Add->Parent == EntryBB && Add->OpcodeName == "add" && Add->users().size() == 1) {
+                            Chain.push_back(Add);
+                            Instruction* Shl = (!Add->Operands.empty()) ? dynamic_cast<Instruction*>(Add->Operands[0]) : nullptr;
+                            if (Shl && Shl->Parent == EntryBB && Shl->OpcodeName == "shl" && Shl->users().size() == 1) {
+                                Chain.push_back(Shl);
+                            }
+                        }
+                    }
+                }
+            }
+            size_t InsPos = 0;
+            for (auto it = Chain.rbegin(); it != Chain.rend(); ++it) {
+                Instruction* Mv = *it;
+                for (size_t k = 0; k < EntryBB->InstList.size(); ++k) {
+                    if (EntryBB->InstList[k].get() == Mv) {
+                        auto Ptr = std::move(EntryBB->InstList[k]);
+                        EntryBB->InstList.erase(EntryBB->InstList.begin() + static_cast<ptrdiff_t>(k));
+                        Ptr->Parent = DestBB;
+                        DestBB->InstList.insert(DestBB->InstList.begin() + static_cast<ptrdiff_t>(InsPos++), std::move(Ptr));
+                        Changed = true;
+                        break;
+                    }
+                }
+            }
+        }
+    }
     return Changed ? PreservedAnalyses::none() : PreservedAnalyses::all();
 }
 
@@ -1585,6 +1761,25 @@ PreservedAnalyses MaliOptimizeNode::run(Function& F, FunctionAnalysisManager&) {
                     }
                 }
             }
+            if (!F.ReferenceR55p0 && F.StageKind == "compute") {
+                if (I->OpcodeName == "bitcast" && I->getNumOperands() == 1) {
+                    if (auto* Inner = dynamic_cast<Instruction*>(I->getOperand(0))) {
+                        if (Inner->OpcodeName == "bitcast" && Inner->getNumOperands() == 1 &&
+                            Inner->getOperand(0) && Inner->getOperand(0)->getType() == I->getType()) {
+                            I->doRAUW(Inner->getOperand(0));
+                            Changed = true;
+                        }
+                    }
+                } else if (I->OpcodeName == "mul" && I->getNumOperands() == 2 &&
+                           I->getOperand(0) && I->getOperand(0)->IsConstant && I->getOperand(0)->ConstInt == 1) {
+                    I->doRAUW(I->getOperand(1));
+                    Changed = true;
+                } else if (I->OpcodeName == "add" && I->getNumOperands() == 2 &&
+                           I->getOperand(0) && I->getOperand(0)->IsConstant && I->getOperand(0)->ConstInt == 0) {
+                    I->doRAUW(I->getOperand(1));
+                    Changed = true;
+                }
+            }
             if (I->OpcodeName == "fptrunc" && I->getNumOperands() == 1) {
                 if (auto* Src = dynamic_cast<Instruction*>(I->getOperand(0))) {
                     if (Src->OpcodeName == "fpext" && Src->getNumOperands() == 1 &&
@@ -1593,6 +1788,18 @@ PreservedAnalyses MaliOptimizeNode::run(Function& F, FunctionAnalysisManager&) {
                     }
                 }
             }
+        }
+    }
+    if (Changed && !F.ReferenceR55p0 && F.StageKind == "compute") {
+        for (auto& BB : F.Blocks) {
+            std::vector<Instruction*> DeadList;
+            for (auto& Inst : BB->InstList) {
+                if ((Inst->OpcodeName == "bitcast" || Inst->OpcodeName == "mul" || Inst->OpcodeName == "add") &&
+                    Inst->users().empty()) {
+                    DeadList.push_back(Inst.get());
+                }
+            }
+            for (Instruction* Dead : DeadList) BB->eraseInstruction(Dead);
         }
     }
     return Changed ? PreservedAnalyses::none() : PreservedAnalyses::all();

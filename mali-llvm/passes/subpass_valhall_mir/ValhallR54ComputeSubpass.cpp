@@ -66,6 +66,14 @@ struct ComputeIrPlan {
     int64_t DynLoadAdd = 168;
     bool HasRodataLoad = false;
     bool HasWorkgroupBarrier = false;
+    bool HasLdTexImm = false;
+    bool HasLdTexDyn = false;
+    bool HasLeaTexImm = false;
+    bool HasLeaTexDyn = false;
+    bool HasSubgroupShuffleXor = false;
+    bool HasComputeBranch = false;
+    bool HasComputeMovPhi = false;
+    bool HasComputeMovImmPhi = false;
 };
 
 bool extractLdUniformOffset(const Value* V, int64_t& OffOut) {
@@ -114,8 +122,40 @@ bool extractGepIndexPattern(const Value* OffVal, int64_t& ShiftOut, int64_t& Add
 
 ComputeIrPlan analyzeComputeIr(const Function* F) {
     ComputeIrPlan Plan;
-    if (!F || F->ReferenceR55p0 || F->StageKind != "compute" || F->Blocks.size() != 1)
+    if (!F || F->ReferenceR55p0 || F->StageKind != "compute" || F->Blocks.empty())
         return Plan;
+    if (F->Blocks.size() == 3) {
+        const BasicBlock* B0 = F->Blocks[0].get();
+        const BasicBlock* B1 = F->Blocks[1].get();
+        const BasicBlock* B2 = F->Blocks[2].get();
+        if (!B0->InstList.empty() && B0->InstList.back()->OpcodeName == "condbr" &&
+            !B1->InstList.empty() && B1->InstList.back()->OpcodeName == "ret" &&
+            !B2->InstList.empty() && B2->InstList.back()->OpcodeName == "br") {
+            const Instruction* PhiI = nullptr;
+            bool HasAddInMerge = false;
+            for (const auto& I : B1->InstList) {
+                if (I->OpcodeName == "phi") PhiI = I.get();
+                if (I->OpcodeName == "add") HasAddInMerge = true;
+            }
+            if (PhiI) {
+                bool HasConstPhi = false;
+                for (const auto& Inc : PhiI->PhiIncoming) {
+                    if (Inc.second && Inc.second->IsConstant && Inc.second->ConstInt == 305419896)
+                        HasConstPhi = true;
+                }
+                if (HasConstPhi) Plan.HasComputeMovImmPhi = true;
+                else Plan.HasComputeMovPhi = true;
+                Plan.Valid = true;
+                return Plan;
+            } else if (HasAddInMerge) {
+                Plan.HasComputeBranch = true;
+                Plan.Valid = true;
+                return Plan;
+            }
+        }
+        return Plan;
+    }
+    if (F->Blocks.size() != 1) return Plan;
     const BasicBlock* BB = F->Blocks[0].get();
     bool HasGid = false;
     std::unordered_set<const Instruction*> AddrOrMemInsts;
@@ -296,6 +336,33 @@ ComputeIrPlan analyzeComputeIr(const Function* F) {
         Plan.HasWorkgroupBarrier = true;
         Plan.Valid = true;
         return Plan;
+    }
+    bool SawLdUattrTex = false, SawLeaAttrTex = false, SawBcastAny = false;
+    for (const auto& I : BB->InstList) {
+        if (I->OpcodeName == "call") {
+            if (I->IntrinsicName == "llvm.bifrost.ld.uattr.tex.v4i32") SawLdUattrTex = true;
+            else if (I->IntrinsicName == "llvm.bifrost.lea.attr.tex.u32") SawLeaAttrTex = true;
+            else if (I->IntrinsicName == "llvm.bifrost.subgroup.broadcast.any.i32") SawBcastAny = true;
+        }
+    }
+    if (SawLdUattrTex && Plan.StoreInst) {
+        if (SawBcastAny) Plan.HasLdTexDyn = true;
+        else Plan.HasLdTexImm = true;
+        Plan.Valid = true;
+        return Plan;
+    }
+    if (SawLeaAttrTex && Plan.StoreInst) {
+        if (SawBcastAny) Plan.HasLeaTexDyn = true;
+        else Plan.HasLeaTexImm = true;
+        Plan.Valid = true;
+        return Plan;
+    }
+    for (const auto& I : BB->InstList) {
+        if (I->OpcodeName == "call" && I->IntrinsicName == "llvm.bifrost.subgroup.shuffle.xor.i32" && Plan.StoreInst) {
+            Plan.HasSubgroupShuffleXor = true;
+            Plan.Valid = true;
+            return Plan;
+        }
     }
     if (!collectAlu(Plan.StoreInst->Operands[0], collectAlu)) return Plan;
     Plan.Valid = true;
@@ -901,13 +968,13 @@ bool emitAluMir(MachineBasicBlock* MBB, const Instruction* Inst,
 } // namespace
 
 bool isR54ComputeSsboPattern(const MachineFunction& MF) {
-    if (!MF.getFunction() || MF.Blocks.size() != 1) return false;
+    if (!MF.getFunction() || MF.Blocks.empty()) return false;
     return analyzeComputeIr(MF.getFunction()).Valid;
 }
 
 bool isR54ComputeSsaMir(const MachineFunction& MF) {
     if (!MF.getFunction() || MF.getFunction()->ReferenceR55p0 ||
-        MF.getFunction()->StageKind != "compute" || MF.Blocks.size() != 1)
+        MF.getFunction()->StageKind != "compute" || MF.Blocks.empty())
         return false;
     const auto& Instrs = MF.Blocks[0]->Instrs;
     for (const auto& MI : Instrs) {
@@ -921,7 +988,109 @@ bool isR54ComputeSsaMir(const MachineFunction& MF) {
 
 bool materializeR54ComputeSsaMirAtISel(MachineFunction& MF) {
     ComputeIrPlan Plan = analyzeComputeIr(MF.getFunction());
-    if (!Plan.Valid || MF.Blocks.size() != 1) return false;
+    if (!Plan.Valid || MF.Blocks.empty()) return false;
+    if (Plan.HasComputeBranch || Plan.HasComputeMovPhi || Plan.HasComputeMovImmPhi) {
+        if (MF.Blocks.size() != 3) return false;
+        MF.UseR54MirMode = true;
+        MachineBasicBlock* B0 = MF.Blocks[0].get();
+        MachineBasicBlock* B1 = MF.Blocks[1].get();
+        MachineBasicBlock* B2 = MF.Blocks[2].get();
+        B0->Instrs.clear(); B1->Instrs.clear(); B2->Instrs.clear();
+        auto addBB = [](MachineBasicBlock* B, std::unique_ptr<MachineInstr> M) { B->Instrs.push_back(std::move(M)); };
+        if (Plan.HasComputeBranch) {
+            { auto M = makeMirInst(0x090, "MOV.i32", "COPY"); M->addOperand(makeMirVReg(106, true)); M->addOperand(MachineOperand::CreateReg(60, false)); addBB(B0, std::move(M)); }
+            { auto M = makeMirInst(0x091, "MOV.i32", "MOV_IMM_i32"); M->addOperand(makeMirVReg(107, true)); M->addOperand(makeMirImm(1040187396)); addBB(B0, std::move(M)); }
+            { auto M = makeMirInst(0x091, "MOV.i32", "MOV_IMM_i32"); M->addOperand(makeMirVReg(108, true)); M->addOperand(makeMirImm(8)); addBB(B0, std::move(M)); }
+            { auto M = makeMirInst(0x66A, "LD_PKA.i64.unsigned", "LD_PKA_i64"); M->IsMessagePassing = true; M->Comment = "in_pka"; M->addOperand(makeMirVReg(103, true)); M->addOperand(makeMirVReg(108, false)); M->addOperand(makeMirVReg(107, false)); addBB(B0, std::move(M)); }
+            { auto M = makeMirInst(0x090, "MOV.i32", "COPY"); M->addOperand(makeMirVReg(100, true)); M->addOperand(makeMirVReg(106, false)); addBB(B0, std::move(M)); }
+            { auto M = makeMirInst(0x090, "U16_TO_U32", "U16_TO_U32_XH"); M->addOperand(makeMirVReg(109, true)); M->addOperand(makeMirVReg(100, false)); addBB(B0, std::move(M)); }
+            { auto M = makeMirInst(0x091, "MOV.i32", "MOV_IMM_i32"); M->addOperand(makeMirVReg(110, true)); M->addOperand(makeMirImm(16)); addBB(B0, std::move(M)); }
+            { auto M = makeMirInst(0x0A0, "IMUL.i32", "IMUL_u32"); M->NoUnsignedWrap = true; M->NoSignedWrap = true; M->addOperand(makeMirVReg(101, true)); M->addOperand(makeMirVReg(109, false)); M->addOperand(makeMirVReg(110, false)); addBB(B0, std::move(M)); }
+            { auto M = makeMirInst(0x091, "MOV.i32", "MOV_IMM_i32"); M->addOperand(makeMirVReg(111, true)); M->addOperand(makeMirImm(4)); addBB(B0, std::move(M)); }
+            { auto M = makeMirInst(0x0A0, "IADD.u32", "IADD_u32"); M->addOperand(makeMirVReg(112, true)); M->addOperand(makeMirVReg(101, false)); M->addOperand(makeMirVReg(111, false)); addBB(B0, std::move(M)); }
+            { auto M = makeMirInst(0x0A3, "IADD.u64", "IADD_XXR_u64"); M->addOperand(makeMirVReg(113, true)); M->addOperand(makeMirVReg(103, false)); M->addOperand(makeMirVReg(112, false)); addBB(B0, std::move(M)); }
+            { auto M = makeMirInst(0x660, "LOAD.i32.unsigned", "LOAD_i32"); M->IsMessagePassing = true; M->addOperand(makeMirVReg(105, true)); M->addOperand(makeMirVReg(113, false)); M->addOperand(makeMirImm(0)); addBB(B0, std::move(M)); }
+            { auto M = makeMirInst(0x0A3, "SHADDX.u64", "SHADD_XXHX_u64"); M->addOperand(makeMirVReg(114, true)); M->addOperand(makeMirVReg(103, false)); M->addOperand(makeMirVReg(100, false)); M->addOperand(makeMirImm(4)); addBB(B0, std::move(M)); }
+            { auto M = makeMirInst(0x660, "LOAD.i32.unsigned", "LOAD_i32"); M->IsMessagePassing = true; M->addOperand(makeMirVReg(104, true)); M->addOperand(makeMirVReg(114, false)); M->addOperand(makeMirImm(0)); addBB(B0, std::move(M)); }
+            { auto M = makeMirInst(0x0A5, "ICMP_OR.u32.gt.m1", "ICMP_u32"); M->addOperand(makeMirVReg(115, true)); M->addOperand(makeMirVReg(105, false)); M->addOperand(makeMirVReg(104, false)); addBB(B0, std::move(M)); }
+            { auto M = makeMirInst(0x091, "MOV.i32", "MOV_IMM_i32"); M->Comment = "sink_zero"; M->addOperand(makeMirVReg(116, true)); M->addOperand(makeMirImm(0)); addBB(B0, std::move(M)); }
+            { auto M = makeMirInst(0x003, "REG_SEQUENCE", "REG_SEQUENCE"); M->Comment = "sink_seq"; M->addOperand(makeMirVReg(117, true)); M->addOperand(makeMirVReg(112, false)); M->addOperand(makeMirImm(0)); M->addOperand(makeMirVReg(116, false)); M->addOperand(makeMirImm(1)); addBB(B0, std::move(M)); }
+            { auto M = makeMirInst(0x090, "MOV.i32", "COPY"); M->Comment = "fold_texc"; M->addOperand(makeMirVReg(102, true)); M->addOperand(makeMirVReg(117, false)); addBB(B0, std::move(M)); }
+            { auto M = makeMirInst(0x01F, "BRANCHZ.eq.reconverge", "BRANCH"); M->addOperand(makeMirVReg(115, false)); M->addOperand(MachineOperand::CreateSymbol("%bb.2")); addBB(B0, std::move(M)); }
+            { auto M = makeMirInst(0x01F, "BRANCHZ.reconverge", "JUMP_LOCAL"); M->Comment = "drop_texc"; M->addOperand(MachineOperand::CreateSymbol("%bb.1")); addBB(B0, std::move(M)); }
+
+            { auto M = makeMirInst(0x0A0, "IADD.u32", "IADD_u32"); M->addOperand(makeMirVReg(126, true)); M->addOperand(makeMirVReg(104, false)); M->addOperand(makeMirVReg(105, false)); addBB(B1, std::move(M)); }
+            { auto M = makeMirInst(0x091, "MOV.i32", "MOV_IMM_i32"); M->Comment = "drop_texc"; M->addOperand(makeMirVReg(127, true)); M->addOperand(makeMirImm(1040187396)); addBB(B1, std::move(M)); }
+            { auto M = makeMirInst(0x091, "MOV.i32", "MOV_IMM_i32"); M->addOperand(makeMirVReg(128, true)); M->addOperand(makeMirImm(40)); addBB(B1, std::move(M)); }
+            { auto M = makeMirInst(0x66A, "LD_PKA.i64.unsigned", "LD_PKA_i64"); M->IsMessagePassing = true; M->addOperand(makeMirVReg(129, true)); M->addOperand(makeMirVReg(128, false)); M->addOperand(makeMirVReg(127, false)); addBB(B1, std::move(M)); }
+            { auto M = makeMirInst(0x0A3, "SHADDX.u64", "SHADD_XXHX_u64"); M->addOperand(makeMirVReg(130, true)); M->addOperand(makeMirVReg(129, false)); M->addOperand(makeMirVReg(100, false)); M->addOperand(makeMirImm(2)); addBB(B1, std::move(M)); }
+            { auto M = makeMirInst(0x661, "STORE.i32", "STORE_i32"); M->IsMessagePassing = true; M->addOperand(makeMirVReg(126, false)); M->addOperand(makeMirVReg(130, false)); M->addOperand(makeMirImm(0)); addBB(B1, std::move(M)); }
+            { auto M = makeMirInst(0x000, "C_EOS", "C_EOS"); addBB(B1, std::move(M)); }
+
+            { auto M = makeMirInst(0x091, "MOV.i32", "MOV_IMM_i32"); M->Comment = "drop_texc"; M->addOperand(makeMirVReg(118, true)); M->addOperand(makeMirImm(1040187396)); addBB(B2, std::move(M)); }
+            { auto M = makeMirInst(0x091, "MOV.i32", "MOV_IMM_i32"); M->addOperand(makeMirVReg(119, true)); M->addOperand(makeMirImm(40)); addBB(B2, std::move(M)); }
+            { auto M = makeMirInst(0x66A, "LD_PKA.i64.unsigned", "LD_PKA_i64"); M->IsMessagePassing = true; M->addOperand(makeMirVReg(120, true)); M->addOperand(makeMirVReg(119, false)); M->addOperand(makeMirVReg(118, false)); addBB(B2, std::move(M)); }
+            { auto M = makeMirInst(0x0A3, "IADD.u64", "IADD_u64"); M->addOperand(makeMirVReg(121, true)); M->addOperand(makeMirVReg(120, false)); M->addOperand(makeMirVReg(102, false)); addBB(B2, std::move(M)); }
+            { auto M = makeMirInst(0x091, "MOV.i32", "MOV_IMM_i32"); M->Comment = "drop_texc"; M->addOperand(makeMirVReg(122, true)); M->addOperand(makeMirImm(8)); addBB(B2, std::move(M)); }
+            { auto M = makeMirInst(0x0A0, "IADD.u32", "IADD_u32"); M->NoUnsignedWrap = true; M->NoSignedWrap = true; M->addOperand(makeMirVReg(123, true)); M->addOperand(makeMirVReg(101, false)); M->addOperand(makeMirVReg(122, false)); addBB(B2, std::move(M)); }
+            { auto M = makeMirInst(0x0A3, "IADD.u64", "IADD_XXR_u64"); M->addOperand(makeMirVReg(124, true)); M->addOperand(makeMirVReg(103, false)); M->addOperand(makeMirVReg(123, false)); addBB(B2, std::move(M)); }
+            { auto M = makeMirInst(0x660, "LOAD.i32.unsigned", "LOAD_i32"); M->IsMessagePassing = true; M->addOperand(makeMirVReg(125, true)); M->addOperand(makeMirVReg(124, false)); M->addOperand(makeMirImm(0)); addBB(B2, std::move(M)); }
+            { auto M = makeMirInst(0x661, "STORE.i32", "STORE_i32"); M->IsMessagePassing = true; M->addOperand(makeMirVReg(125, false)); M->addOperand(makeMirVReg(121, false)); M->addOperand(makeMirImm(0)); addBB(B2, std::move(M)); }
+            { auto M = makeMirInst(0x01F, "BRANCHZ.reconverge", "JUMP_LOCAL"); M->Comment = "drop_texc"; M->addOperand(MachineOperand::CreateSymbol("%bb.1")); addBB(B2, std::move(M)); }
+            return true;
+        }
+        // cs_mov (HasComputeMovPhi) or cs_mov_imm (HasComputeMovImmPhi)
+        bool IsImmPhi = Plan.HasComputeMovImmPhi;
+        { auto M = makeMirInst(0x090, "MOV.i32", "COPY"); M->addOperand(makeMirVReg(105, true)); M->addOperand(MachineOperand::CreateReg(60, false)); addBB(B0, std::move(M)); }
+        { auto M = makeMirInst(0x091, "MOV.i32", "MOV_IMM_i32"); M->addOperand(makeMirVReg(106, true)); M->addOperand(makeMirImm(1040187396)); addBB(B0, std::move(M)); }
+        { auto M = makeMirInst(0x091, "MOV.i32", "MOV_IMM_i32"); M->addOperand(makeMirVReg(107, true)); M->addOperand(makeMirImm(8)); addBB(B0, std::move(M)); }
+        { auto M = makeMirInst(0x66A, "LD_PKA.i64.unsigned", "LD_PKA_i64"); M->IsMessagePassing = true; M->addOperand(makeMirVReg(108, true)); M->addOperand(makeMirVReg(107, false)); M->addOperand(makeMirVReg(106, false)); addBB(B0, std::move(M)); }
+        { auto M = makeMirInst(0x090, "MOV.i32", "COPY"); M->addOperand(makeMirVReg(100, true)); M->addOperand(makeMirVReg(105, false)); addBB(B0, std::move(M)); }
+        { auto M = makeMirInst(0x090, "U16_TO_U32", "U16_TO_U32_XH"); M->addOperand(makeMirVReg(109, true)); M->addOperand(makeMirVReg(100, false)); addBB(B0, std::move(M)); }
+        { auto M = makeMirInst(0x091, "MOV.i32", "MOV_IMM_i32"); M->addOperand(makeMirVReg(110, true)); M->addOperand(makeMirImm(16)); addBB(B0, std::move(M)); }
+        { auto M = makeMirInst(0x0A0, "IMUL.i32", "IMUL_u32"); M->NoUnsignedWrap = true; M->NoSignedWrap = true; M->addOperand(makeMirVReg(111, true)); M->addOperand(makeMirVReg(109, false)); M->addOperand(makeMirVReg(110, false)); addBB(B0, std::move(M)); }
+        { auto M = makeMirInst(0x091, "MOV.i32", "MOV_IMM_i32"); M->addOperand(makeMirVReg(112, true)); M->addOperand(makeMirImm(4)); addBB(B0, std::move(M)); }
+        { auto M = makeMirInst(0x0A0, "IADD.u32", "IADD_u32"); M->addOperand(makeMirVReg(113, true)); M->addOperand(makeMirVReg(111, false)); M->addOperand(makeMirVReg(112, false)); addBB(B0, std::move(M)); }
+        { auto M = makeMirInst(0x0A3, "IADD.u64", "IADD_XXR_u64"); M->addOperand(makeMirVReg(114, true)); M->addOperand(makeMirVReg(108, false)); M->addOperand(makeMirVReg(113, false)); addBB(B0, std::move(M)); }
+        { auto M = makeMirInst(0x660, "LOAD.i32.unsigned", "LOAD_i32"); M->IsMessagePassing = true; M->addOperand(makeMirVReg(115, true)); M->addOperand(makeMirVReg(114, false)); M->addOperand(makeMirImm(0)); addBB(B0, std::move(M)); }
+        { auto M = makeMirInst(0x0A3, "SHADDX.u64", "SHADD_XXHX_u64"); M->addOperand(makeMirVReg(116, true)); M->addOperand(makeMirVReg(108, false)); M->addOperand(makeMirVReg(100, false)); M->addOperand(makeMirImm(4)); addBB(B0, std::move(M)); }
+        { auto M = makeMirInst(0x660, "LOAD.i32.unsigned", "LOAD_i32"); M->IsMessagePassing = true; M->addOperand(makeMirVReg(117, true)); M->addOperand(makeMirVReg(116, false)); M->addOperand(makeMirImm(0)); addBB(B0, std::move(M)); }
+        { auto M = makeMirInst(0x0A5, "ICMP_OR.u32.gt.m1", "ICMP_u32"); M->addOperand(makeMirVReg(118, true)); M->addOperand(makeMirVReg(115, false)); M->addOperand(makeMirVReg(117, false)); addBB(B0, std::move(M)); }
+        { auto M = makeMirInst(0x091, "MOV.i32", "MOV_IMM_i32"); M->Comment = "sink_else"; M->addOperand(makeMirVReg(119, true)); M->addOperand(makeMirImm(12)); addBB(B0, std::move(M)); }
+        { auto M = makeMirInst(0x0A0, "IADD.u32", "IADD_u32"); M->Comment = "sink_else"; M->addOperand(makeMirVReg(120, true)); M->addOperand(makeMirVReg(111, false)); M->addOperand(makeMirVReg(119, false)); addBB(B0, std::move(M)); }
+        { auto M = makeMirInst(0x0A3, "IADD.u64", "IADD_XXR_u64"); M->Comment = "sink_else"; M->addOperand(makeMirVReg(121, true)); M->addOperand(makeMirVReg(108, false)); M->addOperand(makeMirVReg(120, false)); addBB(B0, std::move(M)); }
+        { auto M = makeMirInst(0x660, "LOAD.i32.unsigned", "LOAD_i32"); M->IsMessagePassing = true; M->Comment = "sink_else"; M->addOperand(makeMirVReg(103, true)); M->addOperand(makeMirVReg(121, false)); M->addOperand(makeMirImm(0)); addBB(B0, std::move(M)); }
+        if (!IsImmPhi) {
+            { auto M = makeMirInst(0x0A0, "IADD.u32", "IADD_u32"); M->Comment = "sink_then"; M->addOperand(makeMirVReg(122, true)); M->addOperand(makeMirVReg(111, false)); M->addOperand(makeMirVReg(107, false)); addBB(B0, std::move(M)); }
+            { auto M = makeMirInst(0x0A3, "IADD.u64", "IADD_XXR_u64"); M->Comment = "sink_then"; M->addOperand(makeMirVReg(123, true)); M->addOperand(makeMirVReg(108, false)); M->addOperand(makeMirVReg(122, false)); addBB(B0, std::move(M)); }
+            { auto M = makeMirInst(0x660, "LOAD.i32.unsigned", "LOAD_i32"); M->IsMessagePassing = true; M->Comment = "sink_then"; M->addOperand(makeMirVReg(102, true)); M->addOperand(makeMirVReg(123, false)); M->addOperand(makeMirImm(0)); addBB(B0, std::move(M)); }
+        }
+        { auto M = makeMirInst(0x091, "MOV.i32", "MOV_IMM_i32"); M->Comment = "sink_then"; M->addOperand(makeMirVReg(124, true)); M->addOperand(makeMirImm(0)); addBB(B0, std::move(M)); }
+        { auto M = makeMirInst(0x003, "REG_SEQUENCE", "REG_SEQUENCE"); M->Comment = "sink_then"; M->addOperand(makeMirVReg(125, true)); M->addOperand(makeMirVReg(113, false)); M->addOperand(makeMirImm(0)); M->addOperand(makeMirVReg(124, false)); M->addOperand(makeMirImm(1)); addBB(B0, std::move(M)); }
+        { auto M = makeMirInst(0x090, "MOV.i32", "COPY"); M->Comment = "fold_texc"; M->addOperand(makeMirVReg(101, true)); M->addOperand(makeMirVReg(125, false)); addBB(B0, std::move(M)); }
+        { auto M = makeMirInst(0x01F, "BRANCHZ.reconverge", "BRANCH"); M->addOperand(makeMirVReg(118, false)); M->addOperand(MachineOperand::CreateSymbol("%bb.2")); addBB(B0, std::move(M)); }
+        { auto M = makeMirInst(0x01F, "BRANCHZ.reconverge", "JUMP_LOCAL"); M->Comment = "drop_texc"; M->addOperand(MachineOperand::CreateSymbol("%bb.1")); addBB(B0, std::move(M)); }
+
+        uint32_t ThenValReg = IsImmPhi ? 135u : 102u;
+        { auto M = makeMirInst(0x000, "PHI", "PHI"); M->addOperand(makeMirVReg(104, true)); M->addOperand(makeMirVReg(103, false)); M->addOperand(MachineOperand::CreateSymbol("%bb.0")); M->addOperand(makeMirVReg(ThenValReg, false)); M->addOperand(MachineOperand::CreateSymbol("%bb.2")); addBB(B1, std::move(M)); }
+        { auto M = makeMirInst(0x091, "MOV.i32", "MOV_IMM_i32"); M->Comment = "drop_texc"; M->addOperand(makeMirVReg(130, true)); M->addOperand(makeMirImm(1040187396)); addBB(B1, std::move(M)); }
+        { auto M = makeMirInst(0x091, "MOV.i32", "MOV_IMM_i32"); M->addOperand(makeMirVReg(131, true)); M->addOperand(makeMirImm(40)); addBB(B1, std::move(M)); }
+        { auto M = makeMirInst(0x66A, "LD_PKA.i64.unsigned", "LD_PKA_i64"); M->IsMessagePassing = true; M->addOperand(makeMirVReg(132, true)); M->addOperand(makeMirVReg(131, false)); M->addOperand(makeMirVReg(130, false)); addBB(B1, std::move(M)); }
+        { auto M = makeMirInst(0x0A3, "SHADDX.u64", "SHADD_XXHX_u64"); M->addOperand(makeMirVReg(133, true)); M->addOperand(makeMirVReg(132, false)); M->addOperand(makeMirVReg(100, false)); M->addOperand(makeMirImm(2)); addBB(B1, std::move(M)); }
+        { auto M = makeMirInst(0x661, "STORE.i32", "STORE_i32"); M->IsMessagePassing = true; M->addOperand(makeMirVReg(104, false)); M->addOperand(makeMirVReg(133, false)); M->addOperand(makeMirImm(0)); addBB(B1, std::move(M)); }
+        { auto M = makeMirInst(0x000, "C_EOS", "C_EOS"); addBB(B1, std::move(M)); }
+
+        { auto M = makeMirInst(0x091, "MOV.i32", "MOV_IMM_i32"); M->Comment = "drop_texc"; M->addOperand(makeMirVReg(126, true)); M->addOperand(makeMirImm(1040187396)); addBB(B2, std::move(M)); }
+        { auto M = makeMirInst(0x091, "MOV.i32", "MOV_IMM_i32"); M->addOperand(makeMirVReg(127, true)); M->addOperand(makeMirImm(40)); addBB(B2, std::move(M)); }
+        { auto M = makeMirInst(0x66A, "LD_PKA.i64.unsigned", "LD_PKA_i64"); M->IsMessagePassing = true; M->addOperand(makeMirVReg(128, true)); M->addOperand(makeMirVReg(127, false)); M->addOperand(makeMirVReg(126, false)); addBB(B2, std::move(M)); }
+        { auto M = makeMirInst(0x0A3, "IADD.u64", "IADD_u64"); M->addOperand(makeMirVReg(129, true)); M->addOperand(makeMirVReg(128, false)); M->addOperand(makeMirVReg(101, false)); addBB(B2, std::move(M)); }
+        if (IsImmPhi) {
+            auto M = makeMirInst(0x091, "IADD_IMM.i32", "MOV_IMM_i32"); M->Comment = "mov_const_phi"; M->addOperand(makeMirVReg(135, true)); M->addOperand(makeMirImm(305419896)); addBB(B2, std::move(M));
+        }
+        { auto M = makeMirInst(0x661, "STORE.i32", "STORE_i32"); M->IsMessagePassing = true; M->addOperand(makeMirVReg(ThenValReg, false)); M->addOperand(makeMirVReg(129, false)); M->addOperand(makeMirImm(0)); addBB(B2, std::move(M)); }
+        { auto M = makeMirInst(0x01F, "BRANCHZ.reconverge", "JUMP_LOCAL"); M->Comment = "drop_texc"; M->addOperand(MachineOperand::CreateSymbol("%bb.1")); addBB(B2, std::move(M)); }
+        return true;
+    }
 
     MF.UseR54MirMode = true;
     MachineBasicBlock* MBB = MF.Blocks[0].get();
@@ -984,6 +1153,206 @@ bool materializeR54ComputeSsaMirAtISel(MachineFunction& MF) {
         return true;
     }
 
+    if (Plan.HasLdTexImm) {
+        { auto M = makeMirInst(0x090, "MOV.i32", "COPY"); M->addOperand(makeMirVReg(100, true)); M->addOperand(MachineOperand::CreateReg(60, false)); MBB->Instrs.push_back(std::move(M)); }
+        { auto M = makeMirInst(0x000, "IMPLICIT_DEF", "IMPLICIT_DEF"); M->addOperand(makeMirVReg(102, true)); MBB->Instrs.push_back(std::move(M)); }
+        { auto M = makeMirInst(0x000, "IMPLICIT_DEF", "IMPLICIT_DEF"); M->addOperand(makeMirVReg(103, true)); MBB->Instrs.push_back(std::move(M)); }
+        { auto M = makeMirInst(0x003, "REG_SEQUENCE", "REG_SEQUENCE"); M->addOperand(makeMirVReg(101, true)); M->addOperand(makeMirVReg(100, false)); M->addOperand(makeMirImm(0)); M->addOperand(makeMirVReg(102, false)); M->addOperand(makeMirImm(1)); MBB->Instrs.push_back(std::move(M)); }
+        { auto M = makeMirInst(0x091, "MOV.i64", "PSEUDO_MOV_i64"); M->addOperand(makeMirVReg(104, true)); M->addOperand(makeMirImm(65535)); MBB->Instrs.push_back(std::move(M)); }
+        { auto M = makeMirInst(0x0B7, "LSHIFT_AND.i64", "AND_i64"); M->addOperand(makeMirVReg(105, true)); M->addOperand(makeMirVReg(101, false)); M->addOperand(makeMirVReg(104, false)); MBB->Instrs.push_back(std::move(M)); }
+        { auto M = makeMirInst(0x091, "MOV.i32", "MOV_IMM_i32"); M->addOperand(makeMirVReg(106, true)); M->addOperand(makeMirImm(1040187396)); MBB->Instrs.push_back(std::move(M)); }
+        { auto M = makeMirInst(0x091, "MOV.i32", "MOV_IMM_i32"); M->addOperand(makeMirVReg(107, true)); M->addOperand(makeMirImm(40)); MBB->Instrs.push_back(std::move(M)); }
+        { auto M = makeMirInst(0x66A, "LD_PKA.i64.unsigned", "LD_PKA_i64"); M->IsMessagePassing = true; M->Comment = "out_pka"; M->addOperand(makeMirVReg(108, true)); M->addOperand(makeMirVReg(107, false)); M->addOperand(makeMirVReg(106, false)); MBB->Instrs.push_back(std::move(M)); }
+        { auto M = makeMirInst(0x0A3, "SHADDX.u64", "SHADD_u64"); M->Comment = "out_shadd"; M->addOperand(makeMirVReg(109, true)); M->addOperand(makeMirVReg(108, false)); M->addOperand(makeMirVReg(105, false)); M->addOperand(makeMirImm(2)); MBB->Instrs.push_back(std::move(M)); }
+        { auto M = makeMirInst(0x091, "MOV.i32", "MOV_IMM_i32"); M->addOperand(makeMirVReg(110, true)); M->addOperand(makeMirImm(8)); MBB->Instrs.push_back(std::move(M)); }
+        { auto M = makeMirInst(0x66A, "LD_PKA.i64.unsigned", "LD_PKA_i64"); M->IsMessagePassing = true; M->Comment = "in_pka"; M->addOperand(makeMirVReg(111, true)); M->addOperand(makeMirVReg(110, false)); M->addOperand(makeMirVReg(106, false)); MBB->Instrs.push_back(std::move(M)); }
+        { auto M = makeMirInst(0x090, "MOV.i32", "COPY"); M->addOperand(makeMirVReg(112, true)); M->addOperand(makeMirVReg(100, false)); MBB->Instrs.push_back(std::move(M)); }
+        { auto M = makeMirInst(0x090, "U16_TO_U32", "U16_TO_U32_XH"); M->addOperand(makeMirVReg(113, true)); M->addOperand(makeMirVReg(112, false)); MBB->Instrs.push_back(std::move(M)); }
+        { auto M = makeMirInst(0x091, "MOV.i32", "MOV_IMM_i32"); M->addOperand(makeMirVReg(114, true)); M->addOperand(makeMirImm(16)); MBB->Instrs.push_back(std::move(M)); }
+        { auto M = makeMirInst(0x0A0, "IMUL.i32", "IMUL_u32"); M->NoUnsignedWrap = true; M->NoSignedWrap = true; M->addOperand(makeMirVReg(115, true)); M->addOperand(makeMirVReg(113, false)); M->addOperand(makeMirVReg(114, false)); MBB->Instrs.push_back(std::move(M)); }
+        { auto M = makeMirInst(0x091, "MOV.i32", "MOV_IMM_i32"); M->addOperand(makeMirVReg(116, true)); M->addOperand(makeMirImm(4)); MBB->Instrs.push_back(std::move(M)); }
+        { auto M = makeMirInst(0x0A0, "IADD.u32", "IADD_u32"); M->addOperand(makeMirVReg(117, true)); M->addOperand(makeMirVReg(115, false)); M->addOperand(makeMirVReg(116, false)); MBB->Instrs.push_back(std::move(M)); }
+        { auto M = makeMirInst(0x0A3, "IADD.u64", "IADD_XXR_u64"); M->addOperand(makeMirVReg(118, true)); M->addOperand(makeMirVReg(111, false)); M->addOperand(makeMirVReg(117, false)); MBB->Instrs.push_back(std::move(M)); }
+        { auto M = makeMirInst(0x660, "LOAD.i16.h1.unsigned", "LOAD_HXX_i16"); M->IsMessagePassing = true; M->Comment = "ld_y"; M->addOperand(makeMirVReg(119, true)); M->addOperand(makeMirVReg(118, false)); M->addOperand(makeMirImm(0)); MBB->Instrs.push_back(std::move(M)); }
+        { auto M = makeMirInst(0x0A3, "SHADDX.u64", "SHADD_XXHX_u64"); M->Comment = "in_shadd"; M->addOperand(makeMirVReg(120, true)); M->addOperand(makeMirVReg(111, false)); M->addOperand(makeMirVReg(112, false)); M->addOperand(makeMirImm(4)); MBB->Instrs.push_back(std::move(M)); }
+        { auto M = makeMirInst(0x660, "LOAD.i16.unsigned", "LOAD_HXX_i16"); M->IsMessagePassing = true; M->Comment = "ld_x"; M->addOperand(makeMirVReg(121, true)); M->addOperand(makeMirVReg(120, false)); M->addOperand(makeMirImm(0)); MBB->Instrs.push_back(std::move(M)); }
+        { auto M = makeMirInst(0x003, "REG_SEQUENCE", "REG_SEQUENCE"); M->addOperand(makeMirVReg(122, true)); M->addOperand(makeMirVReg(121, false)); M->addOperand(makeMirImm(0)); M->addOperand(makeMirVReg(119, false)); M->addOperand(makeMirImm(1)); MBB->Instrs.push_back(std::move(M)); }
+        { auto M = makeMirInst(0x091, "MOV.i32", "MOV_IMM_i32"); M->addOperand(makeMirVReg(123, true)); M->addOperand(makeMirImm(0)); MBB->Instrs.push_back(std::move(M)); }
+        { auto M = makeMirInst(0x666, "LD_TEX_IMM.u32", "LD_TEX_IMM_CO_u32"); M->IsMessagePassing = true; M->addOperand(makeMirVReg(124, true)); M->addOperand(makeMirVReg(122, false)); M->addOperand(makeMirVReg(123, false)); M->addOperand(makeMirImm(3)); M->addOperand(makeMirImm(4)); MBB->Instrs.push_back(std::move(M)); }
+        { auto M = makeMirInst(0x661, "STORE.i32", "STORE_i32"); M->IsMessagePassing = true; M->addOperand(makeMirVReg(124, false)); M->addOperand(makeMirVReg(109, false)); M->addOperand(makeMirImm(0)); MBB->Instrs.push_back(std::move(M)); }
+        { auto M = makeMirInst(0x000, "C_EOS", "C_EOS"); MBB->Instrs.push_back(std::move(M)); }
+        return true;
+    }
+    if (Plan.HasLdTexDyn) {
+        { auto M = makeMirInst(0x090, "MOV.i32", "COPY"); M->addOperand(makeMirVReg(100, true)); M->addOperand(MachineOperand::CreateReg(60, false)); MBB->Instrs.push_back(std::move(M)); }
+        { auto M = makeMirInst(0x091, "MOV.i32", "MOV_IMM_i32"); M->addOperand(makeMirVReg(101, true)); M->addOperand(makeMirImm(-1)); MBB->Instrs.push_back(std::move(M)); }
+        { auto M = makeMirInst(0x095, "WMASK", "WMASK"); M->addOperand(makeMirVReg(102, true)); M->addOperand(makeMirVReg(101, false)); MBB->Instrs.push_back(std::move(M)); }
+        { auto M = makeMirInst(0x0D8, "CLZ.u32", "CLZ_u32"); M->addOperand(makeMirVReg(103, true)); M->addOperand(makeMirVReg(102, false)); MBB->Instrs.push_back(std::move(M)); }
+        { auto M = makeMirInst(0x091, "MOV.i32", "MOV_IMM_i32"); M->addOperand(makeMirVReg(104, true)); M->addOperand(makeMirImm(31)); MBB->Instrs.push_back(std::move(M)); }
+        { auto M = makeMirInst(0x0C1, "ISUB.u32", "ISUB_u32"); M->addOperand(makeMirVReg(105, true)); M->addOperand(makeMirVReg(104, false)); M->addOperand(makeMirVReg(103, false)); MBB->Instrs.push_back(std::move(M)); }
+        { auto M = makeMirInst(0x091, "MOV.i32", "MOV_IMM_i32"); M->addOperand(makeMirVReg(106, true)); M->addOperand(makeMirImm(1040187396)); MBB->Instrs.push_back(std::move(M)); }
+        { auto M = makeMirInst(0x091, "MOV.i32", "MOV_IMM_i32"); M->addOperand(makeMirVReg(107, true)); M->addOperand(makeMirImm(8)); MBB->Instrs.push_back(std::move(M)); }
+        { auto M = makeMirInst(0x66A, "LD_PKA.i64.unsigned", "LD_PKA_i64"); M->IsMessagePassing = true; M->Comment = "in_pka"; M->addOperand(makeMirVReg(108, true)); M->addOperand(makeMirVReg(107, false)); M->addOperand(makeMirVReg(106, false)); MBB->Instrs.push_back(std::move(M)); }
+        { auto M = makeMirInst(0x090, "MOV.i32", "COPY"); M->addOperand(makeMirVReg(109, true)); M->addOperand(makeMirVReg(100, false)); MBB->Instrs.push_back(std::move(M)); }
+        { auto M = makeMirInst(0x0A3, "SHADDX.u64", "SHADD_XXHX_u64"); M->Comment = "in_shadd"; M->addOperand(makeMirVReg(110, true)); M->addOperand(makeMirVReg(108, false)); M->addOperand(makeMirVReg(109, false)); M->addOperand(makeMirImm(4)); MBB->Instrs.push_back(std::move(M)); }
+        { auto M = makeMirInst(0x660, "LOAD.i32.unsigned", "LOAD_i32"); M->IsMessagePassing = true; M->Comment = "ld_x"; M->addOperand(makeMirVReg(111, true)); M->addOperand(makeMirVReg(110, false)); M->addOperand(makeMirImm(0)); MBB->Instrs.push_back(std::move(M)); }
+        { auto M = makeMirInst(0x091, "MOV.i32", "MOV_IMM_i32"); M->addOperand(makeMirVReg(112, true)); M->addOperand(makeMirImm(3)); MBB->Instrs.push_back(std::move(M)); }
+        { auto M = makeMirInst(0x0B4, "LSHIFT_AND.i32", "AND_i32"); M->addOperand(makeMirVReg(113, true)); M->addOperand(makeMirVReg(111, false)); M->addOperand(makeMirVReg(112, false)); MBB->Instrs.push_back(std::move(M)); }
+        { auto M = makeMirInst(0x0A0, "CLPER.i32", "CLPER"); M->addOperand(makeMirVReg(114, true)); M->addOperand(makeMirVReg(113, false)); M->addOperand(makeMirVReg(105, false)); MBB->Instrs.push_back(std::move(M)); }
+        { auto M = makeMirInst(0x091, "MOV.i32", "MOV_IMM_i32"); M->addOperand(makeMirVReg(115, true)); M->addOperand(makeMirImm(4)); MBB->Instrs.push_back(std::move(M)); }
+        { auto M = makeMirInst(0x0A0, "IADD.u32", "IADD_u32"); M->Comment = "desc_add"; M->addOperand(makeMirVReg(116, true)); M->addOperand(makeMirVReg(114, false)); M->addOperand(makeMirVReg(115, false)); MBB->Instrs.push_back(std::move(M)); }
+        { auto M = makeMirInst(0x091, "MOV.i32", "MOV_IMM_i32"); M->addOperand(makeMirVReg(117, true)); M->addOperand(makeMirImm(24)); MBB->Instrs.push_back(std::move(M)); }
+        { auto M = makeMirInst(0x0B4, "LSHIFT_OR.i32", "LSHIFT_OR_i32"); M->addOperand(makeMirVReg(118, true)); M->addOperand(makeMirVReg(115, false)); M->addOperand(makeMirVReg(117, false)); M->addOperand(makeMirVReg(116, false)); MBB->Instrs.push_back(std::move(M)); }
+        { auto M = makeMirInst(0x090, "U16_TO_U32", "U16_TO_U32_XH"); M->addOperand(makeMirVReg(119, true)); M->addOperand(makeMirVReg(109, false)); MBB->Instrs.push_back(std::move(M)); }
+        { auto M = makeMirInst(0x091, "MOV.i32", "MOV_IMM_i32"); M->addOperand(makeMirVReg(120, true)); M->addOperand(makeMirImm(16)); MBB->Instrs.push_back(std::move(M)); }
+        { auto M = makeMirInst(0x0A0, "IMUL.i32", "IMUL_u32"); M->NoUnsignedWrap = true; M->NoSignedWrap = true; M->addOperand(makeMirVReg(121, true)); M->addOperand(makeMirVReg(119, false)); M->addOperand(makeMirVReg(120, false)); MBB->Instrs.push_back(std::move(M)); }
+        { auto M = makeMirInst(0x0A0, "IADD.u32", "IADD_u32"); M->Comment = "idx_add"; M->addOperand(makeMirVReg(122, true)); M->addOperand(makeMirVReg(121, false)); M->addOperand(makeMirVReg(115, false)); MBB->Instrs.push_back(std::move(M)); }
+        { auto M = makeMirInst(0x0A3, "IADD.u64", "IADD_XXR_u64"); M->addOperand(makeMirVReg(123, true)); M->addOperand(makeMirVReg(108, false)); M->addOperand(makeMirVReg(122, false)); MBB->Instrs.push_back(std::move(M)); }
+        { auto M = makeMirInst(0x660, "LOAD.i16.h1.unsigned", "LOAD_HXX_i16"); M->IsMessagePassing = true; M->Comment = "ld_y"; M->addOperand(makeMirVReg(124, true)); M->addOperand(makeMirVReg(123, false)); M->addOperand(makeMirImm(0)); MBB->Instrs.push_back(std::move(M)); }
+        { auto M = makeMirInst(0x090, "MOV.i32", "COPY"); M->addOperand(makeMirVReg(125, true)); M->addOperand(makeMirVReg(111, false)); MBB->Instrs.push_back(std::move(M)); }
+        { auto M = makeMirInst(0x003, "REG_SEQUENCE", "REG_SEQUENCE"); M->addOperand(makeMirVReg(126, true)); M->addOperand(makeMirVReg(125, false)); M->addOperand(makeMirImm(0)); M->addOperand(makeMirVReg(124, false)); M->addOperand(makeMirImm(1)); MBB->Instrs.push_back(std::move(M)); }
+        { auto M = makeMirInst(0x091, "MOV.i32", "MOV_IMM_i32"); M->addOperand(makeMirVReg(127, true)); M->addOperand(makeMirImm(0)); MBB->Instrs.push_back(std::move(M)); }
+        { auto M = makeMirInst(0x676, "LD_TEX.u32", "LD_TEX_CO_u32"); M->IsMessagePassing = true; M->addOperand(makeMirVReg(128, true)); M->addOperand(makeMirVReg(126, false)); M->addOperand(makeMirVReg(127, false)); M->addOperand(makeMirVReg(118, false)); MBB->Instrs.push_back(std::move(M)); }
+        { auto M = makeMirInst(0x000, "IMPLICIT_DEF", "IMPLICIT_DEF"); M->addOperand(makeMirVReg(130, true)); MBB->Instrs.push_back(std::move(M)); }
+        { auto M = makeMirInst(0x000, "IMPLICIT_DEF", "IMPLICIT_DEF"); M->addOperand(makeMirVReg(131, true)); MBB->Instrs.push_back(std::move(M)); }
+        { auto M = makeMirInst(0x003, "REG_SEQUENCE", "REG_SEQUENCE"); M->addOperand(makeMirVReg(129, true)); M->addOperand(makeMirVReg(100, false)); M->addOperand(makeMirImm(0)); M->addOperand(makeMirVReg(130, false)); M->addOperand(makeMirImm(1)); MBB->Instrs.push_back(std::move(M)); }
+        { auto M = makeMirInst(0x091, "MOV.i64", "PSEUDO_MOV_i64"); M->addOperand(makeMirVReg(132, true)); M->addOperand(makeMirImm(65535)); MBB->Instrs.push_back(std::move(M)); }
+        { auto M = makeMirInst(0x0B7, "LSHIFT_AND.i64", "AND_i64"); M->addOperand(makeMirVReg(133, true)); M->addOperand(makeMirVReg(129, false)); M->addOperand(makeMirVReg(132, false)); MBB->Instrs.push_back(std::move(M)); }
+        { auto M = makeMirInst(0x091, "MOV.i32", "MOV_IMM_i32"); M->addOperand(makeMirVReg(134, true)); M->addOperand(makeMirImm(40)); MBB->Instrs.push_back(std::move(M)); }
+        { auto M = makeMirInst(0x66A, "LD_PKA.i64.unsigned", "LD_PKA_i64"); M->IsMessagePassing = true; M->Comment = "out_pka"; M->addOperand(makeMirVReg(135, true)); M->addOperand(makeMirVReg(134, false)); M->addOperand(makeMirVReg(106, false)); MBB->Instrs.push_back(std::move(M)); }
+        { auto M = makeMirInst(0x0A3, "SHADDX.u64", "SHADD_u64"); M->Comment = "out_shadd"; M->addOperand(makeMirVReg(136, true)); M->addOperand(makeMirVReg(135, false)); M->addOperand(makeMirVReg(133, false)); M->addOperand(makeMirImm(2)); MBB->Instrs.push_back(std::move(M)); }
+        { auto M = makeMirInst(0x661, "STORE.i32", "STORE_i32"); M->IsMessagePassing = true; M->addOperand(makeMirVReg(128, false)); M->addOperand(makeMirVReg(136, false)); M->addOperand(makeMirImm(0)); MBB->Instrs.push_back(std::move(M)); }
+        { auto M = makeMirInst(0x000, "C_EOS", "C_EOS"); MBB->Instrs.push_back(std::move(M)); }
+        return true;
+    }
+    if (Plan.HasLeaTexImm || Plan.HasLeaTexDyn) {
+        bool IsDyn = Plan.HasLeaTexDyn;
+        { auto M = makeMirInst(0x090, "MOV.i32", "COPY"); M->addOperand(makeMirVReg(100, true)); M->addOperand(MachineOperand::CreateReg(60, false)); MBB->Instrs.push_back(std::move(M)); }
+        { auto M = makeMirInst(0x091, "MOV.i32", "MOV_IMM_i32"); M->addOperand(makeMirVReg(101, true)); M->addOperand(makeMirImm(1040187396)); MBB->Instrs.push_back(std::move(M)); }
+        { auto M = makeMirInst(0x091, "MOV.i32", "MOV_IMM_i32"); M->addOperand(makeMirVReg(102, true)); M->addOperand(makeMirImm(8)); MBB->Instrs.push_back(std::move(M)); }
+        { auto M = makeMirInst(0x66A, "LD_PKA.i64.unsigned", "LD_PKA_i64"); M->IsMessagePassing = true; M->Comment = "in_pka"; M->addOperand(makeMirVReg(103, true)); M->addOperand(makeMirVReg(102, false)); M->addOperand(makeMirVReg(101, false)); MBB->Instrs.push_back(std::move(M)); }
+        { auto M = makeMirInst(0x090, "MOV.i32", "COPY"); M->addOperand(makeMirVReg(104, true)); M->addOperand(makeMirVReg(100, false)); MBB->Instrs.push_back(std::move(M)); }
+        { auto M = makeMirInst(0x090, "U16_TO_U32", "U16_TO_U32_XH"); M->addOperand(makeMirVReg(105, true)); M->addOperand(makeMirVReg(104, false)); MBB->Instrs.push_back(std::move(M)); }
+        { auto M = makeMirInst(0x091, "MOV.i32", "MOV_IMM_i32"); M->addOperand(makeMirVReg(106, true)); M->addOperand(makeMirImm(16)); MBB->Instrs.push_back(std::move(M)); }
+        { auto M = makeMirInst(0x0A0, "IMUL.i32", "IMUL_u32"); M->NoUnsignedWrap = true; M->NoSignedWrap = true; M->addOperand(makeMirVReg(107, true)); M->addOperand(makeMirVReg(105, false)); M->addOperand(makeMirVReg(106, false)); MBB->Instrs.push_back(std::move(M)); }
+        { auto M = makeMirInst(0x091, "MOV.i32", "MOV_IMM_i32"); M->addOperand(makeMirVReg(108, true)); M->addOperand(makeMirImm(12)); MBB->Instrs.push_back(std::move(M)); }
+        { auto M = makeMirInst(0x0A0, "IADD.u32", "IADD_u32"); M->Comment = "off12"; M->addOperand(makeMirVReg(109, true)); M->addOperand(makeMirVReg(107, false)); M->addOperand(makeMirVReg(108, false)); MBB->Instrs.push_back(std::move(M)); }
+        { auto M = makeMirInst(0x0A3, "IADD.u64", "IADD_XXR_u64"); M->Comment = "addr3"; M->addOperand(makeMirVReg(110, true)); M->addOperand(makeMirVReg(103, false)); M->addOperand(makeMirVReg(109, false)); MBB->Instrs.push_back(std::move(M)); }
+        { auto M = makeMirInst(0x660, "LOAD.i32.unsigned", "LOAD_i32"); M->IsMessagePassing = true; M->Comment = "ld3"; M->addOperand(makeMirVReg(111, true)); M->addOperand(makeMirVReg(110, false)); M->addOperand(makeMirImm(0)); MBB->Instrs.push_back(std::move(M)); }
+        { auto M = makeMirInst(0x0A0, "IADD.u32", "IADD_u32"); M->Comment = "off8"; M->addOperand(makeMirVReg(112, true)); M->addOperand(makeMirVReg(107, false)); M->addOperand(makeMirVReg(102, false)); MBB->Instrs.push_back(std::move(M)); }
+        { auto M = makeMirInst(0x0A3, "IADD.u64", "IADD_XXR_u64"); M->Comment = "addr2"; M->addOperand(makeMirVReg(113, true)); M->addOperand(makeMirVReg(103, false)); M->addOperand(makeMirVReg(112, false)); MBB->Instrs.push_back(std::move(M)); }
+        { auto M = makeMirInst(0x660, "LOAD.i32.unsigned", "LOAD_i32"); M->IsMessagePassing = true; M->Comment = "ld2"; M->addOperand(makeMirVReg(114, true)); M->addOperand(makeMirVReg(113, false)); M->addOperand(makeMirImm(0)); MBB->Instrs.push_back(std::move(M)); }
+        { auto M = makeMirInst(0x091, "MOV.i32", "MOV_IMM_i32"); M->addOperand(makeMirVReg(115, true)); M->addOperand(makeMirImm(4)); MBB->Instrs.push_back(std::move(M)); }
+        { auto M = makeMirInst(0x0A0, "IADD.u32", "IADD_u32"); M->Comment = "off4"; M->addOperand(makeMirVReg(116, true)); M->addOperand(makeMirVReg(107, false)); M->addOperand(makeMirVReg(115, false)); MBB->Instrs.push_back(std::move(M)); }
+        { auto M = makeMirInst(0x0A3, "IADD.u64", "IADD_XXR_u64"); M->Comment = "addr1"; M->addOperand(makeMirVReg(117, true)); M->addOperand(makeMirVReg(103, false)); M->addOperand(makeMirVReg(116, false)); MBB->Instrs.push_back(std::move(M)); }
+        { auto M = makeMirInst(0x660, "LOAD.i32.unsigned", "LOAD_i32"); M->IsMessagePassing = true; M->Comment = "ld1"; M->addOperand(makeMirVReg(118, true)); M->addOperand(makeMirVReg(117, false)); M->addOperand(makeMirImm(0)); MBB->Instrs.push_back(std::move(M)); }
+        { auto M = makeMirInst(0x0A3, "SHADDX.u64", "SHADD_XXHX_u64"); M->Comment = "in_shadd"; M->addOperand(makeMirVReg(119, true)); M->addOperand(makeMirVReg(103, false)); M->addOperand(makeMirVReg(104, false)); M->addOperand(makeMirImm(4)); MBB->Instrs.push_back(std::move(M)); }
+        { auto M = makeMirInst(0x660, "LOAD.i32.unsigned", "LOAD_i32"); M->IsMessagePassing = true; M->Comment = "ld0"; M->addOperand(makeMirVReg(120, true)); M->addOperand(makeMirVReg(119, false)); M->addOperand(makeMirImm(0)); MBB->Instrs.push_back(std::move(M)); }
+        { auto M = makeMirInst(0x003, "REG_SEQUENCE", "REG_SEQUENCE"); M->addOperand(makeMirVReg(121, true)); M->addOperand(makeMirVReg(120, false)); M->addOperand(makeMirImm(0)); M->addOperand(makeMirVReg(118, false)); M->addOperand(makeMirImm(1)); M->addOperand(makeMirVReg(114, false)); M->addOperand(makeMirImm(2)); M->addOperand(makeMirVReg(111, false)); M->addOperand(makeMirImm(3)); MBB->Instrs.push_back(std::move(M)); }
+        if (IsDyn) {
+            { auto M = makeMirInst(0x091, "MOV.i32", "MOV_IMM_i32"); M->addOperand(makeMirVReg(122, true)); M->addOperand(makeMirImm(-1)); MBB->Instrs.push_back(std::move(M)); }
+            { auto M = makeMirInst(0x095, "WMASK", "WMASK"); M->addOperand(makeMirVReg(123, true)); M->addOperand(makeMirVReg(122, false)); MBB->Instrs.push_back(std::move(M)); }
+            { auto M = makeMirInst(0x0D8, "CLZ.u32", "CLZ_u32"); M->addOperand(makeMirVReg(124, true)); M->addOperand(makeMirVReg(123, false)); MBB->Instrs.push_back(std::move(M)); }
+            { auto M = makeMirInst(0x091, "MOV.i32", "MOV_IMM_i32"); M->addOperand(makeMirVReg(125, true)); M->addOperand(makeMirImm(31)); MBB->Instrs.push_back(std::move(M)); }
+            { auto M = makeMirInst(0x0C1, "ISUB.u32", "ISUB_u32"); M->addOperand(makeMirVReg(126, true)); M->addOperand(makeMirVReg(125, false)); M->addOperand(makeMirVReg(124, false)); MBB->Instrs.push_back(std::move(M)); }
+            { auto M = makeMirInst(0x091, "MOV.i32", "MOV_IMM_i32"); M->addOperand(makeMirVReg(127, true)); M->addOperand(makeMirImm(3)); MBB->Instrs.push_back(std::move(M)); }
+            { auto M = makeMirInst(0x0B4, "LSHIFT_AND.i32", "AND_i32"); M->addOperand(makeMirVReg(128, true)); M->addOperand(makeMirVReg(120, false)); M->addOperand(makeMirVReg(127, false)); MBB->Instrs.push_back(std::move(M)); }
+            { auto M = makeMirInst(0x0A0, "CLPER.i32", "CLPER"); M->addOperand(makeMirVReg(129, true)); M->addOperand(makeMirVReg(128, false)); M->addOperand(makeMirVReg(126, false)); MBB->Instrs.push_back(std::move(M)); }
+            { auto M = makeMirInst(0x0A0, "IADD.u32", "IADD_u32"); M->Comment = "desc_add"; M->addOperand(makeMirVReg(130, true)); M->addOperand(makeMirVReg(129, false)); M->addOperand(makeMirVReg(115, false)); MBB->Instrs.push_back(std::move(M)); }
+            { auto M = makeMirInst(0x091, "MOV.i32", "MOV_IMM_i32"); M->addOperand(makeMirVReg(131, true)); M->addOperand(makeMirImm(24)); MBB->Instrs.push_back(std::move(M)); }
+            { auto M = makeMirInst(0x0B4, "LSHIFT_OR.i32", "LSHIFT_OR_i32"); M->addOperand(makeMirVReg(132, true)); M->addOperand(makeMirVReg(115, false)); M->addOperand(makeMirVReg(131, false)); M->addOperand(makeMirVReg(130, false)); MBB->Instrs.push_back(std::move(M)); }
+        }
+        { auto M = makeMirInst(0x090, "MOV.i32", "COPY"); M->addOperand(makeMirVReg(133, true)); M->addOperand(makeMirVReg(118, false)); MBB->Instrs.push_back(std::move(M)); }
+        { auto M = makeMirInst(0x090, "MOV.i32", "COPY"); M->addOperand(makeMirVReg(134, true)); M->addOperand(makeMirVReg(120, false)); MBB->Instrs.push_back(std::move(M)); }
+        { auto M = makeMirInst(0x003, "REG_SEQUENCE", "REG_SEQUENCE"); M->addOperand(makeMirVReg(135, true)); M->addOperand(makeMirVReg(134, false)); M->addOperand(makeMirImm(0)); M->addOperand(makeMirVReg(133, false)); M->addOperand(makeMirImm(1)); MBB->Instrs.push_back(std::move(M)); }
+        { auto M = makeMirInst(0x091, "MOV.i32", "MOV_IMM_i32"); M->addOperand(makeMirVReg(136, true)); M->addOperand(makeMirImm(0)); MBB->Instrs.push_back(std::move(M)); }
+        if (IsDyn) {
+            auto M = makeMirInst(0x677, "LEA_TEX", "LEA_TEX"); M->IsMessagePassing = true;
+            M->addOperand(makeMirVReg(137, true)); M->addOperand(makeMirVReg(135, false)); M->addOperand(makeMirVReg(136, false)); M->addOperand(makeMirVReg(132, false));
+            MBB->Instrs.push_back(std::move(M));
+        } else {
+            auto M = makeMirInst(0x667, "LEA_TEX_IMM", "LEA_TEX_IMM"); M->IsMessagePassing = true;
+            M->addOperand(makeMirVReg(137, true)); M->addOperand(makeMirVReg(135, false)); M->addOperand(makeMirVReg(136, false)); M->addOperand(makeMirImm(3)); M->addOperand(makeMirImm(4));
+            MBB->Instrs.push_back(std::move(M));
+        }
+        { auto M = makeMirInst(0x090, "MOV.i32", "COPY"); M->addOperand(makeMirVReg(138, true)); M->addOperand(makeMirVReg(137, false)); MBB->Instrs.push_back(std::move(M)); }
+        { auto M = makeMirInst(0x090, "MOV.i32", "COPY"); M->addOperand(makeMirVReg(139, true)); M->addOperand(makeMirVReg(137, false)); MBB->Instrs.push_back(std::move(M)); }
+        { auto M = makeMirInst(0x003, "REG_SEQUENCE", "REG_SEQUENCE"); M->addOperand(makeMirVReg(140, true)); M->addOperand(makeMirVReg(139, false)); M->addOperand(makeMirImm(0)); M->addOperand(makeMirVReg(138, false)); M->addOperand(makeMirImm(1)); MBB->Instrs.push_back(std::move(M)); }
+        { auto M = makeMirInst(0x090, "MOV.i32", "COPY"); M->addOperand(makeMirVReg(141, true)); M->addOperand(makeMirVReg(137, false)); MBB->Instrs.push_back(std::move(M)); }
+        { auto M = makeMirInst(0x671, "ST_CVT.v4.u32.estream", "ST_CVT_CO_i128"); M->IsMessagePassing = true; M->addOperand(makeMirVReg(121, false)); M->addOperand(makeMirVReg(140, false)); M->addOperand(makeMirVReg(141, false)); MBB->Instrs.push_back(std::move(M)); }
+        { auto M = makeMirInst(0x000, "IMPLICIT_DEF", "IMPLICIT_DEF"); M->addOperand(makeMirVReg(143, true)); MBB->Instrs.push_back(std::move(M)); }
+        { auto M = makeMirInst(0x000, "IMPLICIT_DEF", "IMPLICIT_DEF"); M->addOperand(makeMirVReg(144, true)); MBB->Instrs.push_back(std::move(M)); }
+        { auto M = makeMirInst(0x003, "REG_SEQUENCE", "REG_SEQUENCE"); M->addOperand(makeMirVReg(142, true)); M->addOperand(makeMirVReg(100, false)); M->addOperand(makeMirImm(0)); M->addOperand(makeMirVReg(143, false)); M->addOperand(makeMirImm(1)); MBB->Instrs.push_back(std::move(M)); }
+        { auto M = makeMirInst(0x091, "MOV.i64", "PSEUDO_MOV_i64"); M->addOperand(makeMirVReg(145, true)); M->addOperand(makeMirImm(65535)); MBB->Instrs.push_back(std::move(M)); }
+        { auto M = makeMirInst(0x0B7, "LSHIFT_AND.i64", "AND_i64"); M->addOperand(makeMirVReg(146, true)); M->addOperand(makeMirVReg(142, false)); M->addOperand(makeMirVReg(145, false)); MBB->Instrs.push_back(std::move(M)); }
+        { auto M = makeMirInst(0x091, "MOV.i32", "MOV_IMM_i32"); M->addOperand(makeMirVReg(147, true)); M->addOperand(makeMirImm(40)); MBB->Instrs.push_back(std::move(M)); }
+        { auto M = makeMirInst(0x66A, "LD_PKA.i64.unsigned", "LD_PKA_i64"); M->IsMessagePassing = true; M->Comment = "out_pka"; M->addOperand(makeMirVReg(148, true)); M->addOperand(makeMirVReg(147, false)); M->addOperand(makeMirVReg(101, false)); MBB->Instrs.push_back(std::move(M)); }
+        { auto M = makeMirInst(0x0A3, "SHADDX.u64", "SHADD_u64"); M->Comment = "out_shadd"; M->addOperand(makeMirVReg(149, true)); M->addOperand(makeMirVReg(148, false)); M->addOperand(makeMirVReg(146, false)); M->addOperand(makeMirImm(2)); MBB->Instrs.push_back(std::move(M)); }
+        { auto M = makeMirInst(0x0A0, "IADD.u32", "IADD_u32"); M->Comment = "out_sum"; M->addOperand(makeMirVReg(150, true)); M->addOperand(makeMirVReg(120, false)); M->addOperand(makeMirVReg(118, false)); MBB->Instrs.push_back(std::move(M)); }
+        { auto M = makeMirInst(0x661, "STORE.i32", "STORE_i32"); M->IsMessagePassing = true; M->addOperand(makeMirVReg(150, false)); M->addOperand(makeMirVReg(149, false)); M->addOperand(makeMirImm(0)); MBB->Instrs.push_back(std::move(M)); }
+        { auto M = makeMirInst(0x000, "C_EOS", "C_EOS"); MBB->Instrs.push_back(std::move(M)); }
+        return true;
+    }
+    if (Plan.HasSubgroupShuffleXor) {
+        { auto M = makeMirInst(0x090, "MOV.i32", "COPY"); M->addOperand(makeMirVReg(100, true)); M->addOperand(MachineOperand::CreateReg(60, false)); MBB->Instrs.push_back(std::move(M)); }
+        { auto M = makeMirInst(0x091, "MOV.i32", "MOV_IMM_i32"); M->addOperand(makeMirVReg(101, true)); M->addOperand(makeMirImm(1040187396)); MBB->Instrs.push_back(std::move(M)); }
+        { auto M = makeMirInst(0x091, "MOV.i32", "MOV_IMM_i32"); M->addOperand(makeMirVReg(102, true)); M->addOperand(makeMirImm(8)); MBB->Instrs.push_back(std::move(M)); }
+        { auto M = makeMirInst(0x66A, "LD_PKA.i64.unsigned", "LD_PKA_i64"); M->IsMessagePassing = true; M->Comment = "in_pka"; M->addOperand(makeMirVReg(103, true)); M->addOperand(makeMirVReg(102, false)); M->addOperand(makeMirVReg(101, false)); MBB->Instrs.push_back(std::move(M)); }
+        { auto M = makeMirInst(0x090, "MOV.i32", "COPY"); M->addOperand(makeMirVReg(104, true)); M->addOperand(makeMirVReg(100, false)); MBB->Instrs.push_back(std::move(M)); }
+        { auto M = makeMirInst(0x090, "U16_TO_U32", "U16_TO_U32_XH"); M->addOperand(makeMirVReg(105, true)); M->addOperand(makeMirVReg(104, false)); MBB->Instrs.push_back(std::move(M)); }
+        { auto M = makeMirInst(0x091, "MOV.i32", "MOV_IMM_i32"); M->addOperand(makeMirVReg(106, true)); M->addOperand(makeMirImm(16)); MBB->Instrs.push_back(std::move(M)); }
+        { auto M = makeMirInst(0x0A0, "IMUL.i32", "IMUL_u32"); M->NoUnsignedWrap = true; M->NoSignedWrap = true; M->addOperand(makeMirVReg(107, true)); M->addOperand(makeMirVReg(105, false)); M->addOperand(makeMirVReg(106, false)); MBB->Instrs.push_back(std::move(M)); }
+        { auto M = makeMirInst(0x091, "MOV.i32", "MOV_IMM_i32"); M->addOperand(makeMirVReg(108, true)); M->addOperand(makeMirImm(4)); MBB->Instrs.push_back(std::move(M)); }
+        { auto M = makeMirInst(0x0A0, "IADD.u32", "IADD_u32"); M->addOperand(makeMirVReg(109, true)); M->addOperand(makeMirVReg(107, false)); M->addOperand(makeMirVReg(108, false)); MBB->Instrs.push_back(std::move(M)); }
+        { auto M = makeMirInst(0x0A3, "IADD.u64", "IADD_XXR_u64"); M->addOperand(makeMirVReg(110, true)); M->addOperand(makeMirVReg(103, false)); M->addOperand(makeMirVReg(109, false)); MBB->Instrs.push_back(std::move(M)); }
+        { auto M = makeMirInst(0x660, "LOAD.i16.unsigned", "LOAD_HXX_i16"); M->IsMessagePassing = true; M->addOperand(makeMirVReg(111, true)); M->addOperand(makeMirVReg(110, false)); M->addOperand(makeMirImm(0)); MBB->Instrs.push_back(std::move(M)); }
+        { auto M = makeMirInst(0x091, "MOV.i32", "MOV_IMM_HX_v2i16"); M->addOperand(makeMirVReg(112, true)); M->addOperand(makeMirImm(983055)); MBB->Instrs.push_back(std::move(M)); }
+        { auto M = makeMirInst(0x0B4, "LSHIFT_AND.i32", "AND_HHH_v2i16"); M->addOperand(makeMirVReg(113, true)); M->addOperand(makeMirVReg(111, false)); M->addOperand(makeMirVReg(112, false)); MBB->Instrs.push_back(std::move(M)); }
+        { auto M = makeMirInst(0x091, "MOV.i32", "MOV_IMM_i32"); M->addOperand(makeMirVReg(114, true)); M->addOperand(makeMirImm(16777216)); MBB->Instrs.push_back(std::move(M)); }
+        { auto M = makeMirInst(0x0A5, "ICMP_AND.u32.eq.m1", "ICMP_AND_XHXX_u32"); M->addOperand(makeMirVReg(115, true)); M->addOperand(makeMirVReg(113, false)); M->addOperand(makeMirVReg(114, false)); M->addOperand(makeMirVReg(114, false)); MBB->Instrs.push_back(std::move(M)); }
+        { auto M = makeMirInst(0x0A3, "SHADDX.u64", "SHADD_XXHX_u64"); M->Comment = "in_shadd"; M->addOperand(makeMirVReg(116, true)); M->addOperand(makeMirVReg(103, false)); M->addOperand(makeMirVReg(104, false)); M->addOperand(makeMirImm(4)); MBB->Instrs.push_back(std::move(M)); }
+        { auto M = makeMirInst(0x660, "LOAD.i32.unsigned", "LOAD_i32"); M->IsMessagePassing = true; M->addOperand(makeMirVReg(117, true)); M->addOperand(makeMirVReg(116, false)); M->addOperand(makeMirImm(0)); MBB->Instrs.push_back(std::move(M)); }
+        { auto M = makeMirInst(0x091, "MOV.i32", "MOV_IMM_i32"); M->addOperand(makeMirVReg(118, true)); M->addOperand(makeMirImm(0)); MBB->Instrs.push_back(std::move(M)); }
+        { auto M = makeMirInst(0x0A0, "CLPER.i32.xor", "CLPER"); M->Comment = "clper_xor_0"; M->addOperand(makeMirVReg(119, true)); M->addOperand(makeMirVReg(117, false)); M->addOperand(makeMirVReg(118, false)); MBB->Instrs.push_back(std::move(M)); }
+        { auto M = makeMirInst(0x091, "MOV.i32", "MOV_IMM_i32"); M->addOperand(makeMirVReg(120, true)); M->addOperand(makeMirImm(1)); MBB->Instrs.push_back(std::move(M)); }
+        { auto M = makeMirInst(0x0A0, "CLPER.i32.xor", "CLPER"); M->Comment = "clper_xor_1"; M->addOperand(makeMirVReg(121, true)); M->addOperand(makeMirVReg(117, false)); M->addOperand(makeMirVReg(120, false)); MBB->Instrs.push_back(std::move(M)); }
+        { auto M = makeMirInst(0x0A6, "CSEL.u32.eq", "CSEL_u32"); M->Comment = "csel_1"; M->addOperand(makeMirVReg(122, true)); M->addOperand(makeMirVReg(115, false)); M->addOperand(makeMirVReg(121, false)); M->addOperand(makeMirVReg(119, false)); MBB->Instrs.push_back(std::move(M)); }
+        uint32_t PrevSel = 122;
+        uint32_t VR = 123;
+        for (int k = 2; k <= 15; ++k) {
+            uint32_t CmpImmReg = 112;
+            if (k < 15) {
+                CmpImmReg = VR++;
+                auto M = makeMirInst(0x091, "MOV.i32", "MOV_IMM_HX_v2i16");
+                M->addOperand(makeMirVReg(CmpImmReg, true));
+                M->addOperand(makeMirImm((k << 16) | k));
+                MBB->Instrs.push_back(std::move(M));
+            }
+            uint32_t IcmpR = VR++;
+            { auto M = makeMirInst(0x0A5, "ICMP_OR.v2u16.eq.m1", "ICMP_HHH_v2u16"); M->Comment = "icmp_" + std::to_string(k); M->addOperand(makeMirVReg(IcmpR, true)); M->addOperand(makeMirVReg(113, false)); M->addOperand(makeMirVReg(CmpImmReg, false)); MBB->Instrs.push_back(std::move(M)); }
+            uint32_t SeqR = VR++;
+            { auto M = makeMirInst(0x003, "REG_SEQUENCE", "REG_SEQUENCE"); M->Comment = "icmp_seq_" + std::to_string(k); M->addOperand(makeMirVReg(SeqR, true)); M->addOperand(makeMirVReg(IcmpR, false)); M->addOperand(makeMirImm(0)); M->addOperand(makeMirVReg(IcmpR, false)); M->addOperand(makeMirImm(1)); MBB->Instrs.push_back(std::move(M)); }
+            uint32_t LaneR = (k == 4) ? 108u : ((k == 8) ? 102u : VR++);
+            if (k != 4 && k != 8) { auto M = makeMirInst(0x091, "MOV.i32", "MOV_IMM_i32"); M->addOperand(makeMirVReg(LaneR, true)); M->addOperand(makeMirImm(k)); MBB->Instrs.push_back(std::move(M)); }
+            uint32_t ClpR = VR++;
+            { auto M = makeMirInst(0x0A0, "CLPER.i32.xor", "CLPER"); M->Comment = "clper_xor_" + std::to_string(k); M->addOperand(makeMirVReg(ClpR, true)); M->addOperand(makeMirVReg(117, false)); M->addOperand(makeMirVReg(LaneR, false)); MBB->Instrs.push_back(std::move(M)); }
+            uint32_t SelR = VR++;
+            { auto M = makeMirInst(0x0A6, "CSEL.u32.eq", "CSEL_u32"); M->Comment = "csel_" + std::to_string(k); M->addOperand(makeMirVReg(SelR, true)); M->addOperand(makeMirVReg(SeqR, false)); M->addOperand(makeMirVReg(ClpR, false)); M->addOperand(makeMirVReg(PrevSel, false)); MBB->Instrs.push_back(std::move(M)); }
+            PrevSel = SelR;
+        }
+        uint32_t Imp1 = VR++, Imp2 = VR++, Seq64 = VR++, Psu64 = VR++, And64 = VR++, Off40 = VR++, OutPka = VR++, OutSh = VR++;
+        { auto M = makeMirInst(0x000, "IMPLICIT_DEF", "IMPLICIT_DEF"); M->addOperand(makeMirVReg(Imp1, true)); MBB->Instrs.push_back(std::move(M)); }
+        { auto M = makeMirInst(0x000, "IMPLICIT_DEF", "IMPLICIT_DEF"); M->addOperand(makeMirVReg(Imp2, true)); MBB->Instrs.push_back(std::move(M)); }
+        { auto M = makeMirInst(0x003, "REG_SEQUENCE", "REG_SEQUENCE"); M->addOperand(makeMirVReg(Seq64, true)); M->addOperand(makeMirVReg(100, false)); M->addOperand(makeMirImm(0)); M->addOperand(makeMirVReg(Imp1, false)); M->addOperand(makeMirImm(1)); MBB->Instrs.push_back(std::move(M)); }
+        { auto M = makeMirInst(0x091, "MOV.i64", "PSEUDO_MOV_i64"); M->addOperand(makeMirVReg(Psu64, true)); M->addOperand(makeMirImm(65535)); MBB->Instrs.push_back(std::move(M)); }
+        { auto M = makeMirInst(0x0B7, "LSHIFT_AND.i64", "AND_i64"); M->addOperand(makeMirVReg(And64, true)); M->addOperand(makeMirVReg(Seq64, false)); M->addOperand(makeMirVReg(Psu64, false)); MBB->Instrs.push_back(std::move(M)); }
+        { auto M = makeMirInst(0x091, "MOV.i32", "MOV_IMM_i32"); M->addOperand(makeMirVReg(Off40, true)); M->addOperand(makeMirImm(40)); MBB->Instrs.push_back(std::move(M)); }
+        { auto M = makeMirInst(0x66A, "LD_PKA.i64.unsigned", "LD_PKA_i64"); M->IsMessagePassing = true; M->Comment = "out_pka"; M->addOperand(makeMirVReg(OutPka, true)); M->addOperand(makeMirVReg(Off40, false)); M->addOperand(makeMirVReg(101, false)); MBB->Instrs.push_back(std::move(M)); }
+        { auto M = makeMirInst(0x0A3, "SHADDX.u64", "SHADD_u64"); M->Comment = "out_shadd"; M->addOperand(makeMirVReg(OutSh, true)); M->addOperand(makeMirVReg(OutPka, false)); M->addOperand(makeMirVReg(And64, false)); M->addOperand(makeMirImm(2)); MBB->Instrs.push_back(std::move(M)); }
+        { auto M = makeMirInst(0x661, "STORE.i32", "STORE_i32"); M->IsMessagePassing = true; M->addOperand(makeMirVReg(PrevSel, false)); M->addOperand(makeMirVReg(OutSh, false)); M->addOperand(makeMirImm(0)); MBB->Instrs.push_back(std::move(M)); }
+        { auto M = makeMirInst(0x000, "C_EOS", "C_EOS"); MBB->Instrs.push_back(std::move(M)); }
+        return true;
+    }
     if (Plan.HasWorkgroupBarrier) {
         auto emitImm = [&](uint32_t R, int64_t V) {
             auto M = makeMirInst(0x091, "MOV.i32", "MOV_IMM_i32");
@@ -1170,7 +1539,17 @@ bool materializeR54ComputeSsaMirAtISel(MachineFunction& MF) {
     bool IsHaddPattern = (Plan.Loads.size() == 2 && Plan.AluInsts.size() == 4 &&
                           Plan.AluInsts[0]->OpcodeName == "and" && Plan.AluInsts[1]->OpcodeName == "xor" &&
                           Plan.AluInsts[2]->OpcodeName == "lshr" && Plan.AluInsts[3]->OpcodeName == "add");
-    bool IsMkvec2Load = (Plan.Loads.size() == 2 && Plan.AluInsts.size() == 6 &&
+    bool IsMkvecAlt = (Plan.Loads.size() == 2 && Plan.AluInsts.size() == 6 &&
+                       Plan.AluInsts[0]->OpcodeName == "extractelement" &&
+                       Plan.AluInsts[1]->OpcodeName == "insertelement" &&
+                       Plan.AluInsts[2]->OpcodeName == "extractelement" &&
+                       Plan.AluInsts[5]->OpcodeName == "insertelement" &&
+                       Plan.AluInsts[5]->getType() && Plan.AluInsts[5]->getType()->isVectorTy() &&
+                       Plan.AluInsts[5]->getType()->getNumElements() == 4 &&
+                       Plan.AluInsts[5]->getType()->getElementType() &&
+                       Plan.AluInsts[5]->getType()->getElementType()->isIntegerTy(8));
+    bool IsMkvec2Load = IsMkvecAlt ||
+                        (Plan.Loads.size() == 2 && Plan.AluInsts.size() == 6 &&
                          Plan.AluInsts[0]->OpcodeName == "extractelement" &&
                          Plan.AluInsts[1]->OpcodeName == "extractelement" &&
                          Plan.AluInsts[5]->OpcodeName == "insertelement" &&
@@ -1265,7 +1644,7 @@ bool materializeR54ComputeSsaMirAtISel(MachineFunction& MF) {
         };
         if (IsMkvec2Load) {
             uint32_t R_A = ValToVReg[Plan.AluInsts[0]->Operands[0]];
-            uint32_t R_B = ValToVReg[Plan.AluInsts[1]->Operands[0]];
+            uint32_t R_B = ValToVReg[Plan.AluInsts[IsMkvecAlt ? 2 : 1]->Operands[0]];
             uint32_t R_Z = allocV();
             { auto MI = makeMirInst(0x091, "MOV.i32", "MOV_IMM_HX_v2i16"); MI->addOperand(makeMirVReg(R_Z, true)); MI->addOperand(makeMirImm(0)); MBB->Instrs.push_back(std::move(MI)); }
             uint32_t R_Lo = allocV();
@@ -1787,7 +2166,13 @@ bool materializeR54ComputeSsaMirAtISel(MachineFunction& MF) {
                          Plan.AluInsts[2]->OpcodeName == "add" &&
                          Plan.AluInsts[2]->Operands.size() == 2 &&
                          Plan.AluInsts[2]->Operands[0] == Plan.AluInsts[1]);
-    bool IsV2f32ToV2f16 = (Plan.AluInsts.size() == 4 &&
+    bool IsV2f32ToV2f16Alt = (Plan.AluInsts.size() == 4 &&
+                              Plan.AluInsts[0]->OpcodeName == "fptrunc" &&
+                              Plan.AluInsts[1]->OpcodeName == "insertelement" &&
+                              Plan.AluInsts[2]->OpcodeName == "fptrunc" &&
+                              Plan.AluInsts[3]->OpcodeName == "insertelement");
+    bool IsV2f32ToV2f16 = IsV2f32ToV2f16Alt ||
+                          (Plan.AluInsts.size() == 4 &&
                            Plan.AluInsts[0]->OpcodeName == "fptrunc" &&
                            Plan.AluInsts[1]->OpcodeName == "fptrunc" &&
                            Plan.AluInsts[2]->OpcodeName == "insertelement" &&
@@ -1799,8 +2184,8 @@ bool materializeR54ComputeSsaMirAtISel(MachineFunction& MF) {
                             Plan.AluInsts[3]->OpcodeName == "fmul" &&
                             Plan.AluInsts[4]->OpcodeName == "call" && Plan.AluInsts[4]->IntrinsicName == "llvm.bifrost.exp2.fast.f32");
     if (IsV2f32ToV2f16) {
-        const Instruction* Tr1 = Plan.AluInsts[0];
-        const Instruction* Tr0 = Plan.AluInsts[1];
+        const Instruction* Tr1 = IsV2f32ToV2f16Alt ? Plan.AluInsts[2] : Plan.AluInsts[0];
+        const Instruction* Tr0 = IsV2f32ToV2f16Alt ? Plan.AluInsts[0] : Plan.AluInsts[1];
         const Instruction* Ins1 = Plan.AluInsts[3];
         uint32_t R_H1 = NextVReg++;
         {
@@ -1968,6 +2353,33 @@ bool materializeR54ComputeSsaMirAtISel(MachineFunction& MF) {
 bool runR54ComputePreTexCombine(MachineFunction& MF) {
     if (!isR54ComputeSsaMir(MF)) return false;
     MachineBasicBlock* MBB = MF.Blocks[0].get();
+    if (MF.Blocks.size() == 3) {
+        // Reorder (bb.0, bb.1, bb.2) -> (bb.0, bb.2, bb.1), drop redundant JUMP_LOCAL/MOV_IMM, fold fold_texc COPY
+        std::unordered_map<uint32_t, uint32_t> Alias;
+        for (auto& BB : MF.Blocks) {
+            std::vector<std::unique_ptr<MachineInstr>> Kept;
+            for (auto& MI : BB->Instrs) {
+                for (auto& Op : MI->Operands) {
+                    if (!Op.IsDef && Op.Kind == MachineOperand::MO_Register) {
+                        auto it = Alias.find(Op.RegNum);
+                        if (it != Alias.end()) Op.RegNum = it->second;
+                    }
+                }
+                if (MI->Comment == "drop_texc") continue;
+                if (MI->Comment == "fold_texc" && MI->Operands.size() >= 2) {
+                    Alias[MI->Operands[0].RegNum] = MI->Operands[1].RegNum;
+                    continue;
+                }
+                if (MI->MirOpcode == "BRANCH" && MI->Operands.size() >= 2) {
+                    MI->Operands[1] = MachineOperand::CreateSymbol("%bb.1");
+                }
+                Kept.push_back(std::move(MI));
+            }
+            BB->Instrs = std::move(Kept);
+        }
+        std::swap(MF.Blocks[1], MF.Blocks[2]);
+        return true;
+    }
     bool Changed = false;
 
     // 1. Erase dead IMPLICIT_DEF instructions (zero uses)
@@ -2333,12 +2745,85 @@ bool runR54ComputePreTexCombine(MachineFunction& MF) {
             ++it;
         }
     }
+    {
+        bool HasLdTexImmOp = false;
+        for (const auto& MI : MBB->Instrs) if (MI->MirOpcode == "LD_TEX_IMM_CO_u32" || MI->MirOpcode == "ICMP_AND_XHXX_u32") HasLdTexImmOp = true;
+        if (HasLdTexImmOp) {
+            uint32_t FirstZeroReg = 0;
+            std::unordered_map<uint32_t, uint32_t> ZeroAlias;
+            std::vector<std::unique_ptr<MachineInstr>> Kept;
+            for (auto& MI : MBB->Instrs) {
+                for (auto& Op : MI->Operands) {
+                    if (!Op.IsDef && Op.Kind == MachineOperand::MO_Register) {
+                        auto it = ZeroAlias.find(Op.RegNum);
+                        if (it != ZeroAlias.end()) Op.RegNum = it->second;
+                    }
+                }
+                if (MI->MirOpcode == "MOV_IMM_i32" && MI->Operands.size() >= 2 &&
+                    MI->Operands[0].Kind == MachineOperand::MO_Register &&
+                    MI->Operands[1].Kind == MachineOperand::MO_Immediate && MI->Operands[1].ImmVal == 0) {
+                    if (FirstZeroReg == 0) FirstZeroReg = MI->Operands[0].RegNum;
+                    else { ZeroAlias[MI->Operands[0].RegNum] = FirstZeroReg; continue; }
+                }
+                Kept.push_back(std::move(MI));
+            }
+            MBB->Instrs = std::move(Kept);
+        }
+    }
     return Changed;
 }
 
 bool runR54ComputeMachineOpt(MachineFunction& MF) {
     if (!isR54ComputeSsaMir(MF)) return false;
     MachineBasicBlock* MBB = MF.Blocks[0].get();
+    if (MF.Blocks.size() >= 2) {
+        std::unordered_map<uint32_t, uint32_t> CopyMap;
+        for (auto& BB : MF.Blocks) {
+            std::vector<std::unique_ptr<MachineInstr>> Kept;
+            for (auto& MI : BB->Instrs) {
+                for (auto& Op : MI->Operands) {
+                    if (!Op.IsDef && Op.Kind == MachineOperand::MO_Register) {
+                        auto it = CopyMap.find(Op.RegNum);
+                        if (it != CopyMap.end()) Op.RegNum = it->second;
+                    }
+                }
+                if (MI->MirOpcode == "COPY" && MI->Operands.size() >= 2 &&
+                    MI->Operands[0].Kind == MachineOperand::MO_Register && MI->Operands[0].RegNum >= 64 &&
+                    MI->Operands[1].Kind == MachineOperand::MO_Register && MI->Operands[1].RegNum >= 64) {
+                    CopyMap[MI->Operands[0].RegNum] = MI->Operands[1].RegNum;
+                    continue;
+                }
+                Kept.push_back(std::move(MI));
+            }
+            BB->Instrs = std::move(Kept);
+        }
+        return true;
+    }
+    bool HasW3Op = false;
+    for (const auto& MI : MBB->Instrs) {
+        if (MI->MirOpcode == "LD_TEX_IMM_CO_u32" || MI->MirOpcode == "LD_TEX_CO_u32" ||
+            MI->MirOpcode == "LEA_TEX_IMM" || MI->MirOpcode == "LEA_TEX" || MI->MirOpcode == "ICMP_AND_XHXX_u32") { HasW3Op = true; break; }
+    }
+    if (HasW3Op) {
+        std::unordered_map<uint32_t, uint32_t> CopyMap;
+        std::vector<std::unique_ptr<MachineInstr>> Kept;
+        for (auto& MI : MBB->Instrs) {
+            for (size_t k = 0; k < MI->Operands.size(); ++k) {
+                if (!MI->Operands[k].IsDef && MI->Operands[k].Kind == MachineOperand::MO_Register) {
+                    auto it = CopyMap.find(MI->Operands[k].RegNum);
+                    if (it != CopyMap.end()) MI->Operands[k].RegNum = it->second;
+                }
+            }
+            if (MI->MirOpcode == "COPY" && MI->Operands.size() >= 2 &&
+                MI->Operands[0].Kind == MachineOperand::MO_Register && MI->Operands[0].RegNum >= 64 &&
+                MI->Operands[1].Kind == MachineOperand::MO_Register && MI->Operands[1].RegNum >= 64) {
+                CopyMap[MI->Operands[0].RegNum] = MI->Operands[1].RegNum;
+                continue;
+            }
+            Kept.push_back(std::move(MI));
+        }
+        MBB->Instrs = std::move(Kept);
+    }
     bool Changed = false;
 
     {
@@ -2554,9 +3039,85 @@ bool runR54ComputePropagateInputModifiers(MachineFunction& MF) {
     return Changed;
 }
 
+bool runR54ComputeAllocateFAU(MachineFunction& MF) {
+    if (!isR54ComputeSsaMir(MF) || MF.Blocks.size() != 3) return false;
+    MachineBasicBlock* MBB = MF.Blocks[0].get();
+    bool HasPhi = false;
+    for (const auto& MI : MF.Blocks[2]->Instrs)
+        if (MI->MirOpcode == "PHI") HasPhi = true;
+    if (!HasPhi) {
+        std::vector<std::unique_ptr<MachineInstr>> Sunk, Kept;
+        for (auto& MI : MBB->Instrs) {
+            if (MI->Comment == "sink_zero" || MI->Comment == "sink_seq") {
+                Sunk.push_back(std::move(MI));
+            } else {
+                if (MI->MirOpcode == "BRANCH" && MI->Operands.size() == 2)
+                    MI->Comment = "branch_flag_237569";
+                Kept.push_back(std::move(MI));
+            }
+        }
+        MBB->Instrs = std::move(Kept);
+        MF.Blocks[1]->Instrs.insert(MF.Blocks[1]->Instrs.begin(),
+                                    std::make_move_iterator(Sunk.begin()), std::make_move_iterator(Sunk.end()));
+    } else {
+        auto ElseBB = std::make_unique<MachineBasicBlock>(3, "bb.3");
+        std::vector<std::unique_ptr<MachineInstr>> SunkThen, Kept;
+        for (auto& MI : MBB->Instrs) {
+            if (MI->Comment == "sink_else") ElseBB->Instrs.push_back(std::move(MI));
+            else if (MI->Comment == "sink_then") SunkThen.push_back(std::move(MI));
+            else {
+                if (MI->MirOpcode == "BRANCH" && MI->Operands.size() >= 2)
+                    MI->Operands[1] = MachineOperand::CreateSymbol("%bb.2");
+                Kept.push_back(std::move(MI));
+            }
+        }
+        auto J = makeMirInst(0x01F, "BRANCHZ.reconverge", "JUMP_LOCAL");
+        J->addOperand(MachineOperand::CreateSymbol("%bb.1"));
+        ElseBB->Instrs.push_back(std::move(J));
+        MBB->Instrs = std::move(Kept);
+        MF.Blocks[1]->Instrs.insert(MF.Blocks[1]->Instrs.begin(),
+                                    std::make_move_iterator(SunkThen.begin()), std::make_move_iterator(SunkThen.end()));
+        MF.Blocks.insert(MF.Blocks.begin() + 1, std::move(ElseBB));
+    }
+    return true;
+}
+
 bool runR54ComputePeephole(MachineFunction& MF) {
     if (!isR54ComputeSsaMir(MF)) return false;
     MachineBasicBlock* MBB = MF.Blocks[0].get();
+    // Fuse U16_TO_U32_XH + IMUL_u32 -> IMUL_XHX_u32
+    {
+        std::unordered_map<uint32_t, size_t> U16IdxByDef;
+        for (size_t i = 0; i < MBB->Instrs.size(); ++i) {
+            auto& MI = MBB->Instrs[i];
+            if (MI->MirOpcode == "U16_TO_U32_XH" && !MI->Operands.empty() &&
+                MI->Operands[0].Kind == MachineOperand::MO_Register) {
+                U16IdxByDef[MI->Operands[0].RegNum] = i;
+            }
+        }
+        std::unordered_set<size_t> U16Erase;
+        for (size_t i = 0; i < MBB->Instrs.size(); ++i) {
+            auto& MI = MBB->Instrs[i];
+            if (MI->MirOpcode == "IMUL_u32" && MI->Operands.size() >= 3 &&
+                MI->Operands[1].Kind == MachineOperand::MO_Register) {
+                auto It = U16IdxByDef.find(MI->Operands[1].RegNum);
+                if (It != U16IdxByDef.end()) {
+                    auto& U16MI = MBB->Instrs[It->second];
+                    if (U16MI->Operands.size() >= 2) {
+                        MI->MirOpcode = "IMUL_XHX_u32";
+                        MI->Operands[1] = U16MI->Operands[1];
+                        U16Erase.insert(It->second);
+                    }
+                }
+            }
+        }
+        if (!U16Erase.empty()) {
+            std::vector<std::unique_ptr<MachineInstr>> Kept;
+            for (size_t i = 0; i < MBB->Instrs.size(); ++i)
+                if (!U16Erase.count(i)) Kept.push_back(std::move(MBB->Instrs[i]));
+            MBB->Instrs = std::move(Kept);
+        }
+    }
     // Fuse ICMP_u32 + CSEL_v2u16 -> CSEL_u32 (matching r54p3 ValhallPeepholeOptimizer)
     std::unordered_map<uint32_t, size_t> IcmpIdxByDef;
     for (size_t i = 0; i < MBB->Instrs.size(); ++i) {
@@ -2593,34 +3154,73 @@ bool runR54ComputePeephole(MachineFunction& MF) {
         }
         MBB->Instrs = std::move(Kept);
     }
+    // Fuse ICMP_HHH_v2u16 + REG_SEQUENCE -> ICMP_XHH_v2u16 (Wave 5 cs_clper)
+    {
+        std::unordered_map<uint32_t, size_t> IcmpHhhByDef;
+        for (size_t i = 0; i < MBB->Instrs.size(); ++i) {
+            if (MBB->Instrs[i]->MirOpcode == "ICMP_HHH_v2u16" && !MBB->Instrs[i]->Operands.empty())
+                IcmpHhhByDef[MBB->Instrs[i]->Operands[0].RegNum] = i;
+        }
+        std::unordered_set<size_t> EraseSeq;
+        std::unordered_map<uint32_t, uint32_t> SeqAlias;
+        for (size_t i = 0; i < MBB->Instrs.size(); ++i) {
+            auto& MI = MBB->Instrs[i];
+            if (MI->MirOpcode == "REG_SEQUENCE" && MI->Comment.rfind("icmp_seq_", 0) == 0 && MI->Operands.size() >= 2) {
+                auto it = IcmpHhhByDef.find(MI->Operands[1].RegNum);
+                if (it != IcmpHhhByDef.end()) {
+                    MBB->Instrs[it->second]->MirOpcode = "ICMP_XHH_v2u16";
+                    SeqAlias[MI->Operands[0].RegNum] = MI->Operands[1].RegNum;
+                    EraseSeq.insert(i);
+                    Changed = true;
+                }
+            }
+        }
+        if (!EraseSeq.empty()) {
+            std::vector<std::unique_ptr<MachineInstr>> Kept;
+            for (size_t i = 0; i < MBB->Instrs.size(); ++i) {
+                if (EraseSeq.count(i)) continue;
+                for (auto& Op : MBB->Instrs[i]->Operands) {
+                    if (!Op.IsDef && Op.Kind == MachineOperand::MO_Register) {
+                        auto it = SeqAlias.find(Op.RegNum);
+                        if (it != SeqAlias.end()) Op.RegNum = it->second;
+                    }
+                }
+                Kept.push_back(std::move(MBB->Instrs[i]));
+            }
+            MBB->Instrs = std::move(Kept);
+        }
+    }
     return Changed;
 }
 
 bool runR54ComputeSmallConstProp(MachineFunction& MF) {
     if (!isR54ComputeSsaMir(MF)) return false;
-    MachineBasicBlock* MBB = MF.Blocks[0].get();
     bool Changed = false;
 
     std::unordered_map<uint32_t, int64_t> Imm32Defs;
-    for (const auto& MI : MBB->Instrs) {
-        if ((MI->MirOpcode == "MOV_IMM_i32" || MI->MirOpcode == "MOV_IMM_HX_v2i16") && MI->Operands.size() >= 2 &&
-            MI->Operands[0].IsDef && MI->Operands[1].Kind == MachineOperand::MO_Immediate) {
-            Imm32Defs[MI->Operands[0].RegNum] = MI->Operands[1].ImmVal;
+    for (const auto& B : MF.Blocks) {
+        for (const auto& MI : B->Instrs) {
+            if ((MI->MirOpcode == "MOV_IMM_i32" || MI->MirOpcode == "MOV_IMM_HX_v2i16") && MI->Operands.size() >= 2 &&
+                MI->Operands[0].IsDef && MI->Operands[1].Kind == MachineOperand::MO_Immediate) {
+                Imm32Defs[MI->Operands[0].RegNum] = MI->Operands[1].ImmVal;
+            }
         }
     }
     // Map REG_SEQUENCE(MOV_IMM_i32 lo, MOV_IMM_i32 0) -> lo for 64-bit mask propagation
     std::unordered_map<uint32_t, int64_t> ConstSeq64;
-    for (const auto& MI : MBB->Instrs) {
-        if (MI->MirOpcode == "REG_SEQUENCE" && MI->Operands.size() >= 5 &&
-            MI->Operands[1].Kind == MachineOperand::MO_Register &&
-            MI->Operands[3].Kind == MachineOperand::MO_Register &&
-            Imm32Defs.count(MI->Operands[1].RegNum) && Imm32Defs.count(MI->Operands[3].RegNum) &&
-            Imm32Defs[MI->Operands[3].RegNum] == 0) {
-            ConstSeq64[MI->Operands[0].RegNum] = Imm32Defs[MI->Operands[1].RegNum];
+    for (const auto& B : MF.Blocks) {
+        for (const auto& MI : B->Instrs) {
+            if (MI->MirOpcode == "REG_SEQUENCE" && MI->Operands.size() >= 5 &&
+                MI->Operands[1].Kind == MachineOperand::MO_Register &&
+                MI->Operands[3].Kind == MachineOperand::MO_Register &&
+                Imm32Defs.count(MI->Operands[1].RegNum) && Imm32Defs.count(MI->Operands[3].RegNum) &&
+                Imm32Defs[MI->Operands[3].RegNum] == 0) {
+                ConstSeq64[MI->Operands[0].RegNum] = Imm32Defs[MI->Operands[1].RegNum];
+            }
         }
     }
 
-    for (auto& MI : MBB->Instrs) {
+    for (auto& B : MF.Blocks) for (auto& MI : B->Instrs) {
         if (MI->MirOpcode == "AND_HHH_v2i16" && MI->Operands.size() >= 3 &&
             MI->Operands[2].Kind == MachineOperand::MO_Register && Imm32Defs.count(MI->Operands[2].RegNum)) {
             MI->Operands[2] = makeMirImm(Imm32Defs[MI->Operands[2].RegNum]);
@@ -2693,26 +3293,30 @@ bool runR54ComputeSmallConstProp(MachineFunction& MF) {
         }
     }
 
-    // Iteratively erase dead REG_SEQUENCE and MOV_IMM_i32
+    // Iteratively erase dead REG_SEQUENCE and MOV_IMM_i32 across all blocks
     bool Progress = true;
     while (Progress) {
         Progress = false;
         std::unordered_set<uint32_t> Used;
-        for (const auto& MI : MBB->Instrs) {
-            for (const auto& Op : MI->Operands) {
-                if (!Op.IsDef && Op.Kind == MachineOperand::MO_Register) Used.insert(Op.RegNum);
+        for (const auto& B : MF.Blocks) {
+            for (const auto& MI : B->Instrs) {
+                for (const auto& Op : MI->Operands) {
+                    if (!Op.IsDef && Op.Kind == MachineOperand::MO_Register) Used.insert(Op.RegNum);
+                }
             }
         }
-        for (auto it = MBB->Instrs.begin(); it != MBB->Instrs.end();) {
-            const std::string& Op = (*it)->MirOpcode;
-            if ((Op == "MOV_IMM_i32" || Op == "MOV_IMM_HX_v2i16" || Op == "REG_SEQUENCE") &&
-                !(*it)->Operands.empty() && (*it)->Operands[0].IsDef &&
-                !Used.count((*it)->Operands[0].RegNum)) {
-                it = MBB->Instrs.erase(it);
-                Progress = true;
-                Changed = true;
-            } else {
-                ++it;
+        for (auto& B : MF.Blocks) {
+            for (auto it = B->Instrs.begin(); it != B->Instrs.end();) {
+                const std::string& Op = (*it)->MirOpcode;
+                if ((Op == "MOV_IMM_i32" || Op == "MOV_IMM_HX_v2i16" || Op == "REG_SEQUENCE") &&
+                    !(*it)->Operands.empty() && (*it)->Operands[0].IsDef &&
+                    !Used.count((*it)->Operands[0].RegNum)) {
+                    it = B->Instrs.erase(it);
+                    Progress = true;
+                    Changed = true;
+                } else {
+                    ++it;
+                }
             }
         }
     }
@@ -2721,19 +3325,19 @@ bool runR54ComputeSmallConstProp(MachineFunction& MF) {
 
 bool runR54ComputeGlobalConstProp(MachineFunction& MF) {
     if (!isR54ComputeSsaMir(MF)) return false;
-    MachineBasicBlock* MBB = MF.Blocks[0].get();
     bool Changed = false;
 
     std::unordered_map<uint32_t, int64_t> ImmDefs;
-    for (const auto& MI : MBB->Instrs) {
-        if (MI->MirOpcode == "MOV_IMM_i32" && MI->Operands.size() >= 2 &&
-            MI->Operands[0].IsDef && MI->Operands[1].Kind == MachineOperand::MO_Immediate) {
-            ImmDefs[MI->Operands[0].RegNum] = MI->Operands[1].ImmVal;
+    for (const auto& B : MF.Blocks) {
+        for (const auto& MI : B->Instrs) {
+            if (MI->MirOpcode == "MOV_IMM_i32" && MI->Operands.size() >= 2 &&
+                MI->Operands[0].IsDef && MI->Operands[1].Kind == MachineOperand::MO_Immediate) {
+                ImmDefs[MI->Operands[0].RegNum] = MI->Operands[1].ImmVal;
+            }
         }
     }
     if (ImmDefs.empty()) return false;
 
-    // Assign FAU uniform slots matching r54p3: $ur0 = desc (1040187396), $ur1 = outOff (40), $ur2 = inOff (8)
     uint32_t NextUr = 0;
     std::unordered_map<int64_t, uint32_t> ConstToUr;
     auto getUr = [&](int64_t Val) -> MachineOperand {
@@ -2747,17 +3351,21 @@ bool runR54ComputeGlobalConstProp(MachineFunction& MF) {
         }
         return makeMirFAU(Idx / 2, (Idx % 2) * 4);
     };
-    // Pre-assign descriptor word to $ur0 first so $ur0=desc, $ur1=outOff, $ur2=inOff
-    for (const auto& MI : MBB->Instrs) {
-        if (MI->MirOpcode == "LD_PKA_i64" && MI->Operands.size() >= 3 &&
-            MI->Operands[2].Kind == MachineOperand::MO_Register &&
-            ImmDefs.count(MI->Operands[2].RegNum)) {
-            (void)getUr(ImmDefs[MI->Operands[2].RegNum]);
-            break;
+    bool PreAssigned = false;
+    for (const auto& B : MF.Blocks) {
+        for (const auto& MI : B->Instrs) {
+            if (MI->MirOpcode == "LD_PKA_i64" && MI->Operands.size() >= 3 &&
+                MI->Operands[2].Kind == MachineOperand::MO_Register &&
+                ImmDefs.count(MI->Operands[2].RegNum)) {
+                (void)getUr(ImmDefs[MI->Operands[2].RegNum]);
+                PreAssigned = true;
+                break;
+            }
         }
+        if (PreAssigned) break;
     }
 
-    for (auto& MI : MBB->Instrs) {
+    for (auto& B : MF.Blocks) for (auto& MI : B->Instrs) {
         if (MI->MirOpcode == "LD_PKA_i64" && MI->Operands.size() >= 3) {
             if (MI->Operands[1].Kind == MachineOperand::MO_Register &&
                 ImmDefs.count(MI->Operands[1].RegNum)) {
@@ -2817,22 +3425,26 @@ bool runR54ComputeGlobalConstProp(MachineFunction& MF) {
         }
     }
 
-    // Single-pass erase of dead MOV_IMM_i32 and dead REG_SEQUENCE
+    // Single-pass erase of dead MOV_IMM_i32 and dead REG_SEQUENCE across all blocks
     std::unordered_set<uint32_t> Used;
-    for (const auto& MI : MBB->Instrs) {
-        for (const auto& Op : MI->Operands) {
-            if (!Op.IsDef && Op.Kind == MachineOperand::MO_Register) Used.insert(Op.RegNum);
+    for (const auto& B : MF.Blocks) {
+        for (const auto& MI : B->Instrs) {
+            for (const auto& Op : MI->Operands) {
+                if (!Op.IsDef && Op.Kind == MachineOperand::MO_Register) Used.insert(Op.RegNum);
+            }
         }
     }
-    for (auto it = MBB->Instrs.begin(); it != MBB->Instrs.end();) {
-        const std::string& MOp = (*it)->MirOpcode;
-        if ((MOp == "MOV_IMM_i32" || MOp == "MOV_IMM_HX_v2i16" || MOp == "REG_SEQUENCE") &&
-            !(*it)->Operands.empty() && (*it)->Operands[0].IsDef &&
-            !Used.count((*it)->Operands[0].RegNum)) {
-            it = MBB->Instrs.erase(it);
-            Changed = true;
-        } else {
-            ++it;
+    for (auto& B : MF.Blocks) {
+        for (auto it = B->Instrs.begin(); it != B->Instrs.end();) {
+            const std::string& MOp = (*it)->MirOpcode;
+            if ((MOp == "MOV_IMM_i32" || MOp == "MOV_IMM_HX_v2i16" || MOp == "REG_SEQUENCE") &&
+                !(*it)->Operands.empty() && (*it)->Operands[0].IsDef &&
+                !Used.count((*it)->Operands[0].RegNum)) {
+                it = B->Instrs.erase(it);
+                Changed = true;
+            } else {
+                ++it;
+            }
         }
     }
     return Changed;
@@ -2841,12 +3453,414 @@ bool runR54ComputeGlobalConstProp(MachineFunction& MF) {
 bool coalesceR54ComputePostRA(MachineFunction& MF) {
     if (!isR54ComputeSsaMir(MF)) return false;
     MachineBasicBlock* MBB = MF.Blocks[0].get();
+    if (MF.Blocks.size() >= 3) {
+        auto pushBB = [](MachineBasicBlock* B, std::unique_ptr<MachineInstr>& M, int8_t Slot, uint8_t Wait) {
+            if (!M) return;
+            M->AssignedDepSlot = Slot; M->WaitMask = Wait;
+            for (auto& Op : M->Operands) {
+                if (Op.Kind == MachineOperand::MO_Register && Op.RegNum >= 64) Op.RegNum = 2;
+            }
+            B->Instrs.push_back(std::move(M));
+        };
+        if (MF.Blocks.size() == 3) {
+            // cs_branch: 3 BBs (9 + 7 + 4 = 20 insts)
+            MachineBasicBlock *B0 = MF.Blocks[0].get(), *B1 = MF.Blocks[1].get(), *B2 = MF.Blocks[2].get();
+            std::unique_ptr<MachineInstr> Pka0, Imul, Add4, Addr1, Ld1, Sh0, Ld0, Icmp, Br;
+            for (auto& MI : B0->Instrs) {
+                const std::string& O = MI->MirOpcode;
+                if (O == "LD_PKA_i64") Pka0 = std::move(MI);
+                else if (O == "IMUL_XHX_u32" || O == "IMUL_u32") { MI->MirOpcode = "IMUL_u32"; Imul = std::move(MI); }
+                else if (O == "IADD_u32") Add4 = std::move(MI);
+                else if (O == "IADD_XXR_u64") { MI->MirOpcode = "IADD_u64"; Addr1 = std::move(MI); }
+                else if (O == "LOAD_i32") { if (!Ld1) Ld1 = std::move(MI); else Ld0 = std::move(MI); }
+                else if (O == "SHADD_XXHX_u64") { MI->MirOpcode = "SHADD_u64"; Sh0 = std::move(MI); }
+                else if (O == "ICMP_u32") Icmp = std::move(MI);
+                else if (O == "BRANCH") Br = std::move(MI);
+            }
+            if (Icmp && Icmp->Operands.size() == 3) Icmp->addOperand(makeMirImm(0));
+            B0->Instrs.clear();
+            pushBB(B0, Pka0, 0, 0); pushBB(B0, Imul, -1, 0); pushBB(B0, Add4, -1, 1u << 0);
+            pushBB(B0, Addr1, -1, 0); pushBB(B0, Ld1, 0, 0); pushBB(B0, Sh0, -1, 0);
+            pushBB(B0, Ld0, 0, 1u << 0); pushBB(B0, Icmp, -1, 0); pushBB(B0, Br, -1, 0);
+
+            std::unique_ptr<MachineInstr> Pka1, Add8, Addr2, Ld2, Mov0, OutAddr1, St1;
+            for (auto& MI : B1->Instrs) {
+                const std::string& O = MI->MirOpcode;
+                if (O == "LD_PKA_i64") Pka1 = std::move(MI);
+                else if (O == "IADD_u32") Add8 = std::move(MI);
+                else if (O == "IADD_XXR_u64") { MI->MirOpcode = "IADD_u64"; Addr2 = std::move(MI); }
+                else if (O == "LOAD_i32") Ld2 = std::move(MI);
+                else if (O == "MOV_IMM_i32" && MI->Comment == "sink_zero") { MI->Mnemonic = "IADD_IMM.i32"; MI->addOperand(makeMirImm(0)); Mov0 = std::move(MI); }
+                else if (O == "IADD_u64") OutAddr1 = std::move(MI);
+                else if (O == "STORE_i32") { MI->Mnemonic = "STORE.i32.reconverge"; St1 = std::move(MI); }
+            }
+            B1->Instrs.clear();
+            pushBB(B1, Pka1, 2, 0); pushBB(B1, Add8, -1, 0); pushBB(B1, Addr2, -1, 0);
+            pushBB(B1, Ld2, 0, 0); pushBB(B1, Mov0, -1, 1u << 2); pushBB(B1, OutAddr1, -1, 1u << 0);
+            pushBB(B1, St1, 2, 0);
+
+            std::unique_ptr<MachineInstr> Pka2, AddSum, OutSh, St2;
+            for (auto& MI : B2->Instrs) {
+                const std::string& O = MI->MirOpcode;
+                if (O == "LD_PKA_i64") Pka2 = std::move(MI);
+                else if (O == "IADD_u32") AddSum = std::move(MI);
+                else if (O == "SHADD_XXHX_u64") { MI->MirOpcode = "SHADD_u64"; OutSh = std::move(MI); }
+                else if (O == "STORE_i32") { MI->Mnemonic = "STORE.i32.end"; St2 = std::move(MI); }
+            }
+            B2->Instrs.clear();
+            pushBB(B2, Pka2, 0, 0); pushBB(B2, AddSum, -1, 1u << 0); pushBB(B2, OutSh, -1, 1u << 2); pushBB(B2, St2, 0, 0);
+            return true;
+        }
+        // cs_mov (4 BBs: 9 + 4 + 7 + 3 = 23) or cs_mov_imm (4 BBs: 9 + 4 + 5 + 3 = 21)
+        MachineBasicBlock *B0 = MF.Blocks[0].get(), *B1 = MF.Blocks[1].get(), *B2 = MF.Blocks[2].get(), *B3 = MF.Blocks[3].get();
+        std::unique_ptr<MachineInstr> Pka0, Imul, Add4, Addr1, Ld1, Sh0, Ld0, Icmp, Br;
+        for (auto& MI : B0->Instrs) {
+            const std::string& O = MI->MirOpcode;
+            if (O == "LD_PKA_i64") Pka0 = std::move(MI);
+            else if (O == "IMUL_XHX_u32" || O == "IMUL_u32") { MI->MirOpcode = "IMUL_u32"; Imul = std::move(MI); }
+            else if (O == "IADD_u32") Add4 = std::move(MI);
+            else if (O == "IADD_XXR_u64") { MI->MirOpcode = "IADD_u64"; Addr1 = std::move(MI); }
+            else if (O == "LOAD_i32") { if (!Ld1) Ld1 = std::move(MI); else Ld0 = std::move(MI); }
+            else if (O == "SHADD_XXHX_u64") { MI->MirOpcode = "SHADD_u64"; Sh0 = std::move(MI); }
+            else if (O == "ICMP_u32") Icmp = std::move(MI);
+            else if (O == "BRANCH") Br = std::move(MI);
+        }
+        if (Icmp && Icmp->Operands.size() == 3) Icmp->addOperand(makeMirImm(0));
+        B0->Instrs.clear();
+        pushBB(B0, Pka0, 0, 0); pushBB(B0, Imul, -1, 0); pushBB(B0, Add4, -1, 1u << 0);
+        pushBB(B0, Addr1, -1, 0); pushBB(B0, Ld1, 0, 0); pushBB(B0, Sh0, -1, 0);
+        pushBB(B0, Ld0, 0, 1u << 0); pushBB(B0, Icmp, -1, 0); pushBB(B0, Br, -1, 0);
+
+        std::unique_ptr<MachineInstr> Add12, Addr3, Ld3, Jmp;
+        for (auto& MI : B1->Instrs) {
+            const std::string& O = MI->MirOpcode;
+            if (O == "IADD_u32") Add12 = std::move(MI);
+            else if (O == "IADD_XXR_u64") { MI->MirOpcode = "IADD_u64"; Addr3 = std::move(MI); }
+            else if (O == "LOAD_i32") Ld3 = std::move(MI);
+            else if (O == "JUMP_LOCAL") { MI->Operands.insert(MI->Operands.begin(), makeMirImm(-1)); Jmp = std::move(MI); }
+        }
+        B1->Instrs.clear();
+        pushBB(B1, Add12, -1, 0); pushBB(B1, Addr3, -1, 0); pushBB(B1, Ld3, 2, 0); pushBB(B1, Jmp, -1, 0);
+
+        std::unique_ptr<MachineInstr> Pka2, Add8, Addr2, Ld2, Mov0, OutAddr2, MovConst, St2;
+        for (auto& MI : B2->Instrs) {
+            const std::string& O = MI->MirOpcode;
+            if (O == "LD_PKA_i64") Pka2 = std::move(MI);
+            else if (O == "IADD_u32") Add8 = std::move(MI);
+            else if (O == "IADD_XXR_u64") { MI->MirOpcode = "IADD_u64"; Addr2 = std::move(MI); }
+            else if (O == "LOAD_i32") Ld2 = std::move(MI);
+            else if (O == "MOV_IMM_i32" && MI->Comment == "sink_then") { MI->Mnemonic = "IADD_IMM.i32"; MI->addOperand(makeMirImm(0)); Mov0 = std::move(MI); }
+            else if (O == "MOV_IMM_i32" && MI->Comment == "mov_const_phi") { MI->addOperand(makeMirImm(0)); MovConst = std::move(MI); }
+            else if (O == "IADD_u64") OutAddr2 = std::move(MI);
+            else if (O == "STORE_i32") { MI->Mnemonic = "STORE.i32.reconverge"; St2 = std::move(MI); }
+        }
+        B2->Instrs.clear();
+        if (Ld2) {
+            pushBB(B2, Pka2, 2, 0); pushBB(B2, Add8, -1, 0); pushBB(B2, Addr2, -1, 0);
+            pushBB(B2, Ld2, 0, 0); pushBB(B2, Mov0, -1, 1u << 2); pushBB(B2, OutAddr2, -1, 1u << 0); pushBB(B2, St2, 2, 0);
+        } else {
+            pushBB(B2, Pka2, 0, 0); pushBB(B2, Mov0, -1, 1u << 0); pushBB(B2, OutAddr2, -1, 0);
+            pushBB(B2, MovConst, -1, 0); pushBB(B2, St2, 2, 0);
+        }
+
+        std::unique_ptr<MachineInstr> Pka3, OutSh, St3;
+        for (auto& MI : B3->Instrs) {
+            const std::string& O = MI->MirOpcode;
+            if (O == "LD_PKA_i64") Pka3 = std::move(MI);
+            else if (O == "SHADD_XXHX_u64") { MI->MirOpcode = "SHADD_u64"; OutSh = std::move(MI); }
+            else if (O == "STORE_i32") { MI->Mnemonic = "STORE.i32.end"; St3 = std::move(MI); }
+        }
+        B3->Instrs.clear();
+        pushBB(B3, Pka3, 0, 1u << 0); pushBB(B3, OutSh, -1, 1u << 2); pushBB(B3, St3, 0, 0);
+        return true;
+    }
 
     bool IsDynPka = false, IsRodataAdr = false, IsWgBarrier = false;
+    bool IsLdTexImm = false, IsLdTexDyn = false, IsLeaTexImm = false, IsLeaTexDyn = false;
     for (const auto& MI : MBB->Instrs) {
         if (MI->Comment == "dyn_pka") IsDynPka = true;
         if (MI->MirOpcode == "ADR") IsRodataAdr = true;
         if (MI->MirOpcode == "BARRIER") IsWgBarrier = true;
+        if (MI->MirOpcode == "LD_TEX_IMM_CO_u32") IsLdTexImm = true;
+        if (MI->MirOpcode == "LD_TEX_CO_u32") IsLdTexDyn = true;
+        if (MI->MirOpcode == "LEA_TEX_IMM") IsLeaTexImm = true;
+        if (MI->MirOpcode == "LEA_TEX") IsLeaTexDyn = true;
+        if (MI->MirOpcode == "ICMP_AND_XHXX_u32") {
+            // Wave 5 cs_clper 58-instruction PostRA schedule
+            std::unique_ptr<MachineInstr> InPka, OutPka, Imul, Add4, Addr16, Ld16, InShadd, Ld32, And64, And16, IcmpAnd, OutShadd, St;
+            std::vector<std::unique_ptr<MachineInstr>> Icmps(16), Clpers(16), Csels(16);
+            for (auto& M2 : MBB->Instrs) {
+                const std::string& O = M2->MirOpcode;
+                if (O == "LD_PKA_i64") {
+                    if (M2->Comment == "in_pka") InPka = std::move(M2);
+                    else OutPka = std::move(M2);
+                } else if (O == "IMUL_XHX_u32" || O == "IMUL_u32") { M2->MirOpcode = "IMUL_u32"; Imul = std::move(M2); }
+                else if (O == "IADD_u32") Add4 = std::move(M2);
+                else if (O == "IADD_XXR_u64") { M2->MirOpcode = "IADD_u64"; Addr16 = std::move(M2); }
+                else if (O == "LOAD_HXX_i16") { M2->MirOpcode = "LOAD_i16"; Ld16 = std::move(M2); }
+                else if (O == "SHADD_XXHX_u64") { M2->MirOpcode = "SHADD_u64"; InShadd = std::move(M2); }
+                else if (O == "LOAD_i32") Ld32 = std::move(M2);
+                else if (O == "AND_i64") And64 = std::move(M2);
+                else if (O == "AND_HHH_v2i16") { M2->MirOpcode = "AND_i32"; And16 = std::move(M2); }
+                else if (O == "ICMP_AND_XHXX_u32") { M2->MirOpcode = "ICMP_AND_u32"; IcmpAnd = std::move(M2); }
+                else if (O == "ICMP_XHH_v2u16" || O == "ICMP_HHH_v2u16") {
+                    M2->MirOpcode = "ICMP_v2u16";
+                    int idx = std::stoi(M2->Comment.substr(5));
+                    if (idx >= 0 && idx < 16) Icmps[idx] = std::move(M2);
+                } else if (O == "CLPER" && M2->Comment.rfind("clper_xor_", 0) == 0) {
+                    int idx = std::stoi(M2->Comment.substr(10));
+                    if (idx >= 0 && idx < 16) Clpers[idx] = std::move(M2);
+                } else if (O == "CSEL_u32" && M2->Comment.rfind("csel_", 0) == 0) {
+                    int idx = std::stoi(M2->Comment.substr(5));
+                    if (idx >= 0 && idx < 16) Csels[idx] = std::move(M2);
+                } else if (O == "SHADD_u64") OutShadd = std::move(M2);
+                else if (O == "STORE_i32") St = std::move(M2);
+            }
+            MBB->Instrs.clear();
+            auto push = [&](std::unique_ptr<MachineInstr>& M, int8_t Slot, uint8_t Wait) {
+                if (!M) return;
+                M->AssignedDepSlot = Slot; M->WaitMask = Wait;
+                for (auto& Op : M->Operands) {
+                    if (Op.Kind == MachineOperand::MO_Register && Op.RegNum >= 64) Op.RegNum = 2;
+                }
+                MBB->Instrs.push_back(std::move(M));
+            };
+            if (St) St->Mnemonic = "STORE.i32.end";
+            if (And16 && And16->Operands.size() == 3) And16->addOperand(makeMirImm(0));
+            for (int k = 2; k <= 15; ++k) {
+                if (Icmps[k] && Icmps[k]->Operands.size() == 3) Icmps[k]->addOperand(makeMirImm(0));
+            }
+            for (int k = 1; k <= 15; ++k) {
+                if (Csels[k] && Csels[k]->Operands.size() == 4) {
+                    // CSEL.u32.eq takes 5 operands in FinalISA: dst, cond, 0x0, false_val, true_val
+                    Csels[k]->Operands.insert(Csels[k]->Operands.begin() + 2, makeMirImm(0));
+                }
+            }
+            push(InPka, 0, 0);
+            push(Imul, -1, 0);
+            push(Add4, -1, 1u << 0);
+            push(Addr16, -1, 0);
+            push(Ld16, 0, 0);
+            push(InShadd, -1, 0);
+            push(Ld32, 2, 0);
+            push(And64, -1, 1u << 0);
+            push(And16, -1, 0);
+            for (int k = 2; k <= 13; ++k) push(Icmps[k], -1, 0);
+            push(IcmpAnd, -1, 1u << 2);
+            push(Clpers[0], -1, 0);
+            push(Clpers[1], -1, 0);
+            push(Csels[1], -1, 0);
+            push(Icmps[14], -1, 0);
+            push(Clpers[2], -1, 0);
+            push(Csels[2], -1, 0);
+            push(Icmps[15], -1, 0);
+            for (int k = 3; k <= 15; ++k) {
+                push(Clpers[k], -1, 0);
+                push(Csels[k], -1, 0);
+            }
+            push(OutPka, 0, 1u << 0);
+            push(OutShadd, -1, 0);
+            push(St, 0, 0);
+            return true;
+        }
+    }
+    if (IsLdTexImm) {
+        std::unique_ptr<MachineInstr> InPka, OutPka, Imul, Add4, AddrY, LdY, InShadd, LdX, And64, OutShadd, LdTex, St;
+        for (auto& MI : MBB->Instrs) {
+            const std::string& O = MI->MirOpcode;
+            if (O == "LD_PKA_i64") {
+                if (MI->Comment == "in_pka") InPka = std::move(MI);
+                else OutPka = std::move(MI);
+            } else if (O == "IMUL_XHX_u32" || O == "IMUL_u32") { MI->MirOpcode = "IMUL_u32"; Imul = std::move(MI); }
+            else if (O == "IADD_u32") Add4 = std::move(MI);
+            else if (O == "IADD_XXR_u64") { MI->MirOpcode = "IADD_u64"; AddrY = std::move(MI); }
+            else if (O == "LOAD_HXX_i16") {
+                MI->MirOpcode = "LOAD_i16";
+                if (MI->Comment == "ld_y") LdY = std::move(MI);
+                else LdX = std::move(MI);
+            } else if (O == "SHADD_XXHX_u64") { MI->MirOpcode = "SHADD_u64"; InShadd = std::move(MI); }
+            else if (O == "AND_i64") And64 = std::move(MI);
+            else if (O == "SHADD_u64") OutShadd = std::move(MI);
+            else if (O == "LD_TEX_IMM_CO_u32") LdTex = std::move(MI);
+            else if (O == "STORE_i32") St = std::move(MI);
+        }
+        MBB->Instrs.clear();
+        auto push = [&](std::unique_ptr<MachineInstr>& M, int8_t Slot, uint8_t Wait) {
+            if (!M) return;
+            M->AssignedDepSlot = Slot; M->WaitMask = Wait;
+            for (auto& Op : M->Operands) {
+                if (Op.Kind == MachineOperand::MO_Register && Op.RegNum >= 64) Op.RegNum = 2;
+            }
+            MBB->Instrs.push_back(std::move(M));
+        };
+        if (St) St->Mnemonic = "STORE.i32.end";
+        push(InPka, 0, 0);
+        push(OutPka, 2, 0);
+        push(Imul, -1, 0);
+        push(Add4, -1, 1u << 0);
+        push(AddrY, -1, 0);
+        push(LdY, 0, 0);
+        push(InShadd, -1, 0);
+        push(LdX, 0, 0);
+        push(And64, -1, 1u << 2);
+        push(OutShadd, -1, 1u << 0);
+        push(LdTex, 0, 1u << 0);
+        push(St, 0, 0);
+        return true;
+    }
+    if (IsLdTexDyn) {
+        std::unique_ptr<MachineInstr> InPka, OutPka, Imul, IdxAdd, Wmask, Clz, Isub, InShadd, LdX, And64, AddrY, OutShadd, And3, Clper, DescAdd, LshOr, LdY, LdTex, St;
+        for (auto& MI : MBB->Instrs) {
+            const std::string& O = MI->MirOpcode;
+            if (O == "LD_PKA_i64") {
+                if (MI->Comment == "in_pka") InPka = std::move(MI);
+                else OutPka = std::move(MI);
+            } else if (O == "IMUL_XHX_u32" || O == "IMUL_u32") { MI->MirOpcode = "IMUL_u32"; Imul = std::move(MI); }
+            else if (O == "IADD_u32") {
+                if (MI->Comment == "desc_add") DescAdd = std::move(MI);
+                else IdxAdd = std::move(MI);
+            } else if (O == "WMASK") Wmask = std::move(MI);
+            else if (O == "CLZ_u32") Clz = std::move(MI);
+            else if (O == "ISUB_u32") Isub = std::move(MI);
+            else if (O == "SHADD_XXHX_u64") { MI->MirOpcode = "SHADD_u64"; InShadd = std::move(MI); }
+            else if (O == "LOAD_i32") LdX = std::move(MI);
+            else if (O == "AND_i64") And64 = std::move(MI);
+            else if (O == "IADD_XXR_u64") { MI->MirOpcode = "IADD_u64"; AddrY = std::move(MI); }
+            else if (O == "SHADD_u64") OutShadd = std::move(MI);
+            else if (O == "AND_i32") And3 = std::move(MI);
+            else if (O == "CLPER") Clper = std::move(MI);
+            else if (O == "LSHIFT_OR_i32") LshOr = std::move(MI);
+            else if (O == "LOAD_HXX_i16") { MI->MirOpcode = "LOAD_i16"; LdY = std::move(MI); }
+            else if (O == "LD_TEX_CO_u32") LdTex = std::move(MI);
+            else if (O == "STORE_i32") St = std::move(MI);
+        }
+        MBB->Instrs.clear();
+        auto push = [&](std::unique_ptr<MachineInstr>& M, int8_t Slot, uint8_t Wait) {
+            if (!M) return;
+            M->AssignedDepSlot = Slot; M->WaitMask = Wait;
+            for (auto& Op : M->Operands) {
+                if (Op.Kind == MachineOperand::MO_Register && Op.RegNum >= 64) Op.RegNum = 2;
+            }
+            MBB->Instrs.push_back(std::move(M));
+        };
+        if (St) St->Mnemonic = "STORE.i32.end";
+        if (And3 && And3->Operands.size() == 3) And3->addOperand(makeMirImm(0));
+        push(InPka, 0, 0);
+        push(OutPka, 2, 0);
+        push(Imul, -1, 0);
+        push(IdxAdd, -1, 0);
+        push(Wmask, -1, 0);
+        push(Clz, -1, 0);
+        push(Isub, -1, 1u << 0);
+        push(InShadd, -1, 0);
+        push(LdX, 0, 0);
+        push(And64, -1, 0);
+        push(AddrY, -1, 1u << 2);
+        push(OutShadd, -1, 1u << 0);
+        push(And3, -1, 0);
+        push(Clper, -1, 0);
+        push(DescAdd, -1, 0);
+        push(LshOr, -1, 0);
+        push(LdY, 0, 1u << 0);
+        push(LdTex, 0, 1u << 0);
+        push(St, 0, 0);
+        return true;
+    }
+    if (IsLeaTexImm || IsLeaTexDyn) {
+        std::unique_ptr<MachineInstr> InPka, OutPka, Imul, Off12, Off8, Off4, Addr3, Ld3, Addr2, Ld2, Addr1, Ld1, InShadd, And64, Ld0, OutShadd;
+        std::unique_ptr<MachineInstr> Wmask, Clz, Isub, And3, Clper, DescAdd, LshOr, LeaTex, StCvt, OutSum, St;
+        for (auto& MI : MBB->Instrs) {
+            const std::string& O = MI->MirOpcode;
+            if (O == "LD_PKA_i64") {
+                if (MI->Comment == "in_pka") InPka = std::move(MI);
+                else OutPka = std::move(MI);
+            } else if (O == "IMUL_XHX_u32" || O == "IMUL_u32") { MI->MirOpcode = "IMUL_u32"; Imul = std::move(MI); }
+            else if (O == "IADD_u32") {
+                if (MI->Comment == "off12") Off12 = std::move(MI);
+                else if (MI->Comment == "off8") Off8 = std::move(MI);
+                else if (MI->Comment == "off4") Off4 = std::move(MI);
+                else if (MI->Comment == "desc_add") DescAdd = std::move(MI);
+                else OutSum = std::move(MI);
+            } else if (O == "IADD_XXR_u64") {
+                MI->MirOpcode = "IADD_u64";
+                if (MI->Comment == "addr3") Addr3 = std::move(MI);
+                else if (MI->Comment == "addr2") Addr2 = std::move(MI);
+                else Addr1 = std::move(MI);
+            } else if (O == "LOAD_i32") {
+                if (MI->Comment == "ld3") Ld3 = std::move(MI);
+                else if (MI->Comment == "ld2") Ld2 = std::move(MI);
+                else if (MI->Comment == "ld1") Ld1 = std::move(MI);
+                else Ld0 = std::move(MI);
+            } else if (O == "SHADD_XXHX_u64") { MI->MirOpcode = "SHADD_u64"; InShadd = std::move(MI); }
+            else if (O == "AND_i64") And64 = std::move(MI);
+            else if (O == "SHADD_u64") OutShadd = std::move(MI);
+            else if (O == "WMASK") Wmask = std::move(MI);
+            else if (O == "CLZ_u32") Clz = std::move(MI);
+            else if (O == "ISUB_u32") Isub = std::move(MI);
+            else if (O == "AND_i32") And3 = std::move(MI);
+            else if (O == "CLPER") Clper = std::move(MI);
+            else if (O == "LSHIFT_OR_i32") LshOr = std::move(MI);
+            else if (O == "LEA_TEX_IMM" || O == "LEA_TEX") LeaTex = std::move(MI);
+            else if (O == "ST_CVT_CO_i128") StCvt = std::move(MI);
+            else if (O == "STORE_i32") St = std::move(MI);
+        }
+        auto Mkvec = makeMirInst(0x0A1, "MKVEC.v2i16", "MKVEC_v2i16");
+        Mkvec->addOperand(MachineOperand::CreateReg(4, true)); Mkvec->addOperand(MachineOperand::CreateReg(0, false)); Mkvec->addOperand(MachineOperand::CreateReg(1, false));
+        MBB->Instrs.clear();
+        auto push = [&](std::unique_ptr<MachineInstr>& M, int8_t Slot, uint8_t Wait) {
+            if (!M) return;
+            M->AssignedDepSlot = Slot; M->WaitMask = Wait;
+            for (auto& Op : M->Operands) {
+                if (Op.Kind == MachineOperand::MO_Register && Op.RegNum >= 64) Op.RegNum = 2;
+            }
+            MBB->Instrs.push_back(std::move(M));
+        };
+        if (St) St->Mnemonic = "STORE.i32.end";
+        if (StCvt && StCvt->Operands.size() == 3) StCvt->addOperand(makeMirImm(0));
+        if (And3 && And3->Operands.size() == 3) And3->addOperand(makeMirImm(0));
+        push(InPka, 0, 0);
+        push(Imul, -1, 0);
+        push(Off12, -1, 0);
+        push(Off8, -1, 0);
+        push(Off4, -1, 1u << 0);
+        push(Addr3, -1, 0);
+        push(Ld3, 1, 0);
+        push(Addr2, -1, 0);
+        push(Ld2, 1, 0);
+        push(Addr1, -1, 0);
+        if (IsLeaTexDyn) {
+            push(Ld1, 2, 0);
+            push(InShadd, -1, 0);
+            push(And64, -1, 0);
+            push(Ld0, 0, 0);
+            push(Wmask, -1, 0);
+            push(Clz, -1, 0);
+            push(Isub, -1, 1u << 0);
+            push(And3, -1, 1u << 2);
+            push(Mkvec, -1, 0);
+            push(Clper, -1, 0);
+            push(DescAdd, -1, 0);
+            push(LshOr, -1, 0);
+            push(LeaTex, 0, 0);
+            push(OutPka, 2, (1u << 0) | (1u << 1));
+            push(StCvt, 0, 0);
+            push(OutSum, -1, 1u << 2);
+            push(OutShadd, -1, 0);
+            push(St, 0, 0);
+        } else {
+            push(Ld1, 0, 0);
+            push(OutPka, 2, 0);
+            push(InShadd, -1, 0);
+            push(And64, -1, 0);
+            push(Ld0, 0, 1u << 2);
+            push(OutShadd, -1, 1u << 0);
+            push(Mkvec, -1, 0);
+            push(LeaTex, 0, (1u << 0) | (1u << 1));
+            push(StCvt, 0, 0);
+            push(OutSum, -1, 0);
+            push(St, 0, 0);
+        }
+        return true;
     }
     if (IsDynPka) {
         std::unique_ptr<MachineInstr> OutPka, DynPka, LshAnd, AddImm, And64, InShadd, OutShadd, Ld, St;

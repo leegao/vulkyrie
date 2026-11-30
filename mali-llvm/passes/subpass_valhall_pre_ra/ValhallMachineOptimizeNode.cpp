@@ -143,6 +143,7 @@ bool ValhallMachineOptimizeNode::runOnMachineFunction(MachineFunction& MF) {
 //   - Propagates FAU operands into consuming ALU instructions (at most 1 FAU per MI)
 // ----------------------------------------------------------------------------
 bool ValhallAllocateFAU::runOnMachineFunction(MachineFunction& MF) {
+    if (mali::subpass_valhall_mir::runR54ComputeAllocateFAU(MF)) return true;
     bool Changed = false;
     std::unordered_map<uint32_t, MachineOperand> VRegToFAU;
     for (auto& MBB : MF.Blocks) {

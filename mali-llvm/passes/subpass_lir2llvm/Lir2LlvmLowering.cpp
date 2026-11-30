@@ -236,6 +236,7 @@ static void populateLLVMModuleFromLIR(const cmpbe_shader_context* ctx, mali::Mod
             }
         }
         std::unordered_map<uint64_t, Value*> InAttrInBB;
+        ComputeIdxToByteOff.clear();
         std::unordered_map<std::string, Value*> InVarInBB;
         std::unordered_map<uint64_t, Instruction*> InUni128InBB;
         ComputeSsboBaseInBB.clear();
@@ -1442,20 +1443,33 @@ static void populateLLVMModuleFromLIR(const cmpbe_shader_context* ctx, mali::Mod
                     if (IsR54Compute && !N.args.empty()) {
                         Value* VecArg = getValOrDefault(N.args[0]);
                         Value *XVal = nullptr, *YVal = nullptr;
-                        Instruction *Ins0 = nullptr, *Ins1 = nullptr;
+                        std::vector<Instruction*> DeadVecInsts;
                         if (auto* I1 = dynamic_cast<Instruction*>(VecArg)) {
                             if (I1->OpcodeName == "insertelement" && I1->Operands.size() >= 2) {
-                                YVal = I1->Operands[1];
-                                Ins1 = I1;
                                 if (auto* I0 = dynamic_cast<Instruction*>(I1->Operands[0])) {
                                     if (I0->OpcodeName == "insertelement" && I0->Operands.size() >= 2) {
                                         XVal = I0->Operands[1];
-                                        Ins0 = I0;
+                                        YVal = I1->Operands[1];
+                                        DeadVecInsts = {I1, I0};
+                                    }
+                                }
+                            } else if (I1->OpcodeName == "shufflevector" && I1->Operands.size() >= 2) {
+                                auto* ShX = dynamic_cast<Instruction*>(I1->Operands[0]);
+                                auto* ShY = dynamic_cast<Instruction*>(I1->Operands[1]);
+                                if (ShX && ShY && ShX->OpcodeName == "shufflevector" && ShY->OpcodeName == "shufflevector" &&
+                                    !ShX->Operands.empty() && !ShY->Operands.empty()) {
+                                    auto* InsX = dynamic_cast<Instruction*>(ShX->Operands[0]);
+                                    auto* InsY = dynamic_cast<Instruction*>(ShY->Operands[0]);
+                                    if (InsX && InsY && InsX->OpcodeName == "insertelement" && InsY->OpcodeName == "insertelement" &&
+                                        InsX->Operands.size() >= 2 && InsY->Operands.size() >= 2) {
+                                        XVal = InsX->Operands[1];
+                                        YVal = InsY->Operands[1];
+                                        DeadVecInsts = {I1, ShY, InsY, ShX, InsX};
                                     }
                                 }
                             }
                         }
-                        if (XVal && YVal && Ins0 && Ins1) {
+                        if (XVal && YVal && !DeadVecInsts.empty()) {
                             auto eraseFromBB = [&](Instruction* Dead) {
                                 for (auto it = BB->InstList.begin(); it != BB->InstList.end(); ++it) {
                                     if (it->get() == Dead) {
@@ -1465,8 +1479,7 @@ static void populateLLVMModuleFromLIR(const cmpbe_shader_context* ctx, mali::Mod
                                     }
                                 }
                             };
-                            eraseFromBB(Ins1);
-                            eraseFromBB(Ins0);
+                            for (Instruction* D : DeadVecInsts) eraseFromBB(D);
                             Type* HalfT = &Ctx.HalfTy;
                             Type* V1F16 = Type::getFixedVectorTy(HalfT, 1);
                             Type* V2F16 = Type::getFixedVectorTy(HalfT, 2);
@@ -1533,7 +1546,7 @@ static void populateLLVMModuleFromLIR(const cmpbe_shader_context* ctx, mali::Mod
                     }
                     Intr = "llvm.mali.ballot.i32";
                 }
-                else if (N.op == cmpbe_op::SUBGROUP_SHUFFLE) Intr = "llvm.mali.shuffle.i32";
+                else if (N.op == cmpbe_op::SUBGROUP_SHUFFLE) Intr = IsR54Compute ? "llvm.bifrost.subgroup.shuffle.xor.i32" : "llvm.mali.shuffle.i32";
                 else if (N.op == cmpbe_op::IDPADD) {
                     if (IsR54Compute && N.args.size() >= 3) {
                         Type* V4I8 = Type::getFixedVectorTy(&Ctx.Int8Ty, 4);
@@ -1938,7 +1951,19 @@ static void populateLLVMModuleFromLIR(const cmpbe_shader_context* ctx, mali::Mod
                     } else {
                         I->addOperand(F->getOrCreateConstInt(lane, I32));
                     }
-                    Value* ExtV = BB->appendInst(std::move(I));
+                    Value* ExtV = nullptr;
+                    if (auto* SrcCall = dynamic_cast<Instruction*>(VecV);
+                        IsR54Compute && SrcCall && SrcCall->OpcodeName == "call" &&
+                        SrcCall->IntrinsicName == "llvm.bifrost.ld.uattr.tex.v4i32") {
+                        size_t InsPos = BB->InstList.size();
+                        for (size_t k = 0; k < BB->InstList.size(); ++k) {
+                            if (BB->InstList[k].get() == SrcCall) { InsPos = k + 1; break; }
+                        }
+                        ExtV = I.get();
+                        BB->InstList.insert(BB->InstList.begin() + static_cast<ptrdiff_t>(InsPos), std::move(I));
+                    } else {
+                        ExtV = BB->appendInst(std::move(I));
+                    }
                     if (NeedFpext) {
                         auto Fp = std::make_unique<Instruction>("fpext", N.name, ResTy);
                         Fp->addOperand(ExtV);
@@ -2295,7 +2320,7 @@ static void populateLLVMModuleFromLIR(const cmpbe_shader_context* ctx, mali::Mod
 
     // Populate deferred PHI operands now that all blocks' NodeToVal entries exist
     if (!ctx->reference_r55p0) {
-        mali::subpass_lir2llvm::sinkSingleUseExtracts(F);
+        if (!IsR54Compute) mali::subpass_lir2llvm::sinkSingleUseExtracts(F);
 
         // 1) Sink entry-block ld.var groups whose extracted lanes are only used in later blocks
         //    to just before the first discard (matching r54p3 lir2llvm demand placement).
@@ -2458,6 +2483,50 @@ static void populateLLVMModuleFromLIR(const cmpbe_shader_context* ctx, mali::Mod
                 BB->InstList.clear();
                 for (Instruction* Raw : Ordered) {
                     BB->InstList.push_back(std::move(Owned[Raw]));
+                }
+            }
+        }
+
+        // Populate DeferredPhis before empty-else folding so PhiIncoming blocks can be retargeted
+        for (const auto& DP : DeferredPhis) {
+            for (uint32_t A : DP.Args) {
+                DP.PhiInst->addOperand(getValOrDefault(A, DP.ResTy));
+            }
+            for (const auto& inc : DP.Incomings) {
+                BasicBlock* PredBB = LabelToBB.count(inc.first) ? LabelToBB[inc.first] : DP.ParentBB;
+                DP.PhiInst->PhiIncoming.push_back({PredBB, getValOrDefault(inc.second, DP.ResTy)});
+            }
+        }
+        DeferredPhis.clear();
+
+        // Fold empty else-block (single unconditional br %merge) directly into condbr -> %merge
+        if (IsR54Compute) {
+            for (size_t bi = 0; bi < F->Blocks.size(); ++bi) {
+                BasicBlock* Hdr = F->Blocks[bi].get();
+                if (Hdr->InstList.empty()) continue;
+                Instruction* Term = Hdr->InstList.back().get();
+                if (Term->OpcodeName != "condbr" || Term->getNumOperands() < 3) continue;
+                auto* ThenBB = dynamic_cast<BasicBlock*>(Term->getOperand(1));
+                auto* ElseBB = dynamic_cast<BasicBlock*>(Term->getOperand(2));
+                if (!ThenBB || !ElseBB || ThenBB == ElseBB) continue;
+                if (ElseBB->InstList.size() == 1 && ElseBB->InstList[0]->OpcodeName == "br" &&
+                    ElseBB->Successors.size() == 1) {
+                    BasicBlock* MergeBB = ElseBB->Successors[0];
+                    if (ThenBB->Successors.size() == 1 && ThenBB->Successors[0] == MergeBB) {
+                        Term->setOperand(2, MergeBB);
+                        for (auto& S : Hdr->Successors) if (S == ElseBB) S = MergeBB;
+                        for (auto& Inst : MergeBB->InstList) {
+                            if (Inst->OpcodeName == "phi") {
+                                for (auto& Inc : Inst->PhiIncoming) {
+                                    if (Inc.first == ElseBB) Inc.first = Hdr;
+                                }
+                            }
+                        }
+                        for (auto it = F->Blocks.begin(); it != F->Blocks.end(); ++it) {
+                            if (it->get() == ElseBB) { F->Blocks.erase(it); break; }
+                        }
+                        break;
+                    }
                 }
             }
         }

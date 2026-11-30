@@ -398,7 +398,8 @@ public:
                    Op.find("TEX_GATHER_NOCONV_") == 0) {
             emitPaddedMir(Op, {srcTok(1), "0", srcTok(2), "0", "71307452419"});
         } else if (Op == "BRANCH") {
-            emitPaddedMir(Op, {srcTok(0), "0", srcTok(1), "0", "0"});
+            std::string Flag = (Comment == "branch_flag_237569") ? "237569" : "0";
+            emitPaddedMir(Op, {srcTok(0), "0", srcTok(1), "0", Flag});
         } else if (Op == "JUMP_LOCAL") {
             emitPaddedMir(Op, {"-1", "0", srcTok(0), "0", "0"});
         } else if (Op == "IMPLICIT_DEF") {
@@ -436,6 +437,24 @@ public:
             emitPaddedMir(Op, {srcTok(1), "0", srcTok(2), "0", "0"});
         } else if (Op == "WMASK") {
             emitPaddedMir(Op, {srcTok(1), "0", "328705"});
+        } else if (Op == "ICMP_AND_XHXX_u32") {
+            emitPaddedMir(Op, {srcTok(1), "0", srcTok(2), "52225", srcTok(3), "0", "117010434"});
+        } else if (Op == "ICMP_HHH_v2u16" || Op == "ICMP_XHH_v2u16" || Op == "ICMP_v2u16") {
+            emitPaddedMir(Op, {srcTok(1), "0", srcTok(2), "0", "117010434"});
+        } else if (Op == "CLPER") {
+            emitPaddedMir(Op, {srcTok(1), "0", srcTok(2), "0", "328705"});
+        } else if (Op == "MKVEC_v2i16") {
+            emitPaddedMir(Op, {srcTok(1), "0", srcTok(2), "0", "0"});
+        } else if (Op == "LD_TEX_IMM_CO_u32") {
+            emitPaddedMir(Op, {srcTok(1), "0", srcTok(2), "0", srcTok(3), "0", srcTok(4), "0", "340993"});
+        } else if (Op == "LD_TEX_CO_u32") {
+            emitPaddedMir(Op, {srcTok(1), "0", srcTok(2), "0", srcTok(3), "0", "340993"});
+        } else if (Op == "LEA_TEX_IMM") {
+            emitPaddedMir(Op, {srcTok(1), "0", srcTok(2), "0", srcTok(3), "0", srcTok(4), "0", "0"});
+        } else if (Op == "LEA_TEX") {
+            emitPaddedMir(Op, {srcTok(1), "0", srcTok(2), "0", srcTok(3), "0", "0"});
+        } else if (Op == "ST_CVT_CO_i128") {
+            emitPaddedMir(Op, {srcTok(0), "0", srcTok(1), "0", "0", "0", srcTok(2), "0", "25139437571"});
         } else if (Op == "IDPADD_v4s8") {
             emitPaddedMir(Op, {srcTok(1), "0", srcTok(2), "0", srcTok(3), "0", "295937"});
         } else if (Op == "PSEUDO_ATOM_i32" || Op == "ATOM_RETURN_i32" || Op == "AXCHG_i32" || Op == "ACMPXCHG_i32") {

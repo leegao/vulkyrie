@@ -396,7 +396,7 @@ public:
         return OpcodeName == "fptrunc" || OpcodeName == "fpext" || OpcodeName == "fptosi" ||
                OpcodeName == "fptoui" || OpcodeName == "sitofp" || OpcodeName == "uitofp" ||
                OpcodeName == "zext" || OpcodeName == "sext" || OpcodeName == "trunc" ||
-               OpcodeName == "bitcast";
+               OpcodeName == "bitcast" || OpcodeName == "inttoptr" || OpcodeName == "ptrtoint";
     }
     bool isTerminator() const {
         return OpcodeName == "ret" || OpcodeName == "br" || OpcodeName == "condbr" ||
@@ -535,7 +535,8 @@ inline std::string Instruction::print(bool IncludeAttr) const {
                     OpcodeName == "zext" || OpcodeName == "sext" ||
                     OpcodeName == "sitofp" || OpcodeName == "uitofp" ||
                     OpcodeName == "fptosi" || OpcodeName == "fptoui" ||
-                    OpcodeName == "fptrunc" || OpcodeName == "fpext") &&
+                    OpcodeName == "fptrunc" || OpcodeName == "fpext" ||
+                    OpcodeName == "inttoptr" || OpcodeName == "ptrtoint") &&
                    Operands.size() == 1 && Operands[0] && Operands[0]->getType() && VTy) {
             oss << OpcodeName << " " << Operands[0]->getType()->str() << " " << Operands[0]->getRefStr()
                 << " to " << VTy->str();

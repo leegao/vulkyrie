@@ -552,6 +552,39 @@ PreservedAnalyses GVNPass::run(Function& F, FunctionAnalysisManager&) {
         for (auto it = BB->InstList.begin(); it != BB->InstList.end();) {
             Instruction* I = it->get();
             // SimplifyInstruction-equivalent folds in GVNPass:
+            //   0) bitcast T (bitcast U X to T) to U -> X
+            if (I->OpcodeName == "bitcast" && I->getNumOperands() == 1) {
+                if (auto* Inner = dynamic_cast<Instruction*>(I->getOperand(0))) {
+                    if (Inner->OpcodeName == "bitcast" && Inner->getNumOperands() == 1 &&
+                        Inner->getOperand(0) && I->getType() && Inner->getOperand(0)->getType() &&
+                        I->getType()->str() == Inner->getOperand(0)->getType()->str()) {
+                        Value* Orig = Inner->getOperand(0);
+                        I->doRAUW(Orig);
+                        I->setOperand(0, nullptr);
+                        it = BB->InstList.erase(it);
+                        Changed = true;
+                        continue;
+                    }
+                }
+            }
+            //   0b) mul(1, x) / mul(x, 1) -> x and add(0, x) / add(x, 0) -> x
+            if ((I->OpcodeName == "mul" || I->OpcodeName == "add") && I->getNumOperands() == 2 &&
+                I->getOperand(0) && I->getOperand(1)) {
+                int64_t Identity = (I->OpcodeName == "mul") ? 1 : 0;
+                Value* Repl = nullptr;
+                if (I->getOperand(0)->IsConstant && I->getOperand(0)->ConstInt == Identity)
+                    Repl = I->getOperand(1);
+                else if (I->getOperand(1)->IsConstant && I->getOperand(1)->ConstInt == Identity)
+                    Repl = I->getOperand(0);
+                if (Repl) {
+                    I->doRAUW(Repl);
+                    I->setOperand(0, nullptr);
+                    I->setOperand(1, nullptr);
+                    it = BB->InstList.erase(it);
+                    Changed = true;
+                    continue;
+                }
+            }
             //   1) isnan(const_fp) -> const i1 (false for finite constants)
             if (I->OpcodeName == "call" && I->IntrinsicName.find("isnan") != std::string::npos &&
                 I->getNumOperands() == 1 && I->getOperand(0) && I->getOperand(0)->IsConstant &&
@@ -598,6 +631,7 @@ PreservedAnalyses GVNPass::run(Function& F, FunctionAnalysisManager&) {
                 }
             }
             if (I->isBinaryOp() || I->OpcodeName == "bitcast" || I->OpcodeName == "extractelement" ||
+                (!F.ReferenceR55p0 && F.StageKind == "compute" && I->OpcodeName == "zext") ||
                 I->OpcodeName == "insertelement" || I->OpcodeName == "select" ||
                 I->OpcodeName == "fcmp" || I->OpcodeName == "icmp" ||
                 I->IntrinsicName.find("llvm.mali.ld.uni") == 0 ||

@@ -447,6 +447,9 @@ bool shouldScalarizeVectorOp(const Instruction* I) {
         if (intrinsics::isTexture2D(I->IntrinsicName) ||
             I->IntrinsicName.find("llvm.mali.tex") != std::string::npos ||
             I->IntrinsicName.find("llvm.mali.ld.var") != std::string::npos ||
+            I->IntrinsicName.find("llvm.bifrost.ld.uattr.tex") != std::string::npos ||
+            I->IntrinsicName.find("llvm.bifrost.lea.attr.tex") != std::string::npos ||
+            I->IntrinsicName.find("llvm.bifrost.st.ucvt") != std::string::npos ||
             I->IntrinsicName.find("llvm.mali.ld.attr") != std::string::npos ||
             I->IntrinsicName.find("llvm.bifrost.2651") != std::string::npos ||
             I->IntrinsicName.find("llvm.bifrost.2662") != std::string::npos ||

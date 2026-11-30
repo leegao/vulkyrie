@@ -675,7 +675,9 @@ bool ValhallPostRAOptimizeNode::runOnMachineFunction(MachineFunction& MF) {
     for (auto& MBB : MF.Blocks) {
         for (size_t i = 0; i < MBB->Instrs.size(); ++i) {
             const auto& m = MBB->Instrs[i]->Mnemonic;
-            bool isDynDesc = (m.find("LD_VAR_FLAT.") == 0 || m.find("LD_TEX.") == 0 || m == "LEA_TEX");
+            bool AlreadyHasWmask = false;
+            for (const auto& WMI : MBB->Instrs) { if (WMI && WMI->MirOpcode == "WMASK") { AlreadyHasWmask = true; break; } }
+            bool isDynDesc = !AlreadyHasWmask && (m.find("LD_VAR_FLAT.") == 0 || m.find("LD_TEX.") == 0 || m == "LEA_TEX");
             if (isDynDesc) {
                 auto mk = [](uint32_t op, const std::string& nm) {
                     return std::make_unique<MachineInstr>(op, nm);

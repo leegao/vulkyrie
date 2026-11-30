@@ -214,7 +214,7 @@ class BisectTests(unittest.TestCase):
         self.assertEqual(args.stop_at, "ValhallFinalize")
 
     def test_d3563552_end_to_end_r54p3_parity(self):
-        import subprocess
+        import subprocess, sys
         from pathlib import Path
 
         repo_root = Path(__file__).resolve().parents[3]
@@ -242,7 +242,7 @@ class BisectTests(unittest.TestCase):
 
 
     def test_v10_d3563552_lir2llvm_and_dc4477db_2d_array(self):
-        import subprocess
+        import subprocess, sys
         from pathlib import Path
 
         repo_root = Path(__file__).resolve().parents[3]
@@ -268,7 +268,7 @@ class BisectTests(unittest.TestCase):
 
 
     def test_v11_d3563552_lir2llvm_newpm_and_final_isa_parity(self):
-        import subprocess
+        import subprocess, sys
         from pathlib import Path
         from tools.diff_spirv.ir.canonical import parse_llvm_ir_dump
 
@@ -338,7 +338,7 @@ class BisectTests(unittest.TestCase):
 
 
     def test_v12_d70ff3ab_parity(self):
-        import subprocess
+        import subprocess, sys
         from pathlib import Path
         opt_bin = Path(__file__).resolve().parents[3] / "build" / "mali-llvm" / "mali-valhall-opt"
         d70f = Path(__file__).resolve().parents[3] / "shaders" / "sweep-200" / "d70ff3aba4f52982376c2ab67cc8df9f941856805ae7fb6b560e0d9a6083ec94.spv"
@@ -382,7 +382,7 @@ class BisectTests(unittest.TestCase):
 
     def test_v13_f8d73268_parity(self):
         """Regression test for v13 f8d73268 multi-block branch, explicit-LOD, LD_PKA.i96, and FinalISA parity."""
-        import subprocess
+        import subprocess, sys
         from pathlib import Path
         repo = Path(__file__).resolve().parents[3]
         opt_bin = repo / "build" / "mali-llvm" / "mali-valhall-opt"
@@ -429,7 +429,7 @@ class BisectTests(unittest.TestCase):
 
     def test_v14_d9793c43_parity(self):
         """Regression test for v14 d9793c43 order-independent UBO vectorization, zero-LOD texture, vertex LEA_ATTR_IMM, and .end placement."""
-        import subprocess
+        import subprocess, sys
         from pathlib import Path
         repo = Path(__file__).resolve().parents[3]
         opt_bin = repo / "build" / "mali-llvm" / "mali-valhall-opt"
@@ -693,6 +693,8 @@ class BisectTests(unittest.TestCase):
         probes = [
             "cs_v2s8_to_v2f16.spv",
             "cs_v2f32_to_v2f16.spv",
+        "cs_lrot.spv",
+        "cs_mkvec.spv",
             "cs_clz.spv",
             "cs_rrot.spv",
             "cs_csel.spv",
@@ -708,7 +710,7 @@ class BisectTests(unittest.TestCase):
                 return (name, None)
             return (name, run_waterfall_diff(paths, str(spv), stage="compute", stop_on_first=False))
 
-        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as ex:
             results = list(ex.map(_check, probes))
         for name, rep in results:
             if rep is None:
@@ -739,35 +741,66 @@ class CheckpointV20ComputeParityTests(unittest.TestCase):
 
     def test_v20_compute_probes_zero_ied(self):
         from concurrent.futures import ThreadPoolExecutor
-        import subprocess
+        from pathlib import Path
+        from tools.diff_spirv.runners import discover_compilers
+        from tools.diff_spirv.waterfall import _eval_shader_pass_gaps
+
         repo_root = Path(__file__).resolve().parents[3]
+        paths = discover_compilers(str(repo_root))
 
         def check_probe(name):
             spv = repo_root / "shaders" / "synthesized" / name
-            proc = subprocess.run(
-                [sys.executable, "-m", "tools.diff_spirv.cli", "--repo-root", str(repo_root), str(spv), "--pass-gaps"],
-                capture_output=True, text=True, check=True,
-            )
-            nonzero = []
-            for line in proc.stdout.splitlines():
-                s = line.strip()
-                if "|" in s and any(s.startswith(p) for p in ("LIR2LLVM:", "NEWPM:", "MIR:", "ISA:")):
-                    parts = [x.strip() for x in s.split("|")]
-                    if len(parts) >= 5:
-                        try:
-                            ied = float(parts[4])
-                            if ied > 0.0:
-                                nonzero.append((parts[0], ied))
-                        except ValueError:
-                            pass
+            rec = _eval_shader_pass_gaps(paths, str(spv), timeout_sec=60)
+            passes = rec.get("passes") or {}
+            assert len(passes) >= 15, f"{name}: too few passes ({len(passes)})"
+            nonzero = [(k, v["ied"]) for k, v in passes.items() if v.get("ied", 0.0) > 0.0]
             return name, nonzero
 
-        with ThreadPoolExecutor(max_workers=4) as ex:
+        with ThreadPoolExecutor(max_workers=2) as ex:
             results = list(ex.map(check_probe, self.V20_ZERO_IED_PROBES))
 
         failures = [(n, nz) for n, nz in results if nz]
         self.assertEqual(failures, [], f"Non-zero IED in v20 probes: {failures}")
 
+
+class CheckpointV21ComputeParityTests(unittest.TestCase):
+    """Regression suite for Checkpoint v21 Wave 3-5 compute probes and PACK_HALF2X16 fix (0.00 IED)."""
+
+    V21_ZERO_IED_PROBES = [
+        "cs_v2f32_to_v2f16.spv",
+        "cs_ld_tex_imm.spv",
+        "cs_ld_tex.spv",
+        "cs_lea_tex_imm.spv",
+        "cs_st_cvt.spv",
+        "cs_lea_tex.spv",
+        "cs_branch.spv",
+        "cs_mov.spv",
+        "cs_mov_imm.spv",
+        "cs_clper.spv",
+    ]
+
+    def test_v21_compute_probes_zero_ied(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from pathlib import Path
+        from tools.diff_spirv.runners import discover_compilers
+        from tools.diff_spirv.waterfall import _eval_shader_pass_gaps
+
+        repo_root = Path(__file__).resolve().parents[3]
+        paths = discover_compilers(str(repo_root))
+
+        def check_probe(name):
+            spv = repo_root / "shaders" / "synthesized" / name
+            rec = _eval_shader_pass_gaps(paths, str(spv), timeout_sec=60)
+            passes = rec.get("passes") or {}
+            assert len(passes) >= 15, f"{name}: too few passes ({len(passes)})"
+            nonzero = [(k, v["ied"]) for k, v in passes.items() if v.get("ied", 0.0) > 0.0]
+            return name, nonzero
+
+        with ThreadPoolExecutor(max_workers=2) as ex:
+            results = list(ex.map(check_probe, self.V21_ZERO_IED_PROBES))
+
+        failures = [(n, nz) for n, nz in results if nz]
+        self.assertEqual(failures, [], f"Non-zero IED in v21 probes: {failures}")
 
 if __name__ == "__main__":
     unittest.main()
