@@ -48,9 +48,27 @@ if(NOT LLVM21_SYS_LIBS)
 endif()
 
 set(MALI_CORE_SOURCES
+    passes/subpass_cmpbe_spirv/SpirvFrontend.cpp
+    passes/subpass_cmpbe_lir/CmpbeLirOptPasses.cpp
+    passes/subpass_cmpbe_lir/CmpbeLtoPasses.cpp
     passes/subpass_lir2llvm/Lir2LlvmTextureLowering.cpp
+    passes/subpass_lir2llvm/Lir2LlvmLowering.cpp
     passes/subpass_mali_scalarizer/MaliScalarizerSubpass.cpp
+    passes/subpass_mali_newpm/StandardNewPMPasses.cpp
+    passes/subpass_mali_newpm/MaliNewPMOptPasses.cpp
+    passes/subpass_mali_newpm/MaliNewPMAllocPasses.cpp
+    passes/subpass_mali_legacy/MaliLegacyIRPasses.cpp
+    passes/subpass_mali_legacy/MaliLegacyMIRPasses.cpp
+    passes/subpass_valhall_isel/ValhallPreISel.cpp
+    passes/subpass_valhall_isel/ValhallDAGToDAGISel.cpp
+    passes/subpass_valhall_pre_ra/ValhallTexCombine.cpp
+    passes/subpass_valhall_pre_ra/ValhallMachineOptimizeNode.cpp
+    passes/subpass_valhall_pre_ra/ValhallModifiersAndPeephole.cpp
+    passes/subpass_valhall_pre_ra/ValhallExpandBlend.cpp
+    passes/subpass_valhall_post_ra/ValhallInstructionPatcher.cpp
+    passes/subpass_valhall_post_ra/ValhallFinalizeAndAsm.cpp
     passes/subpass_valhall_mir/ValhallMirParitySubpasses.cpp
+    passes/subpass_valhall_mir/ValhallR54MirSubpasses.cpp
     src/CmpbeLIRPasses.cpp
     src/DummyModulePassNewPM.cpp
     src/MaliLegacyPasses.cpp

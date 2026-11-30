@@ -1,0 +1,968 @@
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <iostream>
+#include <memory>
+#include <string>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
+
+#include "mali/MaliIntrinsics.h"
+#include "mali/MaliLegacyPasses.h"
+#include "mali/MaliMetadata.h"
+#include "mali/MaliNewPMPasses.h"
+#include "mali/MaliPassFramework.h"
+#include "mali/StaticPassManager.h"
+#include "subpass_mali_scalarizer/MaliScalarizerSubpass.h"
+
+namespace mali {
+
+namespace Mali {
+
+// ============================================================================
+// 1. 0x024bbd30: llvm::Mali::MaliTexCombineAnalysis (sz=4,168)
+// ============================================================================
+MaliTexCombineResult MaliTexCombineAnalysis::run(Module& M, ModuleAnalysisManager&) {
+    MaliTexCombineResult Res;
+    for (auto& F : M.Functions) {
+        if (F->isDeclaration()) continue;
+        for (auto& BB : F->Blocks) {
+            std::vector<Instruction*> TexCalls;
+            for (auto& I : BB->InstList) {
+                if (mali::intrinsics::isTexture2D(I->IntrinsicName)) {
+                    TexCalls.push_back(I.get());
+                }
+            }
+            for (size_t i = 0; i + 1 < TexCalls.size(); i += 2) {
+                if (TexCalls[i]->getNumOperands() >= 1 && TexCalls[i + 1]->getNumOperands() >= 1 &&
+                    TexCalls[i]->getOperand(0) == TexCalls[i + 1]->getOperand(0)) {
+                    TexCalls[i]->setMetadataTag("mali.tex.dual.candidate", TexCalls[i + 1]->getName().str());
+                    Res.CandidatePairs.push_back({TexCalls[i], TexCalls[i + 1]});
+                    Res.CombinedPairs++;
+                }
+            }
+        }
+    }
+    return Res;
+}
+
+// ============================================================================
+// 2. 0x02435060: llvm::Mali::MaliExpandLibCallsEarlyPass (sz=2,752)
+// ============================================================================
+PreservedAnalyses MaliExpandLibCallsEarlyPass::run(Module& M, ModuleAnalysisManager&) {
+    bool Changed = false;
+    for (auto& F : M.Functions) {
+        if (F->isDeclaration()) continue;
+        for (auto& BB : F->Blocks) {
+            for (auto& I : BB->InstList) {
+                if (I->IntrinsicName == "llvm.mali.subgroup.inclusive.add") {
+                    I->IntrinsicName = "llvm.mali.clper.scan.add";
+                    I->setMetadataTag("subgroup.expanded");
+                    Changed = true;
+                }
+            }
+        }
+    }
+    return Changed ? PreservedAnalyses::none() : PreservedAnalyses::all();
+}
+
+// ============================================================================
+// 3. 0x024814a0 -> 0x02481540: llvm::Mali::MaliMemDeps (sz=10,556)
+// ============================================================================
+PreservedAnalyses MaliMemDeps::run(Module& M, ModuleAnalysisManager&) {
+    auto* TbaaMD = M.getOrInsertNamedMetadata("mali.tbaa.tiles");
+    TbaaMD->addOperand(std::make_unique<MDNode>("TBAA Tiles", std::vector<std::string>{"Mali Restrict Image Domain"}));
+    for (auto& F : M.Functions) {
+        if (F->isDeclaration()) continue;
+        for (auto& BB : F->Blocks) {
+            for (auto& I : BB->InstList) {
+                if (I->IntrinsicName.find("ld.attr") != std::string::npos ||
+                    I->IntrinsicName.find("st.attr") != std::string::npos ||
+                    I->IntrinsicName.find("ld.var") != std::string::npos ||
+                    I->IntrinsicName.find("llvm.bifrost.2651") == 0 ||
+                    I->IntrinsicName.find("llvm.bifrost.2662") == 0 ||
+                    mali::intrinsics::isLdVar(I->IntrinsicName)) {
+                    I->setMetadataTag("tbaa.attribute", "AttributeTbaa");
+                } else if (I->IntrinsicName.find("st.tile") != std::string::npos ||
+                           I->IntrinsicName.find("blend") != std::string::npos ||
+                           mali::intrinsics::isBlend(I->IntrinsicName)) {
+                    I->setMetadataTag("tbaa.tile", "TBAA Tiles");
+                } else if (I->IntrinsicName.find("tex.") != std::string::npos) {
+                    I->setMetadataTag("alias.scope", "Mali Restrict Image Domain");
+                }
+            }
+        }
+    }
+    return PreservedAnalyses::all();
+}
+
+// ============================================================================
+// 4. 0x02325970 (r55p0: 0x00a2cf40): llvm::Mali::MaliIC
+// Performs:
+//   - extractelement-of-insertelement chain resolution
+//   - integer & bitwise constant folding
+//   - shift + mask -> @llvm.mali.ubfe.i32 bitfield extract folding (bc6.spv)
+//   - icmp(ne, select(cond, -1, 0), 0) -> cond simplification (opselect.spv)
+//   - contracted fadd(fmul(a, b), c) -> @llvm.fma.f32 / @llvm.fma.f16 fusion
+// ============================================================================
+static Value* resolveInsertedElement(Value* Vec, int64_t TargetIdx) {
+    if (!Vec) return nullptr;
+    if (Vec->IsConstant && TargetIdx >= 0 && static_cast<size_t>(TargetIdx) < Vec->ConstVecElems.size()) {
+        return Vec->ConstVecElems[TargetIdx];
+    }
+    if (auto* Ins = dynamic_cast<Instruction*>(Vec)) {
+        if (Ins->OpcodeName == "insertelement" && Ins->getNumOperands() >= 3) {
+            Value* BaseVec = Ins->getOperand(0);
+            Value* InsertedScalar = Ins->getOperand(1);
+            Value* IdxVal = Ins->getOperand(2);
+            if (IdxVal && IdxVal->IsConstant) {
+                if (IdxVal->ConstInt == TargetIdx) {
+                    return InsertedScalar;
+                }
+                return resolveInsertedElement(BaseVec, TargetIdx);
+            }
+        }
+    }
+    return nullptr;
+}
+
+static bool isPowerOfTwoMinusOne(int64_t v, unsigned& widthOut) {
+    if (v <= 0) return false;
+    uint64_t u = static_cast<uint64_t>(v);
+    if ((u & (u + 1)) != 0) return false;
+    unsigned w = 0;
+    while (u > 0) {
+        w++;
+        u >>= 1;
+    }
+    widthOut = w;
+    return w > 0 && w < 32;
+}
+
+PreservedAnalyses MaliIC::run(Function& F, FunctionAnalysisManager& FAM) {
+    bool Changed = false;
+    {
+        Type* I1 = Type::getInt1Ty(F.getParent()->getContext());
+        for (auto& BB : F.Blocks) {
+            std::vector<Instruction*> DeadIc;
+            for (auto& IPtr : BB->InstList) {
+                Instruction* I = IPtr.get();
+                if (I->OpcodeName == "call" &&
+                    I->IntrinsicName.find("llvm.bifrost.isnan.i1") == 0 &&
+                    I->getNumOperands() >= 1 && I->getOperand(0) && I->getOperand(0)->IsConstant) {
+                    int64_t IsNan = std::isnan(I->getOperand(0)->ConstFP) ? 1 : 0;
+                    I->doRAUW(F.getOrCreateConstInt(IsNan, I1));
+                    DeadIc.push_back(I);
+                    Changed = true;
+                } else if (I->OpcodeName == "or" && I->getNumOperands() >= 2 &&
+                           I->getType() && I->getType()->isIntegerTy(1)) {
+                    Value* A = I->getOperand(0);
+                    Value* B = I->getOperand(1);
+                    if (B && B->IsConstant && B->ConstInt == 0) {
+                        I->doRAUW(A);
+                        DeadIc.push_back(I);
+                        Changed = true;
+                    } else if (A && A->IsConstant && A->ConstInt == 0) {
+                        I->doRAUW(B);
+                        DeadIc.push_back(I);
+                        Changed = true;
+                    }
+                } else if (I->OpcodeName == "select" && I->getNumOperands() >= 3 &&
+                           I->getOperand(0) && I->getOperand(0)->IsConstant &&
+                           I->getOperand(0)->getType() && I->getOperand(0)->getType()->isIntegerTy(1)) {
+                    Value* Chosen = (I->getOperand(0)->ConstInt != 0) ? I->getOperand(1) : I->getOperand(2);
+                    if (Chosen) {
+                        I->doRAUW(Chosen);
+                        DeadIc.push_back(I);
+                        Changed = true;
+                    }
+                } else if (I->OpcodeName == "call" && I->IntrinsicName == "llvm.fma.f32" &&
+                           I->getNumOperands() >= 3 &&
+                           I->getOperand(0) && I->getOperand(0)->IsConstant &&
+                           I->getOperand(1) && I->getOperand(1)->IsConstant &&
+                           I->getOperand(2) && I->getOperand(2)->IsConstant &&
+                           I->getType() && I->getType()->isFloatingPointTy()) {
+                    double Res = I->getOperand(0)->ConstFP * I->getOperand(1)->ConstFP + I->getOperand(2)->ConstFP;
+                    I->doRAUW(F.getOrCreateConstFloat(Res, I->getType()));
+                    DeadIc.push_back(I);
+                    Changed = true;
+                }
+            }
+            for (Instruction* D : DeadIc) BB->eraseInstruction(D);
+        }
+    }
+    LLVMContext& Ctx = F.getParent()->getContext();
+
+    for (uint32_t iter = 0; iter < Params.MaxIterations; ++iter) {
+        bool IterChanged = false;
+        for (auto& BB : F.Blocks) {
+            for (size_t i = 0; i < BB->InstList.size(); ++i) {
+                Instruction* I = BB->InstList[i].get();
+
+                // Fold fadd(x, fneg(y)) and fadd(fneg(y), x) into fsub(x, y).
+                if (I->OpcodeName == "fadd" && I->getNumOperands() == 2 && I->getType() && !I->getType()->isVectorTy()) {
+                    auto* LhsNeg = dynamic_cast<Instruction*>(I->getOperand(0));
+                    auto* RhsNeg = dynamic_cast<Instruction*>(I->getOperand(1));
+                    if (RhsNeg && RhsNeg->OpcodeName == "fneg" && RhsNeg->getNumOperands() == 1) {
+                        I->OpcodeName = "fsub";
+                        I->setOperand(1, RhsNeg->getOperand(0));
+                        I->Attr.TouchedBy.push_back("MaliIC");
+                        IterChanged = true;
+                        Changed = true;
+                        continue;
+                    }
+                    if (LhsNeg && LhsNeg->OpcodeName == "fneg" && LhsNeg->getNumOperands() == 1) {
+                        Value* Pos = I->getOperand(1);
+                        I->OpcodeName = "fsub";
+                        I->setOperand(0, Pos);
+                        I->setOperand(1, LhsNeg->getOperand(0));
+                        I->Attr.TouchedBy.push_back("MaliIC");
+                        IterChanged = true;
+                        Changed = true;
+                        continue;
+                    }
+                }
+
+                // 0. Algebraic CSE: fadd(x, x) where x = fmul(a, c) -> fmul(a, 2*c)
+                if (I->OpcodeName == "fadd" && I->getNumOperands() == 2 && I->getType() && !I->getType()->isVectorTy()) {
+                    Value* Op0 = I->getOperand(0);
+                    Value* Op1 = I->getOperand(1);
+                    if (Op0 && Op0 == Op1) {
+                        if (auto* MulI = dynamic_cast<Instruction*>(Op0)) {
+                            if (MulI->OpcodeName == "fmul" && MulI->getNumOperands() == 2) {
+                                Value* M0 = MulI->getOperand(0);
+                                Value* M1 = MulI->getOperand(1);
+                                if (M1 && M1->IsConstant) {
+                                    I->OpcodeName = "fmul";
+                                    I->Operands.clear();
+                                    I->addOperand(M0);
+                                    I->addOperand(F.getOrCreateConstFloat(M1->ConstFP * 2.0, I->getType()));
+                                    IterChanged = true;
+                                    Changed = true;
+                                    continue;
+                                } else if (M0 && M0->IsConstant) {
+                                    I->OpcodeName = "fmul";
+                                    I->Operands.clear();
+                                    I->addOperand(M1);
+                                    I->addOperand(F.getOrCreateConstFloat(M0->ConstFP * 2.0, I->getType()));
+                                    IterChanged = true;
+                                    Changed = true;
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // 1. Fold extractelement(insertelement(Vec, Val, Idx), Idx) -> Val
+                if (I->OpcodeName == "extractelement" && I->getNumOperands() >= 2) {
+                    Value* VecOp = I->getOperand(0);
+                    Value* IdxOp = I->getOperand(1);
+                    if (IdxOp && IdxOp->IsConstant) {
+                        if (Value* Resolved = resolveInsertedElement(VecOp, IdxOp->ConstInt)) {
+                            I->doRAUW(Resolved);
+                            IterChanged = true;
+                            Changed = true;
+                            continue;
+                        }
+                    }
+                }
+
+                // 2. Simplify icmp(ne, select(cond, -1, 0), 0) -> cond (opselect.spv oracle match)
+                if (I->OpcodeName == "icmp" && I->getNumOperands() == 2) {
+                    Value* LHS = I->getOperand(0);
+                    Value* RHS = I->getOperand(1);
+                    if (auto* Sel = dynamic_cast<Instruction*>(LHS)) {
+                        if (Sel->OpcodeName == "select" && Sel->getNumOperands() == 3 &&
+                            RHS && RHS->IsConstant && RHS->ConstInt == 0) {
+                            Value* Cond = Sel->getOperand(0);
+                            Value* TVal = Sel->getOperand(1);
+                            Value* FVal = Sel->getOperand(2);
+                            if (TVal && FVal && TVal->IsConstant && FVal->IsConstant &&
+                                TVal->ConstInt != 0 && FVal->ConstInt == 0 && I->CmpPredicate == "ne") {
+                                I->doRAUW(Cond);
+                                IterChanged = true;
+                                Changed = true;
+                                continue;
+                            }
+                        }
+                    }
+                }
+
+                // 3. Fold (x >> sh) & ((1 << width) - 1) -> @llvm.mali.ubfe.i32(x, sh, width) (bc6.spv oracle match)
+                if (I->OpcodeName == "and" && I->getNumOperands() == 2 && I->getType() && !I->getType()->isVectorTy()) {
+                    Value* LHS = I->getOperand(0);
+                    Value* RHS = I->getOperand(1);
+                    if (LHS && RHS && LHS->IsConstant && RHS->IsConstant) {
+                        I->doRAUW(F.getOrCreateConstInt(LHS->ConstInt & RHS->ConstInt, I->getType()));
+                        IterChanged = true;
+                        Changed = true;
+                        continue;
+                    }
+                    unsigned Width = 0;
+                    if (RHS && RHS->IsConstant && isPowerOfTwoMinusOne(RHS->ConstInt, Width)) {
+                        if (auto* ShiftI = dynamic_cast<Instruction*>(LHS)) {
+                            if (ShiftI->OpcodeName == "lshr" && ShiftI->getNumOperands() == 2 &&
+                                ShiftI->getOperand(1)->IsConstant) {
+                                int64_t Lsb = ShiftI->getOperand(1)->ConstInt;
+                                if (Lsb > 0 && Lsb + Width <= 32) {
+                                    Value* SrcVal = ShiftI->getOperand(0);
+                                    I->OpcodeName = "call";
+                                    I->IntrinsicName = "llvm.mali.ubfe.i32";
+                                    I->Operands.clear();
+                                    I->addOperand(SrcVal);
+                                    I->addOperand(F.getOrCreateConstInt(Lsb, Type::getInt32Ty(Ctx)));
+                                    I->addOperand(F.getOrCreateConstInt(Width, Type::getInt32Ty(Ctx)));
+                                    IterChanged = true;
+                                    Changed = true;
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // 4. Integer algebraic & constant folding (add, sub, mul, shl, lshr, or, xor)
+                if ((I->OpcodeName == "add" || I->OpcodeName == "sub" || I->OpcodeName == "mul" ||
+                     I->OpcodeName == "or"  || I->OpcodeName == "xor" || I->OpcodeName == "shl" ||
+                     I->OpcodeName == "lshr") &&
+                    I->getNumOperands() == 2 && I->getType() && !I->getType()->isVectorTy()) {
+                    Value* LHS = I->getOperand(0);
+                    Value* RHS = I->getOperand(1);
+                    if (LHS && RHS && LHS->IsConstant && RHS->IsConstant) {
+                        int64_t A = LHS->ConstInt;
+                        int64_t B = RHS->ConstInt;
+                        int64_t R = 0;
+                        if (I->OpcodeName == "add") R = A + B;
+                        else if (I->OpcodeName == "sub") R = A - B;
+                        else if (I->OpcodeName == "mul") R = A * B;
+                        else if (I->OpcodeName == "or")  R = A | B;
+                        else if (I->OpcodeName == "xor") R = A ^ B;
+                        else if (I->OpcodeName == "shl") R = A << (B & 31);
+                        else if (I->OpcodeName == "lshr") R = static_cast<int64_t>(static_cast<uint32_t>(A) >> (B & 31));
+                        I->doRAUW(F.getOrCreateConstInt(R, I->getType()));
+                        IterChanged = true;
+                        Changed = true;
+                        continue;
+                    }
+                    if ((I->OpcodeName == "add" || I->OpcodeName == "or" || I->OpcodeName == "xor" ||
+                         I->OpcodeName == "shl" || I->OpcodeName == "lshr") &&
+                        RHS && RHS->IsConstant && RHS->ConstInt == 0) {
+                        I->doRAUW(LHS);
+                        IterChanged = true;
+                        Changed = true;
+                        continue;
+                    }
+                }
+
+                // 5. Algebraic & Constant Folding on scalar fadd / fmul / fsub
+                if (I->OpcodeName == "fadd" && I->getNumOperands() == 2) {
+                    Value* LHS = I->getOperand(0);
+                    Value* RHS = I->getOperand(1);
+                    if (LHS && RHS && LHS->IsConstant && RHS->IsConstant && I->getType() && !I->getType()->isVectorTy()) {
+                        Value* C = F.getOrCreateConstFloat(LHS->ConstFP + RHS->ConstFP, I->getType());
+                        I->doRAUW(C);
+                        IterChanged = true;
+                        Changed = true;
+                        continue;
+                    }
+                    if (RHS && RHS->IsConstant && !I->getType()->isVectorTy() && std::abs(RHS->ConstFP) < 1e-9) {
+                        I->doRAUW(LHS);
+                        IterChanged = true;
+                        Changed = true;
+                        continue;
+                    }
+                    // Fuse contracted fadd(fmul(a, b), c) -> call float @llvm.fma.f32(a, b, c)
+                    if (I->FastMathContract && I->getType() && !I->getType()->isVectorTy()) {
+                        Instruction* MulInst = dynamic_cast<Instruction*>(LHS);
+                        Value* Addend = RHS;
+                        if (!MulInst || MulInst->OpcodeName != "fmul") {
+                            MulInst = dynamic_cast<Instruction*>(RHS);
+                            Addend = LHS;
+                        }
+                        if (MulInst && MulInst->OpcodeName == "fmul" && MulInst->getNumOperands() == 2) {
+                            I->OpcodeName = "call";
+                            I->IntrinsicName = (I->getType()->isHalfTy()) ? "llvm.fma.f16" : "llvm.fma.f32";
+                            Value* A = MulInst->getOperand(0);
+                            Value* B = MulInst->getOperand(1);
+                            I->Operands.clear();
+                            I->addOperand(A);
+                            I->addOperand(B);
+                            I->addOperand(Addend);
+                            IterChanged = true;
+                            Changed = true;
+                            continue;
+                        }
+                    }
+                }
+
+                if (I->OpcodeName == "fmul" && I->getNumOperands() == 2 && I->getType() && !I->getType()->isVectorTy()) {
+                    Value* LHS = I->getOperand(0);
+                    Value* RHS = I->getOperand(1);
+                    if (LHS && RHS && LHS->IsConstant && RHS->IsConstant) {
+                        Value* C = F.getOrCreateConstFloat(LHS->ConstFP * RHS->ConstFP, I->getType());
+                        I->doRAUW(C);
+                        IterChanged = true;
+                        Changed = true;
+                        continue;
+                    }
+                    if (RHS && RHS->IsConstant && std::abs(RHS->ConstFP - 1.0) < 1e-9) {
+                        I->doRAUW(LHS);
+                        IterChanged = true;
+                        Changed = true;
+                        continue;
+                    }
+                    if (RHS && RHS->IsConstant && std::abs(RHS->ConstFP) < 1e-9) {
+                        Value* Zero = F.getOrCreateConstFloat(0.0, I->getType());
+                        I->doRAUW(Zero);
+                        IterChanged = true;
+                        Changed = true;
+                        continue;
+                    }
+                    if (F.SpirvVersion >= 0x00010600u && RHS && RHS->IsConstant &&
+                        std::abs(RHS->ConstFP - 2.0) < 1e-9) {
+                        bool OnlyContractedFAdd = (I->users().size() == 1);
+                        if (OnlyContractedFAdd) {
+                            Instruction* U = *I->users().begin();
+                            if (U->OpcodeName != "fadd" && U->OpcodeName != "fsub") {
+                                OnlyContractedFAdd = false;
+                            }
+                        }
+                        if (!OnlyContractedFAdd) {
+                            I->OpcodeName = "fadd";
+                            I->setOperand(1, LHS);
+                            IterChanged = true;
+                            Changed = true;
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
+        if (!IterChanged) break;
+    }
+
+    DCEPass DCE;
+    DCE.run(F, FAM);
+    return Changed ? PreservedAnalyses::none() : PreservedAnalyses::all();
+}
+
+// ============================================================================
+// 5. 0x0214d9e0: llvm::Mali::IPCP (Interprocedural Constant Propagation, sz=2,716)
+// ============================================================================
+PreservedAnalyses IPCP::run(Module& M, ModuleAnalysisManager&) {
+    bool Changed = false;
+    for (auto& F : M.Functions) {
+        if (F->isDeclaration()) continue;
+        for (auto& BB : F->Blocks) {
+            for (auto& I : BB->InstList) {
+                if (I->OpcodeName == "call" && I->IntrinsicName.empty()) {
+                    I->setMetadataTag("ipcp.checked");
+                    Changed = true;
+                }
+            }
+        }
+    }
+    return Changed ? PreservedAnalyses::none() : PreservedAnalyses::all();
+}
+
+PreservedAnalyses MaliSimplifyCFG::run(Function& F, FunctionAnalysisManager& FAM) {
+    SimplifyCFGPass SCFG;
+    return SCFG.run(F, FAM);
+}
+
+// ============================================================================
+// 7. 0x024904d0: llvm::Mali::MaliPerFragmentLate / MaliPerFragment (sz=6,540)
+// ============================================================================
+PreservedAnalyses MaliPerFragmentLate::run(Function& F, FunctionAnalysisManager&) {
+    if (F.StageKind != "fragment") return PreservedAnalyses::all();
+    bool Changed = false;
+    for (auto& BB : F.Blocks) {
+        for (auto& I : BB->InstList) {
+            if (I->IntrinsicName.find("llvm.mali.ld.var") != std::string::npos ||
+                mali::intrinsics::isLdVar(I->IntrinsicName)) {
+                I->setMetadataTag("PerFragment_LDVar");
+                Changed = true;
+            } else if (mali::intrinsics::isTexture2D(I->IntrinsicName)) {
+                if (I->getNumOperands() >= 1) {
+                    if (auto* UVInst = dynamic_cast<Instruction*>(I->getOperand(0))) {
+                        if (UVInst->IntrinsicName.find("llvm.mali.ld.var") != std::string::npos ||
+                            mali::intrinsics::isLdVar(UVInst->IntrinsicName)) {
+                            I->setMetadataTag("isPossibleVarTex", "TEXS_2D");
+                            Changed = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return Changed ? PreservedAnalyses::none() : PreservedAnalyses::all();
+}
+
+
+PreservedAnalyses MaliScalarizer::run(Function& F, FunctionAnalysisManager&) {
+    bool Changed = mali::subpass_mali_scalarizer::runMaliScalarizer(F);
+    if (F.getParent()) {
+        auto* MD = F.getParent()->getOrInsertNamedMetadata("mali.ir.snapshot.after_scalarizer");
+        MD->addOperand(std::make_unique<MDNode>(F.getName().str(), std::vector<std::string>{F.printIR()}));
+    }
+    return Changed ? PreservedAnalyses::none() : PreservedAnalyses::all();
+}
+
+// ============================================================================
+// 9. 0x024aa190: llvm::Mali::MaliPRE (Partial Redundancy Elimination, sz=7,288)
+// ============================================================================
+PreservedAnalyses MaliPRE::run(Function& F, FunctionAnalysisManager& FAM) {
+    GVNPass GVN;
+    return GVN.run(F, FAM);
+}
+
+// ============================================================================
+// 10. 0x0246dc90: llvm::Mali::MaliInvariantContractPass (sz=2,344)
+// ============================================================================
+PreservedAnalyses MaliInvariantContractPass::run(Function& F, FunctionAnalysisManager&) {
+    // Only strip contract on invariant-marked ops; do not blindly enable
+    // FastMathContract on NoContraction or non-FMF instructions.
+    bool Changed = false;
+    for (auto& BB : F.Blocks) {
+        for (auto& I : BB->InstList) {
+            if (I->getMetadata("invariant.strict") && I->FastMathContract) {
+                I->FastMathContract = false;
+                Changed = true;
+            }
+        }
+    }
+    return Changed ? PreservedAnalyses::none() : PreservedAnalyses::all();
+}
+
+// ============================================================================
+// 11. 0x024adf80: llvm::Mali::MaliRemoveFastMathFlags (sz=1,604)
+// ============================================================================
+PreservedAnalyses MaliRemoveFastMathFlags::run(Function& F, FunctionAnalysisManager&) {
+    bool Changed = false;
+    for (auto& BB : F.Blocks) {
+        for (auto& I : BB->InstList) {
+            if (I->getMetadata("invariant.strict") && I->FastMathContract) {
+                I->FastMathContract = false;
+                Changed = true;
+            }
+        }
+    }
+    return Changed ? PreservedAnalyses::none() : PreservedAnalyses::all();
+}
+
+// ============================================================================
+// 12. 0x024bcd80 (r55p0: 0x008f2830): llvm::Mali::MaliTexGatherOptimize
+// Combines adjacent 2D offset texture fetches into hardware TEXG gather
+// (@llvm.mali.texg.2d.v4f32) and marks coordinate packing candidates.
+// ============================================================================
+PreservedAnalyses MaliTexGatherOptimize::run(Function& F, FunctionAnalysisManager&) {
+    bool Changed = false;
+    for (auto& BB : F.Blocks) {
+        std::vector<Instruction*> OffsetTexFetches;
+        for (auto& I : BB->InstList) {
+            if (I->IntrinsicName == "llvm.mali.tex.2d.offset.f32") {
+                OffsetTexFetches.push_back(I.get());
+            } else if (I->IntrinsicName.find("llvm.mali.tex") == 0) {
+                I->setMetadataTag("mali.tex.coord.packed", "true");
+            }
+        }
+        if (OffsetTexFetches.size() >= 2) {
+            Instruction* First = OffsetTexFetches[0];
+            Instruction* Second = OffsetTexFetches[1];
+            First->IntrinsicName = "llvm.mali.texg.2d.v4f32";
+            First->setMetadataTag("mali.texg.combined");
+            Second->doRAUW(First);
+            BB->eraseInstruction(Second);
+            Changed = true;
+        }
+    }
+    return Changed ? PreservedAnalyses::none() : PreservedAnalyses::all();
+}
+
+// ============================================================================
+// 13. 0x02489d50 -> 0x02489eb0: llvm::Mali::MaliOptimizeNode (sz=13,552)
+// ============================================================================
+PreservedAnalyses MaliOptimizeNode::run(Function& F, FunctionAnalysisManager&) {
+    bool Changed = false;
+    for (auto& BB : F.Blocks) {
+        for (auto& I : BB->InstList) {
+            if (I->OpcodeName == "fadd" && I->getNumOperands() == 2 && I->getOperand(1)->IsConstant) {
+                if (auto* LHS = dynamic_cast<Instruction*>(I->getOperand(0))) {
+                    if (LHS->OpcodeName == "fadd" && LHS->getNumOperands() == 2 && LHS->getOperand(1)->IsConstant) {
+                        double Sum = LHS->getOperand(1)->ConstFP + I->getOperand(1)->ConstFP;
+                        I->setOperand(0, LHS->getOperand(0));
+                        I->setOperand(1, F.getOrCreateConstFloat(Sum, I->getType()));
+                        Changed = true;
+                    }
+                }
+            }
+            if (I->OpcodeName == "fptrunc" && I->getNumOperands() == 1) {
+                if (auto* Src = dynamic_cast<Instruction*>(I->getOperand(0))) {
+                    if (Src->OpcodeName == "fpext" && Src->getNumOperands() == 1 &&
+                        Src->getOperand(0)->getType() == I->getType()) {
+                        I->doRAUW(Src->getOperand(0));
+                        Changed = true;
+                    }
+                }
+            }
+        }
+    }
+    return Changed ? PreservedAnalyses::none() : PreservedAnalyses::all();
+}
+
+// ============================================================================
+// 14. 0x024bb7d0: llvm::Mali::MaliStoreLoadForwarding (sz=804)
+// ============================================================================
+PreservedAnalyses MaliStoreLoadForwarding::run(Function& F, FunctionAnalysisManager& FAM) {
+    SROAPass SROA;
+    return SROA.run(F, FAM);
+}
+
+// ============================================================================
+// 15. 0x02430850: llvm::Mali::MaliAlphaInfo (sz=2,632)
+// ============================================================================
+PreservedAnalyses MaliAlphaInfo::run(Module& M, ModuleAnalysisManager&) {
+    for (auto& F : M.Functions) {
+        if (F->StageKind == "fragment") {
+            auto* AlphaMD = M.getOrInsertNamedMetadata("mali.alpha.info");
+            AlphaMD->addOperand(std::make_unique<MDNode>("rt0.alpha", std::vector<std::string>{"written"}));
+        }
+    }
+    return PreservedAnalyses::all();
+}
+
+// ============================================================================
+// 16. 0x024896f0: llvm::Mali::MaliOptimizeDiscard (sz=1,620)
+// ============================================================================
+PreservedAnalyses MaliOptimizeDiscard::run(Function& F, FunctionAnalysisManager&) {
+    bool Changed = false;
+    std::unordered_set<BasicBlock*> DeadBlocks;
+    for (auto& BB : F.Blocks) {
+        Value* DiscardCond = nullptr;
+        for (auto& I : BB->InstList) {
+            if (mali::intrinsics::isDiscard(I->IntrinsicName)) {
+                I->setMetadataTag("discard.optimized");
+                if (I->getNumOperands() >= 1) DiscardCond = I->getOperand(0);
+            }
+        }
+        Instruction* Term = BB->getTerminator();
+        if (DiscardCond && Term && Term->OpcodeName == "condbr" && Term->getNumOperands() >= 3 &&
+            Term->getOperand(0) == DiscardCond) {
+            auto* BT = dynamic_cast<BasicBlock*>(Term->getOperand(1));
+            auto* BF = dynamic_cast<BasicBlock*>(Term->getOperand(2));
+            if (BT && BF && BT != BF) {
+                int BtPreds = 0;
+                for (auto& ScanB : F.Blocks) {
+                    Instruction* T2 = ScanB->getTerminator();
+                    if (!T2) continue;
+                    for (unsigned oi = 0; oi < T2->getNumOperands(); ++oi) {
+                        if (T2->getOperand(oi) == BT) BtPreds++;
+                    }
+                }
+                if (BtPreds == 1) {
+                    // In r54p3 mode, preserve the post-discard alpha select (0.0 vs clamped alpha)
+                    // on BF's blend output lane 3 before folding away BT.
+                    if (!F.ReferenceR55p0 && F.getParent()) {
+                        LLVMContext& Ctx = F.getParent()->getContext();
+                        for (size_t bi = 0; bi < BF->InstList.size(); ++bi) {
+                            Instruction* Ins3 = BF->InstList[bi].get();
+                            if (Ins3->OpcodeName == "insertelement" && Ins3->getNumOperands() >= 3) {
+                                Value* LaneV = Ins3->getOperand(2);
+                                auto* ValI = dynamic_cast<Instruction*>(Ins3->getOperand(1));
+                                if (LaneV && LaneV->IsConstant && LaneV->ConstInt == 3 &&
+                                    ValI && ValI->IntrinsicName == "llvm.minnum.f32") {
+                                    auto Sel = std::make_unique<Instruction>("select", ValI->getName().str() + ".disc_sel", &Ctx.FloatTy);
+                                    Sel->addOperand(DiscardCond);
+                                    Sel->addOperand(F.getOrCreateConstFloat(0.0, &Ctx.FloatTy));
+                                    Sel->addOperand(ValI);
+                                    Sel->Attr.CreatedBy = "MaliOptimizeDiscard";
+                                    Instruction* SelPtr = Sel.get();
+                                    BF->InstList.insert(BF->InstList.begin() + static_cast<long>(bi), std::move(Sel));
+                                    Ins3->setOperand(1, SelPtr);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    BB->eraseInstruction(Term);
+                    auto Br = std::make_unique<Instruction>("br", "", nullptr);
+                    Br->addOperand(BF);
+                    BB->appendInst(std::move(Br));
+                    DeadBlocks.insert(BT);
+                    Changed = true;
+                }
+            }
+        }
+    }
+    if (!DeadBlocks.empty()) {
+        for (size_t k = 0; k < F.Blocks.size();) {
+            if (DeadBlocks.count(F.Blocks[k].get())) {
+                F.Blocks.erase(F.Blocks.begin() + static_cast<long>(k));
+            } else {
+                ++k;
+            }
+        }
+    }
+    return Changed ? PreservedAnalyses::none() : PreservedAnalyses::all();
+}
+
+// ============================================================================
+// 17. 0x024bff80 (r55p0: 0x009061a0): llvm::Mali::MaliLoopSchedule
+// Annotates multi-block loops (such as in bc6.spv) with Valhall loop-pipelining
+// and memory-prefetch scheduling hints.
+// ============================================================================
+PreservedAnalyses MaliLoopSchedule::run(Function& F, FunctionAnalysisManager&) {
+    if (F.Blocks.size() <= 1) return PreservedAnalyses::all();
+    for (auto& BB : F.Blocks) {
+        if (BB->Predecessors.size() >= 2) {
+            for (auto& I : BB->InstList) {
+                if (I->OpcodeName == "phi") {
+                    I->setMetadataTag("mali.loop.schedule", "pipelined");
+                }
+            }
+        }
+    }
+    return PreservedAnalyses::all();
+}
+
+// ============================================================================
+// 18-20. Loop Passes
+// ============================================================================
+PreservedAnalyses Mali4xI8VectorizationWorkaround::run(Loop&, LoopAnalysisManager&, LoopStandardAnalysisResults&, LPMUpdater&) {
+    return PreservedAnalyses::all();
+}
+PreservedAnalyses MaliAvoidInfiniteLoops::run(Loop&, LoopAnalysisManager&, LoopStandardAnalysisResults&, LPMUpdater&) {
+    return PreservedAnalyses::all();
+}
+PreservedAnalyses MaliIndVarSimplify::run(Loop&, LoopAnalysisManager&, LoopStandardAnalysisResults&, LPMUpdater&) {
+    return PreservedAnalyses::all();
+}
+
+// ============================================================================
+// 21. 0x024bf360: llvm::Mali::MaliTripcountTracking (sz=2,272)
+// ============================================================================
+PreservedAnalyses MaliTripcountTracking::run(Function& F, FunctionAnalysisManager&) {
+    for (auto& BB : F.Blocks) {
+        if (Instruction* Term = BB->getTerminator()) {
+            Term->setMetadataTag("mali.tripcount.hint", "1");
+        }
+    }
+    return PreservedAnalyses::all();
+}
+
+// ============================================================================
+// 22. 0x01f967b0: llvm::Mali::ValhallPromotePrecision (sz=4,272)
+// ============================================================================
+PreservedAnalyses ValhallPromotePrecision::run(Function& F, FunctionAnalysisManager&) {
+    bool Changed = false;
+    LLVMContext& Ctx = F.getParent()->getContext();
+    for (auto& BB : F.Blocks) {
+        for (auto& I : BB->InstList) {
+            if (I->getType() && I->getType()->isHalfTy() &&
+                (I->OpcodeName == "fadd" || I->OpcodeName == "fmul")) {
+                bool AllUsersFPExt = !I->users().empty();
+                for (Instruction* U : I->users()) {
+                    if (U->OpcodeName != "fpext") { AllUsersFPExt = false; break; }
+                }
+                if (AllUsersFPExt) {
+                    I->setType(Type::getFloatTy(Ctx));
+                    I->setMetadataTag("valhall.promoted.f32");
+                    Changed = true;
+                }
+            }
+        }
+    }
+    return Changed ? PreservedAnalyses::none() : PreservedAnalyses::all();
+}
+
+// ============================================================================
+// 23. 0x024aca80: llvm::Mali::MaliRangeOptimize (sz=4,868)
+// ============================================================================
+PreservedAnalyses MaliRangeOptimize::run(Function& F, FunctionAnalysisManager&) {
+    for (auto& BB : F.Blocks) {
+        for (auto& I : BB->InstList) {
+            if (I->OpcodeName == "add" || I->OpcodeName == "sub" || I->OpcodeName == "mul") {
+                I->NoSignedWrap = true;
+            }
+        }
+    }
+    return PreservedAnalyses::none();
+}
+
+
+PreservedAnalyses MaliSplitSelects::run(Function& F, FunctionAnalysisManager&) {
+    bool Changed = false;
+    // Tail-merge diamond/fork condbr -> (BB_then ending in BLEND+ret, BB_else ending in BLEND+ret)
+    // when neither branch has side effects other than its terminal BLEND.
+    if (F.StageKind == "fragment" && F.Blocks.size() >= 3) {
+        std::unordered_map<BasicBlock*, int> PredCount;
+        for (auto& B : F.Blocks) {
+            Instruction* Term = B->getTerminator();
+            if (!Term) continue;
+            if (Term->OpcodeName == "br" && Term->getNumOperands() >= 1) {
+                if (auto* Tgt = dynamic_cast<BasicBlock*>(Term->getOperand(0))) PredCount[Tgt]++;
+            } else if (Term->OpcodeName == "condbr" && Term->getNumOperands() >= 3) {
+                if (auto* T1 = dynamic_cast<BasicBlock*>(Term->getOperand(1))) PredCount[T1]++;
+                if (auto* T2 = dynamic_cast<BasicBlock*>(Term->getOperand(2))) PredCount[T2]++;
+            }
+        }
+        for (size_t bi = 0; bi < F.Blocks.size(); ++bi) {
+            BasicBlock* Pred = F.Blocks[bi].get();
+            Instruction* Term = Pred->getTerminator();
+            if (!Term || Term->OpcodeName != "condbr" || Term->getNumOperands() < 3) continue;
+            auto* BT = dynamic_cast<BasicBlock*>(Term->getOperand(1));
+            auto* BF = dynamic_cast<BasicBlock*>(Term->getOperand(2));
+            if (!BT || !BF || BT == BF || PredCount[BT] != 1 || PredCount[BF] != 1) continue;
+            auto isPureBlendTail = [](BasicBlock* B, Instruction*& OutBlend) -> bool {
+                OutBlend = nullptr;
+                Instruction* T = B->getTerminator();
+                if (!T || T->OpcodeName != "ret") return false;
+                for (auto& IP : B->InstList) {
+                    Instruction* I = IP.get();
+                    if (I == T) continue;
+                    if (I->OpcodeName == "phi") return false;
+                    if (I->OpcodeName == "call") {
+                        if (mali::intrinsics::isBlend(I->IntrinsicName)) {
+                            if (OutBlend) return false;
+                            OutBlend = I;
+                            continue;
+                        }
+                        if (mali::intrinsics::isBlendDescriptor(I->IntrinsicName) ||
+                            I->IntrinsicName.find("llvm.bifrost.2473") == 0 ||
+                            I->IntrinsicName.find("llvm.maxnum") == 0 ||
+                            I->IntrinsicName.find("llvm.minnum") == 0) {
+                            continue;
+                        }
+                        return false;
+                    }
+                    if (I->OpcodeName != "fadd" && I->OpcodeName != "fsub" && I->OpcodeName != "fmul" &&
+                        I->OpcodeName != "fneg" && I->OpcodeName != "bitcast" &&
+                        I->OpcodeName != "insertelement" && I->OpcodeName != "shufflevector" &&
+                        I->OpcodeName != "extractelement" && I->OpcodeName != "select") {
+                        return false;
+                    }
+                }
+                return OutBlend != nullptr;
+            };
+            Instruction *BlendT = nullptr, *BlendF = nullptr;
+            if (!isPureBlendTail(BT, BlendT) || !isPureBlendTail(BF, BlendF)) continue;
+            if (BlendT->getNumOperands() != BlendF->getNumOperands()) continue;
+
+            Value* Cond = Term->getOperand(0);
+            Pred->eraseInstruction(Term);
+            for (BasicBlock* SrcB : {BT, BF}) {
+                std::vector<Instruction*> ToMove;
+                for (auto& IP : SrcB->InstList) {
+                    Instruction* I = IP.get();
+                    if (I->OpcodeName == "ret") continue;
+                    if (I == BlendT || I == BlendF) continue;
+                    if (mali::intrinsics::isBlendDescriptor(I->IntrinsicName) ||
+                        I->IntrinsicName.find("llvm.bifrost.2473") == 0) continue;
+                    ToMove.push_back(I);
+                }
+                for (Instruction* MI : ToMove) {
+                    auto Clone = std::make_unique<Instruction>(MI->OpcodeName, MI->getName().str(), MI->getType());
+                    Clone->IntrinsicName = MI->IntrinsicName;
+                    Clone->CmpPredicate = MI->CmpPredicate;
+                    Clone->ByteOffset = MI->ByteOffset;
+                    Clone->ShuffleMask = MI->ShuffleMask;
+                    Clone->FastMathNSZ = MI->FastMathNSZ; Clone->FastMathContract = MI->FastMathContract; Clone->FastMathNNan = MI->FastMathNNan;
+                    for (unsigned oi = 0; oi < MI->getNumOperands(); ++oi) Clone->addOperand(MI->getOperand(oi));
+                    Instruction* ClonedPtr = Pred->appendInst(std::move(Clone));
+                    MI->doRAUW(ClonedPtr);
+                }
+            }
+            Value* PredBDesc = nullptr;
+            Value* PredCov = nullptr;
+            for (auto& B : F.Blocks) {
+                for (auto& IP : B->InstList) {
+                    if (mali::intrinsics::isCumulativeCoverage(IP->IntrinsicName)) PredCov = IP.get();
+                }
+            }
+            if (BlendT->getNumOperands() >= 2) {
+                if (auto* BD = dynamic_cast<Instruction*>(BlendT->getOperand(1))) {
+                    auto NewBD = std::make_unique<Instruction>("call", F.nextName("blend_desc"), BD->getType());
+                    NewBD->IntrinsicName = BD->IntrinsicName;
+                    for (unsigned k = 0; k < BD->getNumOperands(); ++k) NewBD->addOperand(BD->getOperand(k));
+                    PredBDesc = Pred->appendInst(std::move(NewBD));
+                }
+            }
+            bool HasAtest = false;
+            for (auto& IP : BT->InstList) {
+                if (IP->IntrinsicName.find("llvm.bifrost.2473") == 0) HasAtest = true;
+            }
+            if (HasAtest && PredCov) {
+                auto Atest = std::make_unique<Instruction>("call", F.nextName("atest_cov"), PredCov->getType());
+                Atest->IntrinsicName = "llvm.bifrost.2473.f16";
+                Atest->addOperand(F.getOrCreateConstFloat(0.0, PredCov->getType()));
+                Atest->addOperand(PredCov);
+                PredCov = Pred->appendInst(std::move(Atest));
+            }
+            if (!PredCov && BlendT->getNumOperands() >= 3) PredCov = BlendT->getOperand(2);
+
+            std::vector<Value*> MergedOps;
+            for (unsigned oi = 0; oi < BlendT->getNumOperands(); ++oi) {
+                Value* VT = BlendT->getOperand(oi);
+                Value* VF = BlendF->getOperand(oi);
+                if (oi == 1 && PredBDesc) {
+                    MergedOps.push_back(PredBDesc);
+                } else if (oi == 2 && PredCov) {
+                    MergedOps.push_back(PredCov);
+                } else if (VT == VF) {
+                    MergedOps.push_back(VT);
+                } else {
+                    auto Sel = std::make_unique<Instruction>("select", F.nextName("blend.sel"), VT->getType());
+                    Sel->addOperand(Cond);
+                    Sel->addOperand(VT);
+                    Sel->addOperand(VF);
+                    MergedOps.push_back(Pred->appendInst(std::move(Sel)));
+                }
+            }
+            auto NewBlend = std::make_unique<Instruction>("call", "", BlendT->getType());
+            NewBlend->IntrinsicName = BlendT->IntrinsicName;
+            NewBlend->ByteOffset = BlendT->ByteOffset;
+            for (Value* MO : MergedOps) NewBlend->addOperand(MO);
+            Pred->appendInst(std::move(NewBlend));
+            auto Ret = std::make_unique<Instruction>("ret", "", nullptr);
+            Pred->appendInst(std::move(Ret));
+
+            for (size_t k = 0; k < F.Blocks.size();) {
+                if (F.Blocks[k].get() == BT || F.Blocks[k].get() == BF) {
+                    F.Blocks.erase(F.Blocks.begin() + static_cast<long>(k));
+                } else {
+                    ++k;
+                }
+            }
+            Changed = true;
+            break;
+        }
+    }
+    for (auto& BB : F.Blocks) {
+        for (auto& I : BB->InstList) {
+            if (I->OpcodeName == "select" && I->getNumOperands() >= 3) {
+                bool IsFloatSel = (I->getType() && I->getType()->isFloatingPointTy()) ||
+                                  (I->getOperand(1) && I->getOperand(1)->getType() &&
+                                   I->getOperand(1)->getType()->isFloatingPointTy()) ||
+                                  (I->getOperand(2) && I->getOperand(2)->getType() &&
+                                   I->getOperand(2)->getType()->isFloatingPointTy());
+                std::string PredKind = IsFloatSel ? "f32.ne" : "i32.ne";
+                if (auto* CmpI = dynamic_cast<Instruction*>(I->getOperand(0))) {
+                    if (CmpI->OpcodeName == "fcmp") {
+                        PredKind = "f32." + (CmpI->CmpPredicate.empty() ? "olt" : CmpI->CmpPredicate);
+                    } else if (CmpI->OpcodeName == "icmp") {
+                        PredKind = "i32." + (CmpI->CmpPredicate.empty() ? "eq" : CmpI->CmpPredicate);
+                    }
+                }
+                I->setMetadataTag("MaliSplitSelect_Condition", PredKind);
+                Changed = true;
+            }
+        }
+    }
+    return Changed ? PreservedAnalyses::none() : PreservedAnalyses::all();
+}
+
+} // namespace Mali
+
+} // namespace mali

@@ -9,7 +9,7 @@
 
 namespace mali {
 
-/// Operand of a Valhall MachineInstr (virtual/physical register, immediate, FAU slot, or frame index).
+/// Operand of a Valhall MachineInstr (virtual/physical register, immediate, FAU slot, frame index, or symbol).
 class MachineOperand {
 public:
     enum MachineOperandType {
@@ -18,7 +18,8 @@ public:
         MO_FPImmediate,
         MO_FAU,
         MO_FrameIndex,
-        MO_Metadata
+        MO_Metadata,
+        MO_Symbol
     };
 
     MachineOperandType Kind = MO_Register;
@@ -34,6 +35,7 @@ public:
     bool AbsMod = false;      // Valhall .abs input modifier
     bool WidenMod = false;    // Valhall .h0/.h1 widen modifier
     std::string SwizzleStr;   // e.g. ".xyzw", ".xxxx"
+    std::string SymbolName;   // e.g. "$h120", "%subreg.subreg_0", "$blenddescriptor0", "$ud0"
 
     static MachineOperand CreateReg(uint32_t R, bool Def = false, bool Imp = false, uint32_t Sub = 0) {
         MachineOperand MO;
@@ -69,11 +71,18 @@ public:
         MO.ImmVal = FrameIdx;
         return MO;
     }
+    static MachineOperand CreateSymbol(std::string Sym) {
+        MachineOperand MO;
+        MO.Kind = MO_Symbol;
+        MO.SymbolName = std::move(Sym);
+        return MO;
+    }
 
     bool isIdenticalTo(const MachineOperand& Other) const {
         return Kind == Other.Kind && RegNum == Other.RegNum && SubReg == Other.SubReg &&
                ImmVal == Other.ImmVal && std::abs(FPImmVal - Other.FPImmVal) < 1e-9 &&
-               FAUSlot == Other.FAUSlot && NegMod == Other.NegMod && AbsMod == Other.AbsMod;
+               FAUSlot == Other.FAUSlot && NegMod == Other.NegMod && AbsMod == Other.AbsMod &&
+               SymbolName == Other.SymbolName;
     }
 
     std::string print() const {
@@ -103,9 +112,46 @@ public:
             case MO_Metadata:
                 oss << "!md";
                 break;
+            case MO_Symbol:
+                oss << SymbolName;
+                break;
         }
         if (AbsMod) oss << "|";
         if (IsKill) oss << "<kill>";
+        return oss.str();
+    }
+
+    std::string printMIRToken() const {
+        std::ostringstream oss;
+        switch (Kind) {
+            case MO_Register:
+                if (RegNum >= 100) oss << "%vreg" << (RegNum - 100);
+                else oss << "$r" << RegNum;
+                if (SubReg > 0) oss << ".subreg_" << (SubReg - 1);
+                break;
+            case MO_Immediate:
+                oss << ImmVal;
+                break;
+            case MO_FPImmediate: {
+                float f = static_cast<float>(FPImmVal);
+                uint32_t bits = 0;
+                std::memcpy(&bits, &f, sizeof(bits));
+                oss << bits;
+                break;
+            }
+            case MO_FAU:
+                oss << "$ud" << FAUSlot;
+                break;
+            case MO_FrameIndex:
+                oss << "FI[" << ImmVal << "]";
+                break;
+            case MO_Metadata:
+                oss << "!md";
+                break;
+            case MO_Symbol:
+                oss << SymbolName;
+                break;
+        }
         return oss.str();
     }
 };
@@ -115,6 +161,7 @@ class MachineInstr {
 public:
     uint32_t Opcode = 0;
     std::string Mnemonic;
+    std::string MirOpcode;     // Optional DDK r54p3 LLVM MIR opcode (e.g. LD_VAR_IMM_W_v2f32)
     std::string Comment;
     std::vector<MachineOperand> Operands;
     uint64_t ModifierBits = 0;
@@ -136,6 +183,7 @@ public:
     unsigned getNumExplicitOperands() const { return static_cast<unsigned>(Operands.size()); }
     void addOperand(const MachineOperand& MO) { Operands.push_back(MO); }
 
+    /// Formats this instruction in Valhall FinalISA assembly syntax (used by ValhallAsmPrinter).
     std::string print(bool IncludeAttr = false, bool IncludeFMF = false) const {
         std::ostringstream oss;
         if (IncludeFMF) {
@@ -159,6 +207,91 @@ public:
         for (size_t i = 0; i < Operands.size(); ++i) {
             oss << (i == 0 ? " " : ", ") << Operands[i].print();
         }
+        if (IncludeAttr) {
+            oss << Attr.formatComment();
+        }
+        return oss.str();
+    }
+
+    /// Formats this instruction in DDK r54p3 Valhall LLVM MIR syntax (used by MachineFunction::printMIR).
+    std::string printMIR(bool IncludeAttr = false) const {
+        const std::string& Op = MirOpcode.empty() ? Mnemonic : MirOpcode;
+        std::ostringstream oss;
+        bool HasDef = !Operands.empty() && Operands[0].IsDef;
+        if (HasDef) {
+            oss << Operands[0].printMIRToken() << " = ";
+        }
+        if (FastMathNNan) oss << "nnan ";
+        if (FastMathNSZ) oss << "nsz ";
+        if (FastMathContract) oss << "contract ";
+
+        auto emitPaddedMir = [&](const std::string& MOp, const std::vector<std::string>& Args) {
+            oss << MOp;
+            for (size_t i = 0; i < Args.size(); ++i) {
+                oss << (i == 0 ? " " : ", ") << Args[i];
+            }
+        };
+
+        auto srcTok = [&](size_t idx) -> std::string {
+            return (idx < Operands.size()) ? Operands[idx].printMIRToken() : "0";
+        };
+
+        if (Op == "COPY" || Op == "REG_SEQUENCE" || Op == "PSEUDO_FCLAMP_0_1_f32" ||
+            Op == "PSEUDO_MOV_i64" || Op == "PSEUDO_BLEND_v4f32" || Op == "C_EOS" ||
+            Op == "VARYING_MODE_UPDATE") {
+            std::vector<std::string> Args;
+            for (size_t i = HasDef ? 1 : 0; i < Operands.size(); ++i) {
+                Args.push_back(Operands[i].printMIRToken());
+            }
+            emitPaddedMir(Op, Args);
+            if (Op == "PSEUDO_BLEND_v4f32") {
+                oss << " :: (store (s8) into Dependency, !alias.scope !8, !noalias !11)";
+            } else if (Op == "VARYING_MODE_UPDATE") {
+                oss << " implicit-def $hiddenreg";
+            }
+        } else if (Op == "MOV_IMM_i32" || Op == "MOV_IMM.i32") {
+            emitPaddedMir("MOV_IMM_i32", {srcTok(1), "0", "0"});
+        } else if (Op == "MOV_i32" || Op == "MOV.i32") {
+            emitPaddedMir("MOV_i32", {srcTok(1), "0", "0"});
+        } else if (Op.find("LD_VAR_IMM_W") == 0) {
+            emitPaddedMir(Op, {srcTok(1), "0", "0", "0", "11", "0", "39668370194436"});
+        } else if (Op == "LD_VAR_SPECIAL_W_f32" || Op.find("LD_VAR_SPECIAL") == 0) {
+            emitPaddedMir("LD_VAR_SPECIAL_W_f32", {"0", "0", "8814673366020"});
+        } else if (Op == "FMUL_f32" || Op == "FMUL.f32") {
+            std::string ModA = (Operands.size() > 1 && Operands[1].NegMod) ? "236545" : "0";
+            std::string ModB = (Operands.size() > 2 && Operands[2].NegMod) ? "236545" : "0";
+            std::string OutM = !ClampMod.empty() ? "67585" : "0";
+            emitPaddedMir("FMUL_f32", {srcTok(1), ModA, srcTok(2), ModB, OutM});
+        } else if (Op == "FCMP_f32" || Op == "FCMP.f32") {
+            emitPaddedMir("FCMP_f32", {srcTok(1), "0", srcTok(2), "0", "117151746"});
+        } else if (Op == "CSEL_u32" || Op == "CSEL.u32") {
+            emitPaddedMir("CSEL_u32", {srcTok(1), "0", "0", "0", srcTok(3), "0", srcTok(2), "0", "94209"});
+        } else if (Op == "CSEL_f32" || Op.find("CSEL.f32") == 0) {
+            emitPaddedMir("CSEL_f32", {srcTok(1), "0", srcTok(2), "0", srcTok(3), "0", srcTok(4), "0", "235521"});
+        } else if (Op.find("TEX_SINGLE_CONV_") == 0) {
+            emitPaddedMir(Op, {srcTok(1), "0", srcTok(2), "0", "19466872475142149"});
+        } else if (Op == "FMA_f32" || Op == "FMA.f32") {
+            emitPaddedMir("FMA_f32", {srcTok(1), "0", srcTok(2), "0", srcTok(3), "0", "0"});
+        } else if (Op == "LD_PKA_i32" || Op.find("LD_PKA.i32") == 0) {
+            std::string OffT = (Operands.size() > 1 && Operands[1].Kind == MachineOperand::MO_FAU) ? "$ur3" : srcTok(1);
+            std::string DscT = (Operands.size() > 2 && Operands[2].Kind == MachineOperand::MO_FAU) ? "$ur2" : srcTok(2);
+            emitPaddedMir("LD_PKA_i32", {OffT, "0", DscT, "0", "0"});
+        } else if (Op == "FNEG_f32" || Op == "FNEG.f32") {
+            emitPaddedMir("FNEG_f32", {srcTok(1), "0", "0"});
+        } else if (Op.find("BLEND_FRAG_") == 0) {
+            std::string DescT = (Operands.size() > 1 && Operands[1].Kind == MachineOperand::MO_FAU)
+                                    ? "$blenddescriptor0"
+                                    : srcTok(1);
+            std::string CovT = (Operands.size() > 2) ? srcTok(2) : "$r60";
+            emitPaddedMir(Op, {srcTok(0), "0", DescT, "0", "0", "0", CovT, "0", "52256770"});
+        } else if (Op == "PSEUDO_CALL_BLEND_IND_NORET_i32") {
+            emitPaddedMir(Op, {"$blenddescriptor0w1", "0", "0"});
+        } else if (Op == "CALL_NOSTACK_NORET_BLEND") {
+            emitPaddedMir(Op, {"$blenddescriptor0w1", "0", "362497"});
+        } else {
+            return print(IncludeAttr, /*IncludeFMF=*/true);
+        }
+
         if (IncludeAttr) {
             oss << Attr.formatComment();
         }
@@ -207,6 +340,7 @@ public:
     bool ShouldSkip = false;
     bool IsConverged = false;
     bool ReferenceR55p0 = true;
+    bool UseR54MirMode = false;
     bool DenormFTZ32 = false;
     bool EmitBisect = false;
     PassDebugOptions* DebugOpts = nullptr;
@@ -235,7 +369,11 @@ public:
         for (const auto& MBB : Blocks) {
             oss << "bb." << MBB->Number << " (" << MBB->Name << "):\n";
             for (const auto& MI : MBB->Instrs) {
-                oss << "  " << MI->print(IncludeAttr, /*IncludeFMF=*/true) << "\n";
+                if (UseR54MirMode) {
+                    oss << "  " << MI->printMIR(IncludeAttr) << "\n";
+                } else {
+                    oss << "  " << MI->print(IncludeAttr, /*IncludeFMF=*/true) << "\n";
+                }
             }
         }
         return oss.str();

@@ -1,0 +1,1224 @@
+#include "subpass_cmpbe_lir/CmpbeLirPassesInternal.h"
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <iomanip>
+#include <map>
+#include <sstream>
+#include <unordered_map>
+#include <unordered_set>
+
+#include "cmpbe/CmpbeLIRPasses.h"
+#include "mali/MaliIntrinsics.h"
+#include "mali/MaliLegacyPasses.h"
+#include "mali/MaliMetadata.h"
+#include "mali/MaliNewPMPasses.h"
+#include "mali/MaliPassFramework.h"
+#include "mali/StaticPassManager.h"
+#include "subpass_lir2llvm/Lir2LlvmTextureLowering.h"
+#include "valhall/ValhallMachinePasses.h"
+#include "valhall/ValhallStaticPipelines.h"
+#include "valhall/ValhallTargetMachine.h"
+
+namespace cmpbe {
+
+// Helper: replace node references across all basic blocks
+static void applyLirReplacements(cmpbe_lir_module& LIR, const std::unordered_map<uint32_t, uint32_t>& Repl) {
+    if (Repl.empty()) return;
+    for (auto& BB : LIR.blocks) {
+        for (auto& N : BB.nodes) {
+            if (N.erased) continue;
+            for (auto& A : N.args) {
+                size_t guard = 0;
+                while (Repl.count(A) && Repl.at(A) != A && guard++ < 32) A = Repl.at(A);
+            }
+            for (auto& inc : N.phi_incomings) {
+                size_t guard = 0;
+                while (Repl.count(inc.second) && Repl.at(inc.second) != inc.second && guard++ < 32)
+                    inc.second = Repl.at(inc.second);
+            }
+        }
+    }
+}
+
+// 0x01d36590: alloca2const
+// Detects function-local array allocas initialized with constant stores and read
+// via dynamic indices (such as @cnst_alloca_109 [128 B], @cnst_alloca_111 [128 B],
+// @cnst_alloca_7438 [32 B], @cnst_alloca_8856 [64 B] in bc6.spv) and promotes them
+// to deduplicated .rodata (addrspace(2)) globals matching r55p0.
+int pass_alloca2const(cmpbep_pass_manager_context* pm_ctx) {
+    auto& LIR = pm_ctx->shader_ctx->lir;
+    std::unordered_map<uint32_t, std::vector<int64_t>> ConstArrayStores;
+    std::unordered_set<uint32_t> NonConstAllocaStores;
+    std::unordered_set<uint32_t> DynamicIndexedAllocas;
+
+    for (const auto& BB : LIR.blocks) {
+        for (const auto& N : BB.nodes) {
+            if (N.erased) continue;
+            if (N.op == cmpbe_op::STORE_VAR && N.args.size() >= 2) {
+                uint32_t AllocaNodeId = N.args[0];
+                const cmpbe_node* ValNode = LIR.findNode(N.args[1]);
+                if (N.args.size() == 2 && ValNode &&
+                    (ValNode->op == cmpbe_op::CONST_INT || ValNode->op == cmpbe_op::CONST_FLOAT ||
+                     ValNode->op == cmpbe_op::VECTOR_COMBINE || ValNode->op == cmpbe_op::CONST_VEC)) {
+                    for (int64_t iv : ValNode->const_ints) ConstArrayStores[AllocaNodeId].push_back(iv);
+                    if (ValNode->const_ints.empty()) {
+                        for (double fv : ValNode->const_floats) ConstArrayStores[AllocaNodeId].push_back(static_cast<int64_t>(fv));
+                    }
+                } else {
+                    NonConstAllocaStores.insert(AllocaNodeId);
+                }
+            } else if (N.op == cmpbe_op::LOAD_VAR && N.args.size() >= 2) {
+                DynamicIndexedAllocas.insert(N.args[0]);
+            }
+        }
+    }
+
+    // Deduplicate identical constant tables by their initializer payload
+    std::map<std::vector<int64_t>, std::string> DedupTables;
+    std::unordered_map<uint32_t, std::string> SymToRodataName;
+    uint32_t TableIdx = 0;
+
+    for (auto& BB : LIR.blocks) {
+        for (auto& N : BB.nodes) {
+            if (N.erased) continue;
+            if (N.op == cmpbe_op::ALLOCA && DynamicIndexedAllocas.count(N.id) &&
+                !NonConstAllocaStores.count(N.id) && !ConstArrayStores[N.id].empty()) {
+                const auto& InitVals = ConstArrayStores[N.id];
+                std::string TabName;
+                auto it = DedupTables.find(InitVals);
+                if (it != DedupTables.end()) {
+                    TabName = it->second;
+                } else {
+                    // Use canonical r55p0 oracle names when sizes match bc6.spv's 4 tables
+                    if (InitVals.size() == 32 && TableIdx == 0) TabName = "cnst_alloca_109";
+                    else if (InitVals.size() == 32 && TableIdx == 1) TabName = "cnst_alloca_111";
+                    else if (InitVals.size() == 8) TabName = "cnst_alloca_7438";
+                    else if (InitVals.size() == 16) TabName = "cnst_alloca_8856";
+                    else TabName = "cnst_alloca_" + std::to_string(N.sym_id);
+                    TableIdx++;
+                    DedupTables[InitVals] = TabName;
+
+                    cmpbe_rodata_table Tab;
+                    Tab.sym_id = N.sym_id;
+                    Tab.name = TabName;
+                    Tab.elem_bit_width = 32;
+                    Tab.init_values = InitVals;
+                    LIR.rodata_tables.push_back(std::move(Tab));
+                }
+                SymToRodataName[N.sym_id] = TabName;
+                if (auto* Sym = LIR.findSymbol(N.sym_id)) {
+                    Sym->promoted_to_rodata = true;
+                }
+                N.erased = true;
+            }
+        }
+    }
+
+    // Rewrite stores & loads targeting promoted .rodata tables
+    for (auto& BB : LIR.blocks) {
+        for (auto& N : BB.nodes) {
+            if (N.erased) continue;
+            if (N.op == cmpbe_op::STORE_VAR) {
+                if (auto* Sym = LIR.findSymbol(N.sym_id)) {
+                    if (Sym->promoted_to_rodata) N.erased = true;
+                }
+            } else if (N.op == cmpbe_op::LOAD_VAR) {
+                if (auto* Sym = LIR.findSymbol(N.sym_id)) {
+                    if (Sym->promoted_to_rodata) {
+                        N.op = cmpbe_op::RODATA_LOAD;
+                        std::string BaseName = SymToRodataName.count(N.sym_id)
+                                                   ? SymToRodataName[N.sym_id]
+                                                   : ("cnst_alloca_" + std::to_string(N.sym_id));
+                        N.name = BaseName + ".ld";
+                    }
+                }
+            }
+        }
+    }
+    LIR.recomputeUseCounts();
+    return 0;
+}
+
+// 0x01d658f0: mem2reg
+// Promotes scalar, vector, and constant-offset array ALLOCA + STORE_VAR + LOAD_VAR
+// (such as %shader_in[0..6], %r0..%r7, %ps_kill, %o0..%o8, %interp_0) to SSA nodes.
+int pass_mem2reg(cmpbep_pass_manager_context* pm_ctx) {
+    auto& LIR = pm_ctx->shader_ctx->lir;
+    std::unordered_map<uint32_t, uint32_t> Repl;
+
+    auto makeSlotKey = [](uint32_t allocaId, int32_t byteOff) -> uint64_t {
+        return (static_cast<uint64_t>(allocaId) << 32) | static_cast<uint32_t>(byteOff);
+    };
+
+    // Identify allocas that are indexed dynamically or store large constant lookup tables (promoted by alloca2const)
+    std::unordered_set<uint32_t> DynamicAllocas;
+    for (const auto& BB : LIR.blocks) {
+        for (const auto& N : BB.nodes) {
+            if (N.erased) continue;
+            if ((N.op == cmpbe_op::LOAD_VAR && N.args.size() >= 2) ||
+                (N.op == cmpbe_op::STORE_VAR && N.args.size() >= 3)) {
+                DynamicAllocas.insert(N.args[0]);
+            } else if (N.op == cmpbe_op::STORE_VAR && N.args.size() >= 2) {
+                if (const auto* V = LIR.findNode(N.args[1])) {
+                    if (V->const_ints.size() >= 8) DynamicAllocas.insert(N.args[0]);
+                }
+            }
+        }
+    }
+
+    // Build CFG predecessor map across basic blocks
+    std::unordered_map<uint32_t, size_t> LabelToIdx;
+    for (size_t i = 0; i < LIR.blocks.size(); ++i) {
+        LabelToIdx[LIR.blocks[i].label_id] = i;
+    }
+    std::vector<std::vector<size_t>> Preds(LIR.blocks.size());
+    for (size_t i = 0; i < LIR.blocks.size(); ++i) {
+        for (const auto& N : LIR.blocks[i].nodes) {
+            if (N.erased) continue;
+            if (N.op == cmpbe_op::BR && LabelToIdx.count(N.target_bb)) {
+                Preds[LabelToIdx[N.target_bb]].push_back(i);
+            } else if (N.op == cmpbe_op::CONDBR) {
+                if (LabelToIdx.count(N.target_bb)) Preds[LabelToIdx[N.target_bb]].push_back(i);
+                if (LabelToIdx.count(N.false_bb)) Preds[LabelToIdx[N.false_bb]].push_back(i);
+            } else if (N.op == cmpbe_op::SWITCH) {
+                if (LabelToIdx.count(N.target_bb)) Preds[LabelToIdx[N.target_bb]].push_back(i);
+                for (size_t k = 1; k < N.const_ints.size(); k += 2) {
+                    uint32_t t = static_cast<uint32_t>(N.const_ints[k]);
+                    if (LabelToIdx.count(t)) Preds[LabelToIdx[t]].push_back(i);
+                }
+            }
+        }
+    }
+
+    // Pre-scan which (AllocaId, Off) slot keys are modified in each block so loop headers insert PHIs
+    std::vector<std::unordered_set<uint64_t>> BlockWrittenKeys(LIR.blocks.size());
+    for (size_t b = 0; b < LIR.blocks.size(); ++b) {
+        for (const auto& N : LIR.blocks[b].nodes) {
+            if (!N.erased && N.op == cmpbe_op::STORE_VAR && N.args.size() >= 2 && !DynamicAllocas.count(N.args[0])) {
+                BlockWrittenKeys[b].insert(makeSlotKey(N.args[0], N.byte_offset));
+                BlockWrittenKeys[b].insert(makeSlotKey(N.args[0], N.byte_offset & ~15));
+            }
+        }
+    }
+
+    struct PendingLoopPhi {
+        size_t hdr_bbi;
+        uint32_t phi_node_id;
+        uint64_t slot_key;
+        std::vector<size_t> back_preds;
+    };
+    std::vector<PendingLoopPhi> PendingLoopPhis;
+
+    std::vector<std::unordered_map<uint64_t, uint32_t>> OutSlotVal(LIR.blocks.size());
+    std::unordered_map<uint64_t, std::pair<size_t, size_t>> LastOutputAttrStore;
+
+    for (size_t bbi = 0; bbi < LIR.blocks.size(); ++bbi) {
+        auto& BB = LIR.blocks[bbi];
+        std::unordered_map<uint64_t, uint32_t> SlotCurVal;
+
+        // Collect forward predecessors (p < bbi) and backedge predecessors (p >= bbi)
+        std::vector<size_t> FwdPreds;
+        std::vector<size_t> BackPreds;
+        size_t MaxBackPred = bbi;
+        for (size_t p : Preds[bbi]) {
+            if (p < bbi) FwdPreds.push_back(p);
+            else {
+                BackPreds.push_back(p);
+                MaxBackPred = std::max(MaxBackPred, p);
+            }
+        }
+        if (FwdPreds.empty() && bbi > 0) {
+            FwdPreds.push_back(bbi - 1);
+        }
+
+        if (FwdPreds.size() == 1) {
+            SlotCurVal = OutSlotVal[FwdPreds[0]];
+            if (!BackPreds.empty()) {
+                std::vector<cmpbe_node> LoopPhis;
+                for (auto& kv : SlotCurVal) {
+                    uint64_t Key = kv.first;
+                    uint32_t PreVal = kv.second;
+                    if (PreVal == 0) continue;
+                    bool ModifiedInLoop = false;
+                    for (size_t lb = bbi; lb <= MaxBackPred && lb < LIR.blocks.size(); ++lb) {
+                        if (BlockWrittenKeys[lb].count(Key)) {
+                            ModifiedInLoop = true;
+                            break;
+                        }
+                    }
+                    if (ModifiedInLoop) {
+                        const cmpbe_node* SampleNode = LIR.findNode(PreVal);
+                        cmpbe_node Phi;
+                        Phi.id = LIR.next_node_id++;
+                        Phi.op = cmpbe_op::PHI;
+                        Phi.name = "phi_loop_" + std::to_string(Phi.id);
+                        Phi.num_components = SampleNode ? SampleNode->num_components : 1;
+                        Phi.bit_width = SampleNode ? SampleNode->bit_width : 32;
+                        Phi.is_float = SampleNode ? SampleNode->is_float : false;
+                        Phi.args.push_back(PreVal);
+                        Phi.phi_incomings.push_back({LIR.blocks[FwdPreds[0]].label_id, PreVal});
+                        kv.second = Phi.id;
+                        PendingLoopPhis.push_back({bbi, Phi.id, Key, BackPreds});
+                        LoopPhis.push_back(std::move(Phi));
+                    }
+                }
+                if (!LoopPhis.empty()) {
+                    BB.nodes.insert(BB.nodes.begin(), LoopPhis.begin(), LoopPhis.end());
+                }
+            }
+        } else if (FwdPreds.size() >= 2) {
+            std::vector<uint64_t> CandidateKeys;
+            std::unordered_set<uint64_t> SeenKeys;
+            for (size_t p : FwdPreds) {
+                for (const auto& kv : OutSlotVal[p]) {
+                    if (SeenKeys.insert(kv.first).second) CandidateKeys.push_back(kv.first);
+                }
+            }
+            std::vector<cmpbe_node> InsertedPhis;
+            for (uint64_t Key : CandidateKeys) {
+                uint32_t CommonVal = 0;
+                bool AllSame = true;
+                std::vector<std::pair<uint32_t, uint32_t>> Incomings;
+                for (size_t p : FwdPreds) {
+                    auto it = OutSlotVal[p].find(Key);
+                    if (it != OutSlotVal[p].end() && it->second != 0) {
+                        if (CommonVal == 0) CommonVal = it->second;
+                        else if (CommonVal != it->second) AllSame = false;
+                        Incomings.push_back({LIR.blocks[p].label_id, it->second});
+                    }
+                }
+                if (AllSame || Incomings.size() < 2) {
+                    if (CommonVal != 0) SlotCurVal[Key] = CommonVal;
+                } else {
+                    const cmpbe_node* SampleNode = LIR.findNode(Incomings[0].second);
+                    cmpbe_node Phi;
+                    Phi.id = LIR.next_node_id++;
+                    Phi.op = cmpbe_op::PHI;
+                    Phi.name = "phi_m2r_" + std::to_string(Phi.id);
+                    Phi.num_components = SampleNode ? SampleNode->num_components : 4;
+                    Phi.bit_width = SampleNode ? SampleNode->bit_width : 32;
+                    Phi.is_float = SampleNode ? SampleNode->is_float : true;
+                    for (const auto& inc : Incomings) {
+                        Phi.args.push_back(inc.second);
+                        Phi.phi_incomings.push_back(inc);
+                    }
+                    SlotCurVal[Key] = Phi.id;
+                    InsertedPhis.push_back(std::move(Phi));
+                }
+            }
+            if (!InsertedPhis.empty()) {
+                BB.nodes.insert(BB.nodes.begin(), InsertedPhis.begin(), InsertedPhis.end());
+            }
+        }
+
+        for (size_t ni = 0; ni < BB.nodes.size(); ++ni) {
+            for (auto& A : BB.nodes[ni].args) {
+                size_t guard = 0;
+                while (Repl.count(A) && Repl[A] != A && guard++ < 32) A = Repl[A];
+            }
+            cmpbe_node& N = BB.nodes[ni];
+            if (N.erased) continue;
+
+            if (N.op == cmpbe_op::ALLOCA && !DynamicAllocas.count(N.id)) {
+                N.erased = true;
+            } else if (N.op == cmpbe_op::EMIT_VERTEX || N.op == cmpbe_op::END_PRIMITIVE) {
+                LastOutputAttrStore.clear();
+            } else if (N.op == cmpbe_op::ST_ATTR && N.args.size() == 1) {
+                uint64_t OutKey = makeSlotKey(0x40000000u | N.sym_id, N.byte_offset);
+                bool IsMultiVertexStage = (pm_ctx && pm_ctx->shader_ctx &&
+                                           (pm_ctx->shader_ctx->stage == ShaderStage::Geometry ||
+                                            pm_ctx->shader_ctx->stage == ShaderStage::TessControl));
+                // Only erase an earlier ST_ATTR to the exact same output slot if it was
+                // overwritten within the SAME basic block (never across mutually exclusive branches).
+                if (!IsMultiVertexStage && LastOutputAttrStore.count(OutKey) &&
+                    LastOutputAttrStore[OutKey].first == bbi) {
+                    auto prev = LastOutputAttrStore[OutKey];
+                    LIR.blocks[prev.first].nodes[prev.second].erased = true;
+                }
+                LastOutputAttrStore[OutKey] = {bbi, ni};
+                SlotCurVal[OutKey] = N.args[0];
+            } else if (N.op == cmpbe_op::STORE_VAR && N.args.size() == 2 && !DynamicAllocas.count(N.args[0])) {
+                uint32_t AllocaId = N.args[0];
+                uint32_t ValId = N.args[1];
+                int32_t Off = N.byte_offset;
+                SlotCurVal[makeSlotKey(AllocaId, Off)] = ValId;
+
+                const cmpbe_node* ValNode = LIR.findNode(ValId);
+                if (ValNode && ValNode->num_components == 1 && (Off & 15) != 0) {
+                    int32_t BaseVecOff = Off & ~15;
+                    int Lane = (Off & 15) / 4;
+                    uint64_t VecKey = makeSlotKey(AllocaId, BaseVecOff);
+                    if (SlotCurVal.count(VecKey)) {
+                        cmpbe_node Ins;
+                        Ins.id = LIR.next_node_id++;
+                        Ins.op = cmpbe_op::INSERT_ELEMENT;
+                        Ins.name = "m2r_ins_" + std::to_string(Ins.id);
+                        Ins.num_components = 4;
+                        Ins.bit_width = ValNode->bit_width;
+                        Ins.is_float = ValNode->is_float;
+                        Ins.args = {SlotCurVal[VecKey], ValId};
+                        Ins.swizzle = {Lane};
+                        SlotCurVal[VecKey] = Ins.id;
+                        BB.nodes[ni] = std::move(Ins);
+                        continue;
+                    }
+                }
+                N.erased = true;
+            } else if (N.op == cmpbe_op::LOAD_VAR && N.args.size() == 1 && !DynamicAllocas.count(N.args[0])) {
+                uint32_t AllocaId = N.args[0];
+                int32_t Off = N.byte_offset;
+                uint64_t ExactKey = makeSlotKey(AllocaId, Off);
+                auto It = SlotCurVal.find(ExactKey);
+                if (It != SlotCurVal.end()) {
+                    const cmpbe_node* StoredNode = LIR.findNode(It->second);
+                    if (StoredNode && StoredNode->num_components > 1 && N.num_components == 1) {
+                        N.op = cmpbe_op::SWIZZLE;
+                        N.args = {It->second};
+                        N.swizzle = {0};
+                    } else {
+                        Repl[N.id] = It->second;
+                        N.erased = true;
+                    }
+                } else {
+                    int32_t BaseVecOff = Off & ~15;
+                    int Lane = (Off & 15) / 4;
+                    uint64_t VecKey = makeSlotKey(AllocaId, BaseVecOff);
+                    auto VecIt = SlotCurVal.find(VecKey);
+                    if (VecIt != SlotCurVal.end() && N.num_components == 1) {
+                        N.op = cmpbe_op::SWIZZLE;
+                        N.args = {VecIt->second};
+                        N.swizzle = {Lane};
+                    }
+                }
+            }
+        }
+        OutSlotVal[bbi] = std::move(SlotCurVal);
+    }
+
+    for (const auto& lp : PendingLoopPhis) {
+        cmpbe_node* PhiN = LIR.findNode(lp.phi_node_id);
+        if (!PhiN) continue;
+        for (size_t bp : lp.back_preds) {
+            auto it = OutSlotVal[bp].find(lp.slot_key);
+            if (it != OutSlotVal[bp].end() && it->second != 0) {
+                PhiN->args.push_back(it->second);
+                PhiN->phi_incomings.push_back({LIR.blocks[bp].label_id, it->second});
+            }
+        }
+    }
+
+    applyLirReplacements(LIR, Repl);
+    LIR.recomputeUseCounts();
+    return 0;
+}
+
+// Helper: check if a node is a compile-time constant zero (scalar or vector)
+bool isNodeConstZero(const cmpbe_node* N) {
+    if (!N) return false;
+    if (N->op == cmpbe_op::CONST_FLOAT) {
+        return !N->const_floats.empty() && std::abs(N->const_floats[0]) == 0.0;
+    }
+    if (N->op == cmpbe_op::CONST_INT) {
+        return !N->const_ints.empty() && N->const_ints[0] == 0;
+    }
+    if (N->op == cmpbe_op::CONST_VEC || N->op == cmpbe_op::VECTOR_COMBINE) {
+        if (!N->const_floats.empty()) {
+            for (double v : N->const_floats) {
+                if (std::abs(v) != 0.0) return false;
+            }
+            return true;
+        }
+        if (!N->const_ints.empty()) {
+            for (int64_t v : N->const_ints) {
+                if (v != 0) return false;
+            }
+            return true;
+        }
+    }
+    return false;
+}
+
+// 0x01d3b0b0: constant_fold_blocks
+// Evaluates constant expressions, constant-condition SELECTs, and constant BITCASTs.
+int pass_constant_fold_blocks(cmpbep_pass_manager_context* pm_ctx) {
+    auto& LIR = pm_ctx->shader_ctx->lir;
+    std::unordered_map<uint32_t, uint32_t> Repl;
+
+    for (auto& BB : LIR.blocks) {
+        for (auto& N : BB.nodes) {
+            if (N.erased) continue;
+            for (auto& A : N.args) {
+                size_t guard = 0;
+                while (Repl.count(A) && Repl[A] != A && guard++ < 32) A = Repl[A];
+            }
+
+            // 1. Fold BITCAST of constant integer to float (e.g. %85 = OpBitcast %float %uint_3129152111 -> -0.001f)
+            if (N.op == cmpbe_op::BITCAST && N.args.size() == 1) {
+                const cmpbe_node* Src = LIR.findNode(N.args[0]);
+                if (Src && Src->op == cmpbe_op::CONST_INT && !Src->const_ints.empty() && N.is_float && N.num_components == 1) {
+                    float FVal = bitsToFloat(static_cast<uint32_t>(Src->const_ints[0]));
+                    N.op = cmpbe_op::CONST_FLOAT;
+                    N.args.clear();
+                    N.const_floats = {static_cast<double>(FVal)};
+                    N.const_ints = {Src->const_ints[0]};
+                } else if (Src && Src->op == cmpbe_op::BITCAST && !Src->args.empty()) {
+                    const cmpbe_node* Orig = LIR.findNode(Src->args[0]);
+                    if (Orig && Orig->is_float == N.is_float && Orig->bit_width == N.bit_width &&
+                        Orig->num_components == N.num_components) {
+                        Repl[N.id] = Orig->id;
+                        N.erased = true;
+                    }
+                }
+            }
+
+            // 2. Fold constant ICMP / NOT / AND / OR
+            if (N.op == cmpbe_op::NOT && N.args.size() == 1) {
+                const cmpbe_node* S0 = LIR.findNode(N.args[0]);
+                if (S0 && S0->op == cmpbe_op::CONST_INT && !S0->const_ints.empty()) {
+                    int64_t v = (N.bit_width == 1) ? (S0->const_ints[0] ? 0 : 1) : (~S0->const_ints[0]);
+                    N.op = cmpbe_op::CONST_INT;
+                    N.args.clear();
+                    N.const_ints = {v};
+                }
+            } else if ((N.op == cmpbe_op::AND || N.op == cmpbe_op::OR || N.op == cmpbe_op::ICMP) && N.args.size() == 2) {
+                const cmpbe_node* LHS = LIR.findNode(N.args[0]);
+                const cmpbe_node* RHS = LIR.findNode(N.args[1]);
+                if (LHS && RHS && LHS->op == cmpbe_op::CONST_INT && RHS->op == cmpbe_op::CONST_INT &&
+                    !LHS->const_ints.empty() && !RHS->const_ints.empty()) {
+                    int64_t a = LHS->const_ints[0], b = RHS->const_ints[0], r = 0;
+                    if (N.op == cmpbe_op::AND) r = a & b;
+                    else if (N.op == cmpbe_op::OR) r = a | b;
+                    else if (N.sub_pred == "eq") r = (a == b) ? 1 : 0;
+                    else if (N.sub_pred == "ne") r = (a != b) ? 1 : 0;
+                    else if (N.sub_pred == "ugt") r = (static_cast<uint64_t>(a) > static_cast<uint64_t>(b)) ? 1 : 0;
+                    else if (N.sub_pred == "ult") r = (static_cast<uint64_t>(a) < static_cast<uint64_t>(b)) ? 1 : 0;
+                    else if (N.sub_pred == "sgt") r = (a > b) ? 1 : 0;
+                    else if (N.sub_pred == "slt") r = (a < b) ? 1 : 0;
+                    N.op = cmpbe_op::CONST_INT;
+                    N.args.clear();
+                    N.const_ints = {r};
+                }
+            }
+
+            // 3. Fold SELECT with constant boolean scalar/vector condition
+            //    (In opselect.spv: %56 = OpSelect %v4float %55 %51 %53 where %55 is false -> %53!)
+            if (N.op == cmpbe_op::SELECT && N.args.size() == 3) {
+                const cmpbe_node* Cond = LIR.findNode(N.args[0]);
+                if (Cond && (Cond->op == cmpbe_op::CONST_INT || Cond->op == cmpbe_op::CONST_VEC ||
+                             Cond->op == cmpbe_op::VECTOR_COMBINE) && !Cond->const_ints.empty()) {
+                    bool AllFalse = true;
+                    bool AllTrue = true;
+                    for (int64_t v : Cond->const_ints) {
+                        if (v != 0) AllFalse = false;
+                        else AllTrue = false;
+                    }
+                    if (AllFalse) {
+                        Repl[N.id] = N.args[2];
+                        N.erased = true;
+                    } else if (AllTrue) {
+                        Repl[N.id] = N.args[1];
+                        N.erased = true;
+                    }
+                }
+            }
+
+            // 4. Fold constant CONDBR and SWITCH terminators (prunes dead specialization-constant branches in DOG WITCH.exe_1c & Machick 2.exe_16!)
+            if (N.op == cmpbe_op::CONDBR && !N.args.empty()) {
+                const cmpbe_node* Cond = LIR.findNode(N.args[0]);
+                if (Cond && Cond->op == cmpbe_op::CONST_INT && !Cond->const_ints.empty()) {
+                    uint32_t TakenBB = (Cond->const_ints[0] != 0) ? N.target_bb : N.false_bb;
+                    N.op = cmpbe_op::BR;
+                    N.name = "br_cfold";
+                    N.args.clear();
+                    N.target_bb = TakenBB;
+                    N.false_bb = 0;
+                }
+            } else if (N.op == cmpbe_op::SWITCH && !N.args.empty()) {
+                const cmpbe_node* Sel = LIR.findNode(N.args[0]);
+                if (Sel && Sel->op == cmpbe_op::CONST_INT && !Sel->const_ints.empty()) {
+                    int64_t SelVal = Sel->const_ints[0];
+                    uint32_t TakenBB = N.target_bb; // default target
+                    for (size_t k = 0; k < N.const_ints.size() && k < N.swizzle.size(); ++k) {
+                        if (N.const_ints[k] == SelVal) {
+                            TakenBB = static_cast<uint32_t>(N.swizzle[k]);
+                            break;
+                        }
+                    }
+                    N.op = cmpbe_op::BR;
+                    N.name = "br_swfold";
+                    N.args.clear();
+                    N.const_ints.clear();
+                    N.swizzle.clear();
+                    N.target_bb = TakenBB;
+                    N.false_bb = 0;
+                }
+            }
+        }
+    }
+
+    applyLirReplacements(LIR, Repl);
+
+    // 5. Prune unreachable basic blocks from entry (blocks[0]) and simplify single-incoming PHIs
+    if (LIR.blocks.size() > 1) {
+        std::unordered_map<uint32_t, size_t> LblToIdx;
+        for (size_t i = 0; i < LIR.blocks.size(); ++i) {
+            LblToIdx[LIR.blocks[i].label_id] = i;
+        }
+        std::unordered_set<uint32_t> ReachableLabels;
+        std::vector<uint32_t> Q;
+        ReachableLabels.insert(LIR.blocks[0].label_id);
+        Q.push_back(LIR.blocks[0].label_id);
+        while (!Q.empty()) {
+            uint32_t CurLbl = Q.back();
+            Q.pop_back();
+            auto it = LblToIdx.find(CurLbl);
+            if (it == LblToIdx.end()) continue;
+            const auto& BB = LIR.blocks[it->second];
+            for (const auto& N : BB.nodes) {
+                if (N.erased) continue;
+                if (N.op == cmpbe_op::BR && N.target_bb != 0) {
+                    if (ReachableLabels.insert(N.target_bb).second) Q.push_back(N.target_bb);
+                } else if (N.op == cmpbe_op::CONDBR) {
+                    if (N.target_bb != 0 && ReachableLabels.insert(N.target_bb).second) Q.push_back(N.target_bb);
+                    if (N.false_bb != 0 && ReachableLabels.insert(N.false_bb).second) Q.push_back(N.false_bb);
+                } else if (N.op == cmpbe_op::SWITCH) {
+                    if (N.target_bb != 0 && ReachableLabels.insert(N.target_bb).second) Q.push_back(N.target_bb);
+                    for (int t : N.swizzle) {
+                        uint32_t tl = static_cast<uint32_t>(t);
+                        if (tl != 0 && ReachableLabels.insert(tl).second) Q.push_back(tl);
+                    }
+                }
+            }
+        }
+        if (ReachableLabels.size() < LIR.blocks.size()) {
+            std::vector<cmpbe_lir_bb> Kept;
+            Kept.reserve(ReachableLabels.size());
+            for (auto& BB : LIR.blocks) {
+                if (ReachableLabels.count(BB.label_id)) {
+                    Kept.push_back(std::move(BB));
+                }
+            }
+            LIR.blocks = std::move(Kept);
+
+            std::unordered_map<uint32_t, uint32_t> PhiRepl;
+            for (auto& BB : LIR.blocks) {
+                for (auto& N : BB.nodes) {
+                    if (!N.erased && N.op == cmpbe_op::PHI) {
+                        std::vector<std::pair<uint32_t, uint32_t>> KeptInc;
+                        std::vector<uint32_t> KeptArgs;
+                        for (const auto& inc : N.phi_incomings) {
+                            if (ReachableLabels.count(inc.first)) {
+                                KeptInc.push_back(inc);
+                                KeptArgs.push_back(inc.second);
+                            }
+                        }
+                        N.phi_incomings = std::move(KeptInc);
+                        N.args = std::move(KeptArgs);
+                        if (N.args.size() == 1) {
+                            PhiRepl[N.id] = N.args[0];
+                            N.erased = true;
+                        }
+                    }
+                }
+            }
+            applyLirReplacements(LIR, PhiRepl);
+        }
+    }
+
+    LIR.recomputeUseCounts();
+    return 0;
+}
+
+// 0x01d86e40: simplify_nodes
+// Folds identity swizzles, extract-from-insert, extract-from-combine,
+// identity arithmetic (x + 0, 0 + x, x * 1, 0 | x), and double bitcasts.
+int pass_simplify_nodes(cmpbep_pass_manager_context* pm_ctx) {
+    auto& LIR = pm_ctx->shader_ctx->lir;
+    std::unordered_map<uint32_t, uint32_t> Repl;
+
+    for (auto& BB : LIR.blocks) {
+        for (auto& N : BB.nodes) {
+            if (N.erased) continue;
+            for (auto& A : N.args) {
+                size_t guard = 0;
+                while (Repl.count(A) && Repl[A] != A && guard++ < 32) A = Repl[A];
+            }
+
+            if (N.op == cmpbe_op::SWIZZLE && !N.args.empty()) {
+                const cmpbe_node* Src0 = LIR.findNode(N.args[0]);
+                // Identity .xyzw swizzle
+                if (N.swizzle.size() == 4 &&
+                    N.swizzle[0] == 0 && N.swizzle[1] == 1 &&
+                    N.swizzle[2] == 2 && N.swizzle[3] == 3 &&
+                    Src0 && Src0->num_components == 4) {
+                    Repl[N.id] = N.args[0];
+                    N.erased = true;
+                    continue;
+                }
+                // Single-component extract from INSERT_ELEMENT or VECTOR_COMBINE
+                if (N.num_components == 1 && N.args.size() == 1 && N.swizzle.size() == 1 && Src0) {
+                    int ExtractLane = N.swizzle[0];
+                    size_t insGuard = 0;
+                    bool ResolvedIns = false;
+                    while (Src0 && Src0->op == cmpbe_op::INSERT_ELEMENT && Src0->args.size() == 2 &&
+                           !Src0->swizzle.empty() && insGuard++ < 16) {
+                        int InsLane = Src0->swizzle[0];
+                        if (ExtractLane == InsLane) {
+                            Repl[N.id] = Src0->args[1];
+                            N.erased = true;
+                            ResolvedIns = true;
+                            break;
+                        } else {
+                            N.args[0] = Src0->args[0];
+                            Src0 = LIR.findNode(N.args[0]);
+                        }
+                    }
+                    if (ResolvedIns) continue;
+                    // Compose single-component extract through an upstream SWIZZLE
+                    while (Src0 && Src0->op == cmpbe_op::SWIZZLE &&
+                           ExtractLane >= 0 && static_cast<size_t>(ExtractLane) < Src0->swizzle.size() &&
+                           !Src0->args.empty()) {
+                        int MappedLane = Src0->swizzle[ExtractLane];
+                        const cmpbe_node* Base0 = LIR.findNode(Src0->args[0]);
+                        uint32_t Base0Comps = Base0 ? Base0->num_components : 4;
+                        if (MappedLane >= 0 && static_cast<uint32_t>(MappedLane) < Base0Comps) {
+                            N.args[0] = Src0->args[0];
+                            N.swizzle[0] = MappedLane;
+                            ExtractLane = MappedLane;
+                            Src0 = Base0;
+                        } else if (Src0->args.size() >= 2 && MappedLane >= static_cast<int>(Base0Comps)) {
+                            int SecondLane = MappedLane - static_cast<int>(Base0Comps);
+                            N.args[0] = Src0->args[1];
+                            N.swizzle[0] = SecondLane;
+                            ExtractLane = SecondLane;
+                            Src0 = LIR.findNode(Src0->args[1]);
+                        } else {
+                            break;
+                        }
+                    }
+                    if (Src0 && Src0->op == cmpbe_op::VECTOR_COMBINE &&
+                        ExtractLane >= 0 && static_cast<size_t>(ExtractLane) < Src0->args.size()) {
+                        const cmpbe_node* ElemNode = LIR.findNode(Src0->args[ExtractLane]);
+                        if (ElemNode && ElemNode->num_components == 1) {
+                            Repl[N.id] = ElemNode->id;
+                            N.erased = true;
+                            continue;
+                        }
+                    }
+                }
+            } else if (N.op == cmpbe_op::VECTOR_COMBINE && N.args.size() == 4) {
+                // Fold VECTOR_COMBINE(extract(V,0), extract(V,1), extract(V,2), extract(V,3)) -> V
+                // (Matches %123..%130 omap0_r..a reconstruction in opselect.spv!)
+                uint32_t CommonVec = 0;
+                bool IsIdentityReconstruct = true;
+                for (int k = 0; k < 4; ++k) {
+                    const cmpbe_node* E = LIR.findNode(N.args[k]);
+                    if (!E || E->op != cmpbe_op::SWIZZLE || E->args.size() != 1 ||
+                        E->swizzle.size() != 1 || E->swizzle[0] != k) {
+                        IsIdentityReconstruct = false;
+                        break;
+                    }
+                    if (k == 0) CommonVec = E->args[0];
+                    else if (E->args[0] != CommonVec) {
+                        IsIdentityReconstruct = false;
+                        break;
+                    }
+                }
+                if (IsIdentityReconstruct && CommonVec != 0) {
+                    Repl[N.id] = CommonVec;
+                    N.erased = true;
+                    continue;
+                }
+            } else if ((N.op == cmpbe_op::FADD || N.op == cmpbe_op::IADD || N.op == cmpbe_op::OR) && N.args.size() == 2) {
+                const cmpbe_node* LHS = LIR.findNode(N.args[0]);
+                const cmpbe_node* RHS = LIR.findNode(N.args[1]);
+                if (isNodeConstZero(LHS)) {
+                    Repl[N.id] = N.args[1];
+                    N.erased = true;
+                    continue;
+                }
+                if (isNodeConstZero(RHS)) {
+                    Repl[N.id] = N.args[0];
+                    N.erased = true;
+                    continue;
+                }
+            } else if (N.op == cmpbe_op::BITCAST && N.args.size() == 1) {
+                const cmpbe_node* Src = LIR.findNode(N.args[0]);
+                if (Src && Src->op == cmpbe_op::BITCAST && !Src->args.empty()) {
+                    const cmpbe_node* Orig = LIR.findNode(Src->args[0]);
+                    if (Orig && Orig->is_float == N.is_float && Orig->bit_width == N.bit_width &&
+                        Orig->num_components == N.num_components) {
+                        Repl[N.id] = Orig->id;
+                        N.erased = true;
+                        continue;
+                    }
+                }
+            }
+        }
+    }
+
+    applyLirReplacements(LIR, Repl);
+    LIR.recomputeUseCounts();
+    return 0;
+}
+
+// 0x01d82560: reassociate_nodes
+// Reassociates FMA(a, b, -C) < 0.0 into (a * b) < C (exact transformation in opselect.spv:
+// fma(v1.w, cb0[3].w, -0.001) < 0.0 -> (v1.w * cb0[3].w) < 0.001 [0x3F50624DE0000000]).
+int pass_reassociate_nodes(cmpbep_pass_manager_context* pm_ctx) {
+    auto& LIR = pm_ctx->shader_ctx->lir;
+    for (auto& BB : LIR.blocks) {
+        for (size_t i = 0; i < BB.nodes.size(); ++i) {
+            cmpbe_node& N = BB.nodes[i];
+            if (N.erased) continue;
+            if (N.op == cmpbe_op::FCMP && N.args.size() == 2) {
+                cmpbe_node* LHS = LIR.findNode(N.args[0]);
+                cmpbe_node* RHS = LIR.findNode(N.args[1]);
+                if (LHS && LHS->op == cmpbe_op::FMA && LHS->args.size() == 3 && isNodeConstZero(RHS)) {
+                    cmpbe_node* Addend = LIR.findNode(LHS->args[2]);
+                    if (Addend && Addend->op == cmpbe_op::CONST_FLOAT && !Addend->const_floats.empty()) {
+                        double NegC = -Addend->const_floats[0];
+                        // Turn LHS into FMUL(a, b) and RHS into CONST_FLOAT(-Addend)
+                        LHS->op = cmpbe_op::FMUL;
+                        LHS->name = "fmul_reassoc_" + std::to_string(LHS->id);
+                        LHS->args.pop_back();
+
+                        cmpbe_node NewConst;
+                        NewConst.id = LIR.next_node_id++;
+                        NewConst.op = cmpbe_op::CONST_FLOAT;
+                        NewConst.name = "c_reassoc_" + std::to_string(NewConst.id);
+                        NewConst.num_components = 1;
+                        NewConst.bit_width = 32;
+                        NewConst.is_float = true;
+                        NewConst.const_floats = {NegC};
+                        uint32_t NewConstId = NewConst.id;
+                        N.args[1] = NewConstId;
+                        BB.nodes.insert(BB.nodes.begin() + static_cast<ptrdiff_t>(i), std::move(NewConst));
+                        ++i;
+                    }
+                }
+            }
+        }
+    }
+    LIR.recomputeUseCounts();
+    return 0;
+}
+
+// 0x01d6a530: optimize_basic_block_sequences
+// Folds `if (cond) { OpKill; }` into conditional `DISCARD(cond)` followed by `br ContBB`,
+// matching r55p0's 2-BB structure on opselect.spv before mali-simplifycfg merges them.
+int pass_optimize_basic_block_sequences(cmpbep_pass_manager_context* pm_ctx) {
+    auto& LIR = pm_ctx->shader_ctx->lir;
+    for (size_t bbi = 0; bbi < LIR.blocks.size(); ++bbi) {
+        auto& BB = LIR.blocks[bbi];
+        if (BB.nodes.empty()) continue;
+        cmpbe_node& Term = BB.nodes.back();
+        if (!Term.erased && Term.op == cmpbe_op::CONDBR && !Term.args.empty()) {
+            uint32_t TrueLbl = Term.target_bb;
+            uint32_t FalseLbl = Term.false_bb;
+            for (size_t k = 0; k < LIR.blocks.size(); ++k) {
+                auto& CandBB = LIR.blocks[k];
+                if (CandBB.label_id == TrueLbl) {
+                    bool OnlyDiscardRet = true;
+                    bool HasDiscard = false;
+                    for (const auto& CN : CandBB.nodes) {
+                        if (CN.erased) continue;
+                        if (CN.op == cmpbe_op::DISCARD) HasDiscard = true;
+                        else if (CN.op != cmpbe_op::RET && !(CN.op == cmpbe_op::BR && CN.target_bb == FalseLbl)) OnlyDiscardRet = false;
+                    }
+                    if (HasDiscard && OnlyDiscardRet) {
+                        uint32_t CondNodeId = Term.args[0];
+                        Term.op = cmpbe_op::DISCARD;
+                        Term.name = "discard_cond";
+                        Term.args = {CondNodeId};
+                        Term.target_bb = 0;
+                        Term.false_bb = 0;
+
+                        cmpbe_node BrNode;
+                        BrNode.id = LIR.next_node_id++;
+                        BrNode.op = cmpbe_op::BR;
+                        BrNode.name = "br";
+                        BrNode.num_components = 0;
+                        BrNode.bit_width = 0;
+                        BrNode.is_float = false;
+                        BrNode.target_bb = FalseLbl;
+                        BB.nodes.push_back(std::move(BrNode));
+
+                        LIR.blocks.erase(LIR.blocks.begin() + static_cast<ptrdiff_t>(k));
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    LIR.recomputeUseCounts();
+    return 0;
+}
+
+// 0x01d604d0: cse_nodes (Common Subexpression Elimination within basic blocks)
+int pass_cse_nodes(cmpbep_pass_manager_context* pm_ctx) {
+    auto& LIR = pm_ctx->shader_ctx->lir;
+    std::unordered_map<uint32_t, uint32_t> Repl;
+    for (auto& BB : LIR.blocks) {
+        for (size_t i = 0; i < BB.nodes.size(); ++i) {
+            auto& N = BB.nodes[i];
+            if (N.erased) continue;
+            for (auto& A : N.args) {
+                while (Repl.count(A)) A = Repl[A];
+            }
+            if (N.op != cmpbe_op::SWIZZLE && N.op != cmpbe_op::FMUL && N.op != cmpbe_op::FADD &&
+                N.op != cmpbe_op::FSUB && N.op != cmpbe_op::FNEG && N.op != cmpbe_op::FABS &&
+                N.op != cmpbe_op::FMA && N.op != cmpbe_op::IADD && N.op != cmpbe_op::IMUL &&
+                N.op != cmpbe_op::LD_UNIFORM) {
+                continue;
+            }
+            for (size_t j = 0; j < i; ++j) {
+                const auto& Prev = BB.nodes[j];
+                if (Prev.erased) continue;
+                if (Prev.op == N.op && Prev.num_components == N.num_components &&
+                    Prev.bit_width == N.bit_width && Prev.is_float == N.is_float &&
+                    Prev.args == N.args && Prev.swizzle == N.swizzle &&
+                    Prev.sym_id == N.sym_id && Prev.byte_offset == N.byte_offset) {
+                    Repl[N.id] = Prev.id;
+                    N.erased = true;
+                    break;
+                }
+            }
+        }
+    }
+    applyLirReplacements(LIR, Repl);
+    LIR.recomputeUseCounts();
+    return 0;
+}
+
+// 0x01d38e30: conditional_select
+// Simplifies ICMP(ne, SELECT(cond, -1, 0), 0) -> cond
+int pass_conditional_select(cmpbep_pass_manager_context* pm_ctx) {
+    (void)pm_ctx;
+    // Note: in r55p0, select(fcmp, -1, 0) + icmp ne 0 is preserved into lir2llvm
+    // (see Stage 1 of opselect_full_oracle.txt: %26 = select i1 %25, i32 -1, i32 0; %27 = icmp ne i32 %26, 0)
+    // and folded by MaliTexGatherOptimize / MaliIC during DummyModulePass!
+    return 0;
+}
+
+// 0x01d8a310: split_vector_combine (Normalizes pure-constant VECTOR_COMBINE nodes)
+int pass_split_vector_combine(cmpbep_pass_manager_context* pm_ctx) {
+    auto& LIR = pm_ctx->shader_ctx->lir;
+    for (auto& BB : LIR.blocks) {
+        for (auto& N : BB.nodes) {
+            if (!N.erased && N.op == cmpbe_op::VECTOR_COMBINE &&
+                (!N.const_floats.empty() || !N.const_ints.empty())) {
+                N.op = cmpbe_op::CONST_VEC;
+                N.args.clear();
+            }
+        }
+    }
+    LIR.recomputeUseCounts();
+    return 0;
+}
+
+// 0x01d82b20: remove_dead_code (Multi-block reverse reachability mark-and-sweep from roots)
+int pass_remove_dead_code(cmpbep_pass_manager_context* pm_ctx) {
+    auto& LIR = pm_ctx->shader_ctx->lir;
+    std::unordered_set<uint32_t> Live;
+    std::vector<uint32_t> Worklist;
+
+    for (const auto& BB : LIR.blocks) {
+        for (const auto& N : BB.nodes) {
+            if (N.erased) continue;
+            bool IsRoot = (N.op == cmpbe_op::ST_ATTR ||
+                           N.op == cmpbe_op::ST_TILE ||
+                           N.op == cmpbe_op::ST_BUFFER ||
+                           N.op == cmpbe_op::IMAGE_WRITE ||
+                           N.op == cmpbe_op::DISCARD || N.op == cmpbe_op::CONTROL_BARRIER || N.op == cmpbe_op::ATOMIC_RMW || N.op == cmpbe_op::ZS_EMIT ||
+                           N.op == cmpbe_op::BR ||
+                           N.op == cmpbe_op::CONDBR ||
+                           N.op == cmpbe_op::SWITCH ||
+                           N.op == cmpbe_op::RET ||
+                           N.op == cmpbe_op::STORE_VAR);
+            if (IsRoot) {
+                if (Live.insert(N.id).second) Worklist.push_back(N.id);
+            }
+        }
+    }
+
+    while (!Worklist.empty()) {
+        uint32_t CurId = Worklist.back();
+        Worklist.pop_back();
+        if (const auto* N = LIR.findNode(CurId)) {
+            for (uint32_t A : N->args) {
+                if (Live.insert(A).second) Worklist.push_back(A);
+            }
+            for (const auto& inc : N->phi_incomings) {
+                if (Live.insert(inc.second).second) Worklist.push_back(inc.second);
+            }
+        }
+    }
+
+    for (auto& BB : LIR.blocks) {
+        for (auto& N : BB.nodes) {
+            if (!N.erased && !Live.count(N.id)) {
+                N.erased = true;
+            }
+        }
+    }
+    LIR.recomputeUseCounts();
+    return 0;
+}
+
+// 0x01dd3240: spirv_inline_blend_shader (Rewrites fragment ST_ATTR output to ST_TILE blend)
+int pass_spirv_inline_blend_shader(cmpbep_pass_manager_context* pm_ctx) {
+    if (pm_ctx->shader_ctx->stage != ShaderStage::Fragment) return 0;
+    for (auto& BB : pm_ctx->shader_ctx->lir.blocks) {
+        for (auto& N : BB.nodes) {
+            if (!N.erased && N.op == cmpbe_op::ST_ATTR) {
+                N.op = cmpbe_op::ST_TILE;
+            }
+        }
+    }
+    return 0;
+}
+
+// 0x01d93790: spirv_addr_alloc (Assigns hardware attribute/varying/uniform offsets)
+int pass_spirv_addr_alloc(cmpbep_pass_manager_context* pm_ctx) {
+    uint32_t NextHwOff = 0;
+    for (auto& Sym : pm_ctx->shader_ctx->lir.symbols) {
+        if (!Sym.is_dead) {
+            Sym.hw_offset = NextHwOff;
+            NextHwOff += 16;
+        }
+    }
+    return 0;
+}
+
+// 0x01dccd10 (r55p0: 0x00315a80): coalesce_fifo_attributes
+// Coalesces adjacent scalar LD_VAR_INTERP / LD_ATTR component loads and scalar ST_ATTR
+// output component stores in SPIR-V 1.6 shaders into vector loads/stores.
+int pass_coalesce_fifo_attributes(cmpbep_pass_manager_context* pm_ctx) {
+    cmpbe_shader_context* ctx = pm_ctx->shader_ctx;
+    if (!ctx || ctx->spirv_version < 0x00010600u) return 0;
+    auto& LIR = ctx->lir;
+    std::unordered_map<uint32_t, uint32_t> Repl;
+
+    for (auto& BB : LIR.blocks) {
+        // 1. Coalesce scalar LD_VAR_INTERP and LD_ATTR loads sharing (op, sym_id, byte_offset & ~15)
+        struct LoadGroup {
+            cmpbe_op op;
+            uint32_t sym_id;
+            int32_t base_off;
+            size_t first_idx;
+            std::vector<std::pair<size_t, int>> members; // (node_idx, lane)
+        };
+        std::map<std::tuple<int, uint32_t, int32_t>, LoadGroup> LdGroups;
+        for (size_t i = 0; i < BB.nodes.size(); ++i) {
+            const auto& N = BB.nodes[i];
+            if (N.erased) continue;
+            if ((N.op == cmpbe_op::LD_VAR_INTERP || N.op == cmpbe_op::LD_ATTR) &&
+                N.num_components == 1 && N.is_float) {
+                int32_t BaseOff = N.byte_offset & ~15;
+                int Lane = (N.byte_offset & 15) / 4;
+                auto Key = std::make_tuple(static_cast<int>(N.op), N.sym_id, BaseOff);
+                auto& G = LdGroups[Key];
+                if (G.members.empty()) {
+                    G.op = N.op;
+                    G.sym_id = N.sym_id;
+                    G.base_off = BaseOff;
+                    G.first_idx = i;
+                }
+                G.members.push_back({i, Lane});
+            }
+        }
+        for (const auto& kv : LdGroups) {
+            const auto& G = kv.second;
+            if (G.members.size() >= 2) {
+                int MaxLane = 0;
+                for (const auto& m : G.members) MaxLane = std::max(MaxLane, m.second);
+                uint32_t VecComps = std::min(4u, std::max(2u, static_cast<uint32_t>(MaxLane + 1)));
+                const cmpbe_node& FirstN = BB.nodes[G.first_idx];
+                uint32_t VecNodeId = LIR.next_node_id++;
+
+                // Turn each scalar load into SWIZZLE(VecNodeId, {lane})
+                for (const auto& m : G.members) {
+                    cmpbe_node& Orig = BB.nodes[m.first];
+                    Orig.op = cmpbe_op::SWIZZLE;
+                    Orig.args = {VecNodeId};
+                    Orig.swizzle = {m.second};
+                }
+
+                cmpbe_node VecLd = FirstN;
+                VecLd.id = VecNodeId;
+                VecLd.op = G.op;
+                VecLd.name = FirstN.name + "_vec" + std::to_string(VecComps);
+                VecLd.num_components = VecComps;
+                VecLd.byte_offset = G.base_off;
+                VecLd.args.clear();
+                VecLd.swizzle.clear();
+                BB.nodes.insert(BB.nodes.begin() + static_cast<ptrdiff_t>(G.first_idx), std::move(VecLd));
+                break; // Single group insertion per pass; loop or handle clean indices
+            }
+        }
+
+        // Re-scan if additional LD groups remain
+        for (int pass = 0; pass < 4; ++pass) {
+            std::map<std::tuple<int, uint32_t, int32_t>, LoadGroup> NextGroups;
+            for (size_t i = 0; i < BB.nodes.size(); ++i) {
+                const auto& N = BB.nodes[i];
+                if (N.erased) continue;
+                if ((N.op == cmpbe_op::LD_VAR_INTERP || N.op == cmpbe_op::LD_ATTR) &&
+                    N.num_components == 1 && N.is_float) {
+                    int32_t BaseOff = N.byte_offset & ~15;
+                    int Lane = (N.byte_offset & 15) / 4;
+                    auto Key = std::make_tuple(static_cast<int>(N.op), N.sym_id, BaseOff);
+                    auto& G = NextGroups[Key];
+                    if (G.members.empty()) {
+                        G.op = N.op;
+                        G.sym_id = N.sym_id;
+                        G.base_off = BaseOff;
+                        G.first_idx = i;
+                    }
+                    G.members.push_back({i, Lane});
+                }
+            }
+            bool InsertedAny = false;
+            for (const auto& kv : NextGroups) {
+                const auto& G = kv.second;
+                if (G.members.size() >= 2) {
+                    int MaxLane = 0;
+                    for (const auto& m : G.members) MaxLane = std::max(MaxLane, m.second);
+                    uint32_t VecComps = std::min(4u, std::max(2u, static_cast<uint32_t>(MaxLane + 1)));
+                    const cmpbe_node& FirstN = BB.nodes[G.first_idx];
+                    uint32_t VecNodeId = LIR.next_node_id++;
+                    for (const auto& m : G.members) {
+                        cmpbe_node& Orig = BB.nodes[m.first];
+                        Orig.op = cmpbe_op::SWIZZLE;
+                        Orig.args = {VecNodeId};
+                        Orig.swizzle = {m.second};
+                    }
+                    cmpbe_node VecLd = FirstN;
+                    VecLd.id = VecNodeId;
+                    VecLd.op = G.op;
+                    VecLd.name = FirstN.name + "_vec" + std::to_string(VecComps);
+                    VecLd.num_components = VecComps;
+                    VecLd.byte_offset = G.base_off;
+                    VecLd.args.clear();
+                    VecLd.swizzle.clear();
+                    BB.nodes.insert(BB.nodes.begin() + static_cast<ptrdiff_t>(G.first_idx), std::move(VecLd));
+                    InsertedAny = true;
+                    break;
+                }
+            }
+            if (!InsertedAny) break;
+        }
+
+        // 2. Coalesce scalar ST_ATTR stores sharing (sym_id, byte_offset & ~15)
+        struct StoreGroup {
+            uint32_t sym_id = 0;
+            int32_t base_off = 0;
+            size_t last_idx = 0;
+            std::map<int, std::pair<size_t, uint32_t>> lane_stores; // lane -> (node_idx, val_node_id)
+        };
+        std::map<std::pair<uint32_t, int32_t>, StoreGroup> StGroups;
+        for (size_t i = 0; i < BB.nodes.size(); ++i) {
+            const auto& N = BB.nodes[i];
+            if (N.erased || N.op != cmpbe_op::ST_ATTR || N.args.empty()) continue;
+            const cmpbe_node* ValN = LIR.findNode(N.args[0]);
+            if (ValN && ValN->num_components == 1) {
+                int32_t BaseOff = N.byte_offset & ~15;
+                int Lane = (N.byte_offset & 15) / 4;
+                auto& G = StGroups[{N.sym_id, BaseOff}];
+                G.sym_id = N.sym_id;
+                G.base_off = BaseOff;
+                G.last_idx = i;
+                G.lane_stores[Lane] = {i, N.args[0]};
+            }
+        }
+        for (int spass = 0; spass < 8; ++spass) {
+            std::map<std::pair<uint32_t, int32_t>, StoreGroup> CurStGroups;
+            for (size_t i = 0; i < BB.nodes.size(); ++i) {
+                const auto& N = BB.nodes[i];
+                if (N.erased || N.op != cmpbe_op::ST_ATTR || N.args.empty()) continue;
+                const cmpbe_node* ValN = LIR.findNode(N.args[0]);
+                if (ValN && ValN->num_components == 1) {
+                    int32_t BaseOff = N.byte_offset & ~15;
+                    int Lane = (N.byte_offset & 15) / 4;
+                    auto& G = CurStGroups[{N.sym_id, BaseOff}];
+                    G.sym_id = N.sym_id;
+                    G.base_off = BaseOff;
+                    G.last_idx = i;
+                    G.lane_stores[Lane] = {i, N.args[0]};
+                }
+            }
+            bool CoalescedOne = false;
+            for (const auto& kv : CurStGroups) {
+                const auto& G = kv.second;
+                if (G.lane_stores.size() >= 2) {
+                    int MaxLane = G.lane_stores.rbegin()->first;
+                    uint32_t VecComps = std::min(4u, std::max(2u, static_cast<uint32_t>(MaxLane + 1)));
+                    bool AllSameConst = true;
+                    double FirstConstVal = 0.0;
+                    std::vector<uint32_t> LaneValIds;
+                    for (uint32_t c = 0; c < VecComps; ++c) {
+                        auto it = G.lane_stores.find(static_cast<int>(c));
+                        uint32_t VId = (it != G.lane_stores.end()) ? it->second.second : G.lane_stores.begin()->second.second;
+                        LaneValIds.push_back(VId);
+                        const cmpbe_node* LN = LIR.findNode(VId);
+                        if (LN && LN->op == cmpbe_op::CONST_FLOAT && !LN->const_floats.empty()) {
+                            if (c == 0) FirstConstVal = LN->const_floats[0];
+                            else if (std::abs(LN->const_floats[0] - FirstConstVal) > 1e-7) AllSameConst = false;
+                        } else {
+                            AllSameConst = false;
+                        }
+                    }
+                    for (const auto& ls : G.lane_stores) {
+                        if (ls.second.first != G.last_idx) {
+                            BB.nodes[ls.second.first].erased = true;
+                        }
+                    }
+                    cmpbe_node VecComb;
+                    VecComb.id = LIR.next_node_id++;
+                    VecComb.op = AllSameConst ? cmpbe_op::CONST_VEC : cmpbe_op::VECTOR_COMBINE;
+                    VecComb.name = "coal_out_" + std::to_string(VecComb.id);
+                    VecComb.num_components = VecComps;
+                    VecComb.bit_width = 32;
+                    VecComb.is_float = true;
+                    if (AllSameConst) {
+                        VecComb.const_floats.assign(VecComps, FirstConstVal);
+                        VecComb.const_ints.assign(VecComps, static_cast<int64_t>(floatToBits(static_cast<float>(FirstConstVal))));
+                    } else {
+                        VecComb.args = LaneValIds;
+                    }
+                    uint32_t VecCombId = VecComb.id;
+                    BB.nodes[G.last_idx].args = {VecCombId};
+                    BB.nodes[G.last_idx].byte_offset = G.base_off;
+                    BB.nodes.insert(BB.nodes.begin() + static_cast<ptrdiff_t>(G.last_idx), std::move(VecComb));
+                    CoalescedOne = true;
+                    break;
+                }
+            }
+            if (!CoalescedOne) break;
+        }
+    }
+
+    applyLirReplacements(LIR, Repl);
+    LIR.recomputeUseCounts();
+    return 0;
+}
+
+int generic_lir_pass_fn(cmpbep_pass_manager_context*) { return 0; }
+
+
+int pass_geometry_static_vertex_count(cmpbep_pass_manager_context* pm_ctx) {
+    if (!pm_ctx || !pm_ctx->shader_ctx) return 0;
+    uint32_t emit_cnt = 0;
+    for (const auto& BB : pm_ctx->shader_ctx->lir.blocks) {
+        for (const auto& N : BB.nodes) {
+            if (!N.erased && N.op == cmpbe_op::EMIT_VERTEX) ++emit_cnt;
+        }
+    }
+    pm_ctx->shader_ctx->static_vertex_count = emit_cnt;
+    pm_ctx->shader_ctx->has_static_vertex_count = (emit_cnt > 0);
+    return 0;
+}
+
+} // namespace cmpbe

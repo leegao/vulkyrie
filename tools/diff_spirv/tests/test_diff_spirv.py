@@ -455,5 +455,55 @@ class BisectTests(unittest.TestCase):
         for ins in insts[:-1]:
             self.assertNotIn("end", ins.flows)
 
+    def test_v16_bisect_lcs_alignment_and_single_first_div(self):
+        from tools.diff_spirv.bisect_diff import BisectStep, compare_bisect_traces
+
+        r54 = [
+            BisectStep("NEWPM", "mali-simplifycfg", bbs=1, insts=48),
+            BisectStep("NEWPM", "DCEPass", bbs=1, insts=40),
+            BisectStep("NEWPM", "MaliIC", bbs=1, insts=40),
+            BisectStep("NEWPM", "MaliLoadStoreVectorizer", bbs=1, insts=39),
+            BisectStep("NEWPM", "MaliIC", bbs=1, insts=38),
+        ]
+        vm = [
+            BisectStep("NEWPM", "simplifycfg", bbs=1, insts=48),
+            BisectStep("NEWPM", "dce", bbs=1, insts=40),
+            BisectStep("NEWPM", "MaliIC", bbs=1, insts=40),
+            BisectStep("NEWPM", "MaliIC", bbs=1, insts=40),
+            BisectStep("NEWPM", "MaliLoadStoreVectorizer", bbs=1, insts=39),
+            BisectStep("NEWPM", "MaliIC", bbs=1, insts=38),
+        ]
+        divs = compare_bisect_traces(r54, vm)
+        newpm = next(d for d in divs if d.layer == "NEWPM")
+        self.assertEqual(newpm.matched_steps, 5)
+        self.assertIsNone(newpm.first_div_pass)
+        self.assertIsNone(newpm.first_div_row_idx)
+
+        vm[-1] = BisectStep("NEWPM", "MaliIC", bbs=1, insts=39)
+        divs2 = compare_bisect_traces(r54, vm)
+        newpm2 = next(d for d in divs2 if d.layer == "NEWPM")
+        self.assertEqual(newpm2.first_div_pass, "MaliIC")
+        self.assertEqual(newpm2.first_div_row_idx, 4)
+
+    def test_v16_d3563552_full_mir_pass_parity(self):
+        from pathlib import Path
+        from tools.diff_spirv.runners import discover_compilers
+        from tools.diff_spirv.waterfall import run_waterfall_diff
+
+        repo_root = Path(__file__).resolve().parents[3]
+        shader = repo_root / "shaders" / "sweep-200" / "d356355266a545d06f86aff704214234ba6cf163e9568b5fe56237930d6825ab.spv"
+        paths = discover_compilers(str(repo_root))
+        if not (paths.r54_oracle and paths.mali_llvm and shader.exists()):
+            self.skipTest("r54p3 oracle, mali-valhall-opt, or d3563552.spv not present")
+        rep = run_waterfall_diff(paths, str(shader), stage="fragment", stop_on_first=False)
+        self.assertIsNone(rep.first_divergence)
+        self.assertGreaterEqual(len(rep.checkpoints), 20)
+        for cp in rep.checkpoints:
+            self.assertEqual(
+                cp.alignment.ied,
+                0.0,
+                f"Expected IED=0.0 at {cp.layer}:{cp.pass_name}, got {cp.alignment.ied}",
+            )
+
 if __name__ == "__main__":
     unittest.main()

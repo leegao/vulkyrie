@@ -54,6 +54,7 @@ class LayerDivergence:
     r54_hist: Dict[str, int] = field(default_factory=dict)
     vm_hist: Dict[str, int] = field(default_factory=dict)
     rows: List[Tuple[str, Optional[BisectStep], Optional[BisectStep]]] = field(default_factory=list)
+    first_div_row_idx: Optional[int] = None
 
 
 @dataclass
@@ -130,8 +131,31 @@ def parse_bisect_trace(stdout_text: str) -> List[BisectStep]:
     return steps
 
 
+_BISECT_PASS_ALIASES: Dict[str, str] = {
+    "simplifycfg": "malisimplifycfg",
+    "simplifycfgpass": "malisimplifycfg",
+    "dce": "dcepass",
+    "gvn": "gvnpass",
+    "adce": "adcepass",
+    "slpvectorizer": "slpvectorizerpass",
+    "loopunroll": "loopunrollpass",
+    "isel": "valhalldagtodagisel",
+    "valhallglobaloutputmodifiers": "valhallpropagateoutputmodifiers",
+    "valhallglobalinputmodifiers": "valhallpropagateinputmodifiers",
+    "valhallscp": "valhallsmallconstantpropagation",
+    "valhallgcp": "valhallglobalconstprop",
+    "valhallinstrpatcher": "valhallinstructionpatcher",
+    "maliidvsvariantpass": "maliidvsvariants",
+    "malisinkeosintrinsics": "malisinkeosintrinsics",
+    "maliexpandlibcalls": "maliexpandlibcalls",
+    "malilatesimplifycfg": "malilatesimplifycfg",
+    "maliloopschedule": "maliloopschedule",
+}
+
+
 def _norm_pass_name(name: str) -> str:
-    return name.lower().replace("-", "").replace("_", "")
+    raw = name.lower().replace("-", "").replace("_", "").replace(":", "").strip()
+    return _BISECT_PASS_ALIASES.get(raw, raw)
 
 
 def last_completed_pass(steps: List[BisectStep]) -> Optional[str]:
@@ -140,6 +164,49 @@ def last_completed_pass(steps: List[BisectStep]) -> Optional[str]:
         return None
     last = steps[-1]
     return f"{last.layer}:{last.pass_name}"
+
+
+def _lcs_align_steps(
+    r54_list: List[BisectStep],
+    vm_list: List[BisectStep],
+) -> Dict[int, BisectStep]:
+    """Align r54p3 bisect checkpoints to mali-llvm checkpoints via LCS on normalized pass names.
+
+    Using LCS rather than greedy occurrence-index matching preserves relative
+    pipeline position when mali-llvm executes additional intermediate passes
+    (for example, an extra MaliIC invocation before MaliLoadStoreVectorizer).
+    """
+    n = len(r54_list)
+    m = len(vm_list)
+    k54 = [_norm_pass_name(s.pass_name) for s in r54_list]
+    kvm = [_norm_pass_name(s.pass_name) for s in vm_list]
+
+    dp = [[0] * (m + 1) for _ in range(n + 1)]
+    for i in range(n - 1, -1, -1):
+        ki = k54[i]
+        row_i = dp[i]
+        row_next = dp[i + 1]
+        for j in range(m - 1, -1, -1):
+            if ki == kvm[j]:
+                row_i[j] = 1 + row_next[j + 1]
+            else:
+                a = row_next[j]
+                b = row_i[j + 1]
+                row_i[j] = a if a >= b else b
+
+    matched: Dict[int, BisectStep] = {}
+    i = 0
+    j = 0
+    while i < n and j < m:
+        if k54[i] == kvm[j] and dp[i][j] == 1 + dp[i + 1][j + 1]:
+            matched[i] = vm_list[j]
+            i += 1
+            j += 1
+        elif dp[i + 1][j] >= dp[i][j + 1]:
+            i += 1
+        else:
+            j += 1
+    return matched
 
 
 def compare_bisect_traces(
@@ -151,33 +218,26 @@ def compare_bisect_traces(
     results: List[LayerDivergence] = []
 
     for layer in layers:
-        l_r54 = [s for s in r54_steps if s.layer == layer]
+        l_r54 = [
+            s for s in r54_steps
+            if s.layer == layer and not (layer == "LIR" and s.insts == 0 and s.bbs == 0)
+        ]
         l_vm = [s for s in vm_steps if s.layer == layer]
 
-        vm_by_norm: Dict[str, List[BisectStep]] = {}
-        for s in l_vm:
-            vm_by_norm.setdefault(_norm_pass_name(s.pass_name), []).append(s)
-
-        used_idx: Dict[str, int] = {}
+        aligned = _lcs_align_steps(l_r54, l_vm)
         rows: List[Tuple[str, Optional[BisectStep], Optional[BisectStep]]] = []
-        first_div: Optional[Tuple[str, BisectStep, BisectStep]] = None
+        first_div: Optional[Tuple[int, str, BisectStep, BisectStep]] = None
 
-        for s54 in l_r54:
-            if layer == "LIR" and s54.insts == 0 and s54.bbs == 0:
-                continue
-            key = _norm_pass_name(s54.pass_name)
-            cands = vm_by_norm.get(key, [])
-            idx = used_idx.get(key, 0)
-            svm = cands[idx] if idx < len(cands) else None
-            if svm is not None:
-                used_idx[key] = idx + 1
+        for idx, s54 in enumerate(l_r54):
+            svm = aligned.get(idx)
+            row_idx = len(rows)
             rows.append((s54.pass_name, s54, svm))
             if svm is not None and first_div is None:
                 if s54.insts != svm.insts or s54.bbs != svm.bbs:
-                    first_div = (s54.pass_name, s54, svm)
+                    first_div = (row_idx, s54.pass_name, s54, svm)
 
         if first_div is not None:
-            pname, s54, svm = first_div
+            r_idx, pname, s54, svm = first_div
             results.append(
                 LayerDivergence(
                     layer=layer,
@@ -190,6 +250,7 @@ def compare_bisect_traces(
                     r54_hist=s54.hist,
                     vm_hist=svm.hist,
                     rows=rows,
+                    first_div_row_idx=r_idx,
                 )
             )
         else:
@@ -207,6 +268,7 @@ def compare_bisect_traces(
                     r54_hist=last_54.hist if last_54 else {},
                     vm_hist=last_vm.hist if last_vm else {},
                     rows=rows,
+                    first_div_row_idx=None,
                 )
             )
     return results
@@ -363,12 +425,17 @@ def run_bisection(
         lines.append(f"\n--- Layer [{d.layer}] Pass-by-Pass Trace ---")
         lines.append(f"  {'Pass':<34} | {'r54p3 BB/Inst':>13} | {'mali-llvm BB/Inst':>17} | {'Delta':>7}")
         lines.append("  " + "-" * 78)
-        for pname, s54, svm in d.rows:
+        for row_idx, (pname, s54, svm) in enumerate(d.rows):
             c54 = f"{s54.bbs}/{s54.insts}" if s54 else "-"
             cvm = f"{svm.bbs}/{svm.insts}" if svm else "-"
             if s54 and svm:
                 delta = f"{svm.insts - s54.insts:+d}"
-                mark = "  <-- FIRST DIV" if pname == d.first_div_pass else ""
+                is_first = (
+                    row_idx == d.first_div_row_idx
+                    if d.first_div_row_idx is not None
+                    else pname == d.first_div_pass
+                )
+                mark = "  <-- FIRST DIV" if is_first else ""
             else:
                 delta = "n/a"
                 mark = ""
