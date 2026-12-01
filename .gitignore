@@ -6,7 +6,7 @@ docs/*.md
 sweep_results/
 *.pyc
 predownloaded/
-archive.zip
+archive*.zip*
 mkarchive.sh
 unhandled_jit.txt
 mali-llvm/mali-pass-bisect
