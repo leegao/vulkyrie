@@ -6,10 +6,6 @@
 #include "valhall/ValhallMachinePasses.h"
 #include "mali/MaliIntrinsics.h"
 #include "subpass_valhall_mir/ValhallMirParitySubpasses.h"
-#include "subpass_valhall_mir/ValhallR54MirSubpasses.h"
-#include "subpass_valhall_mir/ValhallR54DiamondSubpass.h"
-#include "subpass_valhall_mir/ValhallR54QuadDiamondSubpass.h"
-#include "subpass_valhall_mir/ValhallR54ComputeSubpass.h"
 
 #include <algorithm>
 #include <cmath>
@@ -55,8 +51,6 @@ bool ValhallMachineOptimizeNode::optimizeInstruction(MachineInstr& MI) {
 
 
 bool ValhallMachineOptimizeNode::runOnMachineFunction(MachineFunction& MF) {
-    if (mali::subpass_valhall_mir::isR54ComputeSsaMir(MF))
-        return mali::subpass_valhall_mir::runR54ComputeMachineOpt(MF);
     bool Changed = false;
 
     std::unordered_map<uint32_t, uint32_t> DefCount;
@@ -73,7 +67,7 @@ bool ValhallMachineOptimizeNode::runOnMachineFunction(MachineFunction& MF) {
     std::unordered_set<uint32_t> UncondIselImmRegs;
     for (auto& MBB : MF.Blocks) {
         for (auto& MI : MBB->Instrs) {
-            if (!MF.UseR54MirMode && MI->Comment == "gen_reg_seq" && MI->Operands.size() >= 2 &&
+            if (MI->Comment == "gen_reg_seq" && MI->Operands.size() >= 2 &&
                 MI->Operands[0].Kind == MachineOperand::MO_Register &&
                 MI->Operands[1].Kind == MachineOperand::MO_Register &&
                 MI->Operands[0].RegNum >= 100 && DefCount[MI->Operands[0].RegNum] == 1) {
@@ -87,7 +81,7 @@ bool ValhallMachineOptimizeNode::runOnMachineFunction(MachineFunction& MF) {
                 if (Rhs.Kind == MachineOperand::MO_Register && Rhs.RegNum >= 100 &&
                     DefCount[Rhs.RegNum] <= 1 && Rhs.RegNum != MI->Operands[0].RegNum) {
                     GlobalCopyMap[MI->Operands[0].RegNum] = Rhs;
-                } else if ((!MF.UseR54MirMode && MI->MirOpcode == "MOV_IMM_i32") || isPropagatableInlineImm(Rhs)) {
+                } else if (MI->MirOpcode == "MOV_IMM_i32" || isPropagatableInlineImm(Rhs)) {
                     GlobalCopyMap[MI->Operands[0].RegNum] = Rhs;
                     if (MI->Comment == "isel_imm") UncondIselImmRegs.insert(MI->Operands[0].RegNum);
                 }
@@ -144,10 +138,9 @@ bool ValhallMachineOptimizeNode::runOnMachineFunction(MachineFunction& MF) {
             Changed |= optimizeInstruction(*MI);
         }
     }
-    Changed |= mali::subpass_valhall_mir::foldAndEraseSubregCopiesR54(MF);
     Changed |= mali::subpass_valhall_mir::eraseDeadSubregCopies(MF);
     // Erase dead materialized MOV_IMM_i32 and REG_SEQUENCE pseudos after propagation
-    if (!MF.UseR54MirMode) {
+    {
         std::unordered_set<uint32_t> UsedRegs;
         for (const auto& MBB : MF.Blocks) {
             for (const auto& MI : MBB->Instrs) {
@@ -180,13 +173,6 @@ bool ValhallMachineOptimizeNode::runOnMachineFunction(MachineFunction& MF) {
 //   - Propagates FAU operands into consuming ALU instructions (at most 1 FAU per MI)
 // ----------------------------------------------------------------------------
 bool ValhallAllocateFAU::runOnMachineFunction(MachineFunction& MF) {
-    if (mali::subpass_valhall_mir::isR54DiamondSsaMir(MF)) {
-        return mali::subpass_valhall_mir::runR54DiamondAllocateFAUSink(MF);
-    }
-    if (mali::subpass_valhall_mir::isR54QuadDiamondSsaMir(MF)) {
-        return mali::subpass_valhall_mir::runR54QuadDiamondAllocateFAUSink(MF);
-    }
-    if (mali::subpass_valhall_mir::runR54ComputeAllocateFAU(MF)) return true;
     bool Changed = false;
     std::unordered_map<uint32_t, MachineOperand> VRegToFAU;
     for (auto& MBB : MF.Blocks) {
@@ -224,8 +210,6 @@ bool ValhallAllocateFAU::runOnMachineFunction(MachineFunction& MF) {
 }
 
 bool ValhallConstCSE::runOnMachineFunction(MachineFunction& MF) {
-    if (mali::subpass_valhall_mir::runR54ConstCSE(MF)) return true;
-    if (MF.UseR54MirMode) return false;
     bool Changed = false;
     for (auto& MBB : MF.Blocks) {
         std::unordered_map<uint64_t, uint32_t> ConstKeyToReg;
@@ -294,7 +278,6 @@ static bool isPreRaSchedBarrier(const MachineInstr* MI) {
 }
 
 bool ValhallOptimizeRegSequence::runOnMachineFunction(MachineFunction& MF) {
-    if (MF.UseR54MirMode) return false;
     if (!MF.getFunction() || MF.getFunction()->StageKind == "compute") return false;
     bool Changed = false;
     for (auto& MBB : MF.Blocks) {

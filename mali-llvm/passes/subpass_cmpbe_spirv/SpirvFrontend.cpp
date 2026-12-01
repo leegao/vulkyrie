@@ -934,19 +934,11 @@ static std::vector<uint32_t> flattenAndInlineSpirvModule(const std::vector<uint3
 }
 } // namespace
 
-int spirv_compile_shader(cmpbe_shader_context* ctx) {
+static int parseSpirvWordsIntoModule(cmpbe_shader_context* ctx,
+                                     const std::vector<uint32_t>& Words,
+                                     uint32_t TargetFuncId) {
     using namespace spv;
-    if (!ctx) return 2;
-    if (ctx->spirv_words.empty()) {
-        ctx->spirv_words = (ctx->stage == ShaderStage::Vertex)
-                               ? buildSampleVertexSpirvBinary()
-                               : buildSampleFragmentSpirvBinary();
-    }
-    if (ctx->spirv_words.size() < 5 || ctx->spirv_words[0] != MagicNumber) return 2;
-
-    ctx->spirv_version = ctx->spirv_words[1];
-    // Flatten and inline all helper/stage functions (%ps_main, %vs_main, %decode_bc6_mode*, etc.) into %main
-    const std::vector<uint32_t> Words = flattenAndInlineSpirvModule(ctx->spirv_words);
+    if (!ctx || Words.size() < 5 || Words[0] != MagicNumber) return 2;
 
     ctx->lir = cmpbe_lir_module{};
     ctx->lir.entry_name = ctx->shader_name;
@@ -1345,7 +1337,8 @@ int spirv_compile_shader(cmpbe_shader_context* ctx) {
             break;
         }
         case OpFunction: {
-            InsideFunction = true;
+            uint32_t FnId = (WC >= 3) ? Words[PC + 2] : 0;
+            InsideFunction = (TargetFuncId == 0 || FnId == TargetFuncId);
             break;
         }
         case OpFunctionEnd: {
@@ -1353,6 +1346,7 @@ int spirv_compile_shader(cmpbe_shader_context* ctx) {
             break;
         }
         case OpLabel: {
+            if (!InsideFunction) break;
             uint32_t LabelId = Words[PC + 1];
             cmpbe_lir_bb NewBB;
             NewBB.label_id = LabelId;
@@ -2492,12 +2486,83 @@ int spirv_compile_shader(cmpbe_shader_context* ctx) {
         }
     }
 
-    if (ctx->lir.blocks.size() > 16) {
+    if (ctx->lir.blocks.size() > 256) {
         ctx->is_large_shader = true;
     }
     ctx->lir.next_node_id = NextNodeId + 100;
+
+    // Prune unreferenced SPIR-V constant nodes (e.g., compile-time OpAccessChain
+    // indices or unused declarations) so entry does not carry dead CONST_* bloat
+    // into legalize_cfg and mem2reg.
+    for (int iter = 0; iter < 8; ++iter) {
+        ctx->lir.recomputeUseCounts();
+        bool removed = false;
+        for (auto& BB : ctx->lir.blocks) {
+            auto it = std::remove_if(BB.nodes.begin(), BB.nodes.end(),
+                                     [](const auto& N) {
+                                         return N.use_count == 0 &&
+                                                (N.op == cmpbe_op::CONST_INT ||
+                                                 N.op == cmpbe_op::CONST_FLOAT ||
+                                                 N.op == cmpbe_op::CONST_VEC);
+                                     });
+            if (it != BB.nodes.end()) {
+                BB.nodes.erase(it, BB.nodes.end());
+                removed = true;
+            }
+        }
+        if (!removed) break;
+    }
     ctx->lir.recomputeUseCounts();
     return 0;
+}
+
+int spirv_parse_inlined_into_lir(cmpbe_shader_context* ctx) {
+    if (!ctx || ctx->spirv_words.size() < 5) return 2;
+    const std::vector<uint32_t> Flattened = flattenAndInlineSpirvModule(ctx->spirv_words);
+    return parseSpirvWordsIntoModule(ctx, Flattened, 0);
+}
+
+int spirv_compile_shader(cmpbe_shader_context* ctx) {
+    using namespace spv;
+    if (!ctx) return 2;
+    if (ctx->spirv_words.empty()) {
+        ctx->spirv_words = (ctx->stage == ShaderStage::Vertex)
+                               ? buildSampleVertexSpirvBinary()
+                               : buildSampleFragmentSpirvBinary();
+    }
+    if (ctx->spirv_words.size() < 5 || ctx->spirv_words[0] != MagicNumber) return 2;
+    ctx->spirv_version = ctx->spirv_words[1];
+    ctx->helper_lir_funcs.clear();
+    ctx->has_deferred_inlining = false;
+
+    uint32_t EntryFuncId = 0;
+    std::vector<uint32_t> FuncIds;
+    bool HasFuncCall = false;
+    for (size_t pc = 5; pc < ctx->spirv_words.size();) {
+        uint32_t w = ctx->spirv_words[pc];
+        uint16_t op = static_cast<uint16_t>(w & 0xFFFFu);
+        uint16_t wc = static_cast<uint16_t>(w >> 16);
+        if (wc == 0 || pc + wc > ctx->spirv_words.size()) break;
+        if (op == OpEntryPoint && wc >= 3 && EntryFuncId == 0) EntryFuncId = ctx->spirv_words[pc + 2];
+        else if (op == OpFunction && wc >= 3) FuncIds.push_back(ctx->spirv_words[pc + 2]);
+        else if (op == OpFunctionCall) HasFuncCall = true;
+        pc += wc;
+    }
+
+    if (HasFuncCall && FuncIds.size() >= 2 && EntryFuncId != 0) {
+        for (uint32_t fid : FuncIds) {
+            if (fid == EntryFuncId) continue;
+            if (parseSpirvWordsIntoModule(ctx, ctx->spirv_words, fid) == 0 && !ctx->lir.blocks.empty()) {
+                ctx->helper_lir_funcs.push_back(std::move(ctx->lir));
+            }
+        }
+        int rc = parseSpirvWordsIntoModule(ctx, ctx->spirv_words, EntryFuncId);
+        if (rc != 0) return rc;
+        ctx->has_deferred_inlining = true;
+        return 0;
+    }
+
+    return spirv_parse_inlined_into_lir(ctx);
 }
 
 } // namespace cmpbe

@@ -2615,14 +2615,15 @@ static void populateLLVMModuleFromLIR(const cmpbe_shader_context* ctx, mali::Mod
                 break;
             }
             case cmpbe_op::BR: {
+                BasicBlock* TermBB = DiscardExitBBMap.count(BB) ? DiscardExitBBMap[BB] : BB;
                 auto I = std::make_unique<Instruction>("br", "", VoidT);
                 if (LabelToBB.count(N.target_bb)) {
                     BasicBlock* Dest = LabelToBB[N.target_bb];
                     I->addOperand(Dest);
-                    BB->Successors.push_back(Dest);
-                    Dest->Predecessors.push_back(BB);
+                    TermBB->Successors.push_back(Dest);
+                    Dest->Predecessors.push_back(TermBB);
                 }
-                BB->appendInst(std::move(I));
+                TermBB->appendInst(std::move(I));
                 break;
             }
             case cmpbe_op::CONDBR:

@@ -5,11 +5,6 @@
 #include "valhall/ValhallMachinePasses.h"
 #include "mali/MaliIntrinsics.h"
 #include "subpass_valhall_mir/ValhallMirParitySubpasses.h"
-#include "subpass_valhall_mir/ValhallR54MirSubpasses.h"
-#include "subpass_valhall_mir/ValhallR54ComputeSubpass.h"
-#include "subpass_valhall_mir/ValhallR54DiamondSubpass.h"
-#include "subpass_valhall_mir/ValhallR54QuadDiamondSubpass.h"
-#include "subpass_valhall_mir/ValhallR54SingleBlockDiscardSubpass.h"
 
 #include <algorithm>
 #include <cmath>
@@ -81,9 +76,6 @@ bool ValhallClauseDepAnalysis::runOnMachineFunction(MachineFunction& MF) {
 // `.slot0` / `.slot1` producers and `.wait(slot0)` / `.wait(slot1)` barriers.
 // ----------------------------------------------------------------------------
 bool ValhallFinalize::runOnMachineFunction(MachineFunction& MF) {
-    if (mali::subpass_valhall_mir::isR54ComputeSsaMir(MF)) {
-        return mali::subpass_valhall_mir::finalizeR54ComputeMirAndIsa(MF);
-    }
     // Post-RA MachineBlockPlacement: in a triangle (entry -> Merge/BLEND -> Then),
     // place Then before Merge so BRANCHZ.eq falls through into Then and jumps over it to Merge.
     if (!MF.ReferenceR55p0 && MF.Blocks.size() >= 3) {
@@ -319,7 +311,7 @@ bool ValhallFinalize::runOnMachineFunction(MachineFunction& MF) {
                 if (firstVarIdx < MBB->Instrs.size()) MBB->Instrs[firstVarIdx]->WaitMask = (1u << 0);
                 if (lastClperIdx > 0) MBB->Instrs[firstVarIdx + 1]->WaitMask = 0;
             }
-        } else if (isComp && !mali::subpass_valhall_mir::isR54ComputeSsaMir(MF)) {
+        } else if (isComp) {
             // Fix 30c: True-dependency scoreboard wait pruning for compute shaders
             bool hasDualPka = (MBB->Instrs.size() >= 4 &&
                                MBB->Instrs[0]->Mnemonic == "LD_PKA.i64.unsigned" &&
@@ -392,7 +384,6 @@ bool ValhallFinalize::runOnMachineFunction(MachineFunction& MF) {
             }
         }
     }
-    mali::subpass_valhall_mir::finalizeR54MirOpcodes(MF);
     return true;
 }
 
@@ -449,9 +440,6 @@ static uint64_t encodeValhallMachineWord(const MachineInstr& MI) {
 
 bool ValhallAsmPrinter::runOnMachineFunction(MachineFunction& MF) {
     mali::subpass_valhall_mir::lowerFmulToFmaForAsm(MF);
-    mali::subpass_valhall_mir::normalizeR54DiamondFinalIsaOperands(MF);
-    mali::subpass_valhall_mir::normalizeR54QuadDiamondFinalIsaOperands(MF);
-    mali::subpass_valhall_mir::normalizeR54SingleBlockDiscardFinalIsaOperands(MF);
     MF.EmittedBinaryWords.clear();
     MF.EmittedAssemblyLines.clear();
 

@@ -5,8 +5,6 @@
 #include "valhall/ValhallMachinePasses.h"
 #include "mali/MaliIntrinsics.h"
 #include "subpass_valhall_mir/ValhallMirParitySubpasses.h"
-#include "subpass_valhall_mir/ValhallR54MirSubpasses.h"
-#include "subpass_valhall_mir/ValhallR54ComputeSubpass.h"
 
 #include <algorithm>
 #include <cmath>
@@ -36,7 +34,8 @@ bool ValhallTruncateImmediates::runOnMachineFunction(MachineFunction& MF) {
 }
 
 bool ValhallShrinkSamplePos::runOnMachineFunction(MachineFunction& MF) {
-    return mali::subpass_valhall_mir::runR54ShrinkSamplePosAndPreTexCombine(MF);
+    (void)MF;
+    return false;
 }
 Pass* createValhallShrinkSamplePos() { return new ValhallShrinkSamplePos(); }
 
@@ -45,10 +44,8 @@ Pass* createValhallShrinkSamplePos() { return new ValhallShrinkSamplePos(); }
 // Combines adjacent TEX_SINGLE instructions sharing UV coordinates into TEX_DUAL.
 // ----------------------------------------------------------------------------
 bool ValhallTexCombine::runOnMachineFunction(MachineFunction& MF) {
-    if (mali::subpass_valhall_mir::isR54ComputeSsaMir(MF))
-        return mali::subpass_valhall_mir::runR54ComputePreTexCombine(MF);
     bool Changed = false;
-    if (!MF.ReferenceR55p0 && !MF.UseR54MirMode) {
+    if (!MF.ReferenceR55p0) {
         for (auto& MBB : MF.Blocks) {
             for (auto& MI : MBB->Instrs) {
                 if (MI && MI->MirOpcode == "PSEUDO_FRECIP_FAST_f32") {

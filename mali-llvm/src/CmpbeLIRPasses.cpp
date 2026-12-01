@@ -63,16 +63,16 @@ static bool cmpbep_should_run_per_stage_caching(const cmpbep_pass_manager_contex
 #define DEFINE_LIR_DESC(VarName, NameStr, KindVal, FnPtr, VarFlag, VAddr) \
     static const cmpbep_pass_desc VarName = { NameStr, KindVal, 0, FnPtr, VarFlag, VAddr }
 
-DEFINE_LIR_DESC(desc_legalize_cfg,                           "legalize_cfg",                           1, generic_lir_pass_fn,                   0,    0x01d640b0);
+DEFINE_LIR_DESC(desc_legalize_cfg,                           "legalize_cfg",                           1, pass_legalize_cfg,                     0,    0x01d640b0);
 DEFINE_LIR_DESC(desc_fast_ld_tile,                           "fast_ld_tile",                           1, generic_lir_pass_fn,                   0,    0x01dcdc10);
 DEFINE_LIR_DESC(desc_split_blocks,                           "split_blocks",                           1, generic_lir_pass_fn,                   0,    0x01d88cb0);
 DEFINE_LIR_DESC(desc_optimize_memcpy,                        "optimize_memcpy",                        0, generic_lir_pass_fn,                   0,    0x01d6b390);
-DEFINE_LIR_DESC(desc_inline_functions,                       "inline_functions",                       0, generic_lir_pass_fn,                   0,    0x01d63a00);
+DEFINE_LIR_DESC(desc_inline_functions,                       "inline_functions",                       0, pass_inline_functions,                 0,    0x01d63a00);
 DEFINE_LIR_DESC(desc_tls2alloca,                             "tls2alloca",                             0, generic_lir_pass_fn,                   0,    0x01d88f90);
 DEFINE_LIR_DESC(desc_mem2reg,                                "mem2reg",                                1, pass_mem2reg,                          0,    0x01d658f0);
 DEFINE_LIR_DESC(desc_transform_for_multiview,                "transform_for_multiview",                1, generic_lir_pass_fn,                   0,    0x01d89220);
 DEFINE_LIR_DESC(desc_mix_fast_path,                          "mix_fast_path",                          1, generic_lir_pass_fn,                   0,    0x01d69180);
-DEFINE_LIR_DESC(desc_shrink_phis,                            "shrink_phis",                            1, generic_lir_pass_fn,                   0,    0x01d86240);
+DEFINE_LIR_DESC(desc_shrink_phis,                            "shrink_phis",                            1, pass_shrink_phis,                       0,    0x01d86240);
 DEFINE_LIR_DESC(desc_pre_expand_optimize,                    "pre_expand_optimize",                    1, generic_lir_pass_fn,                   0,    0x01d80880);
 DEFINE_LIR_DESC(desc_simplify_nodes,                         "simplify_nodes",                         1, pass_simplify_nodes,                   0,    0x01d86e40);
 DEFINE_LIR_DESC(desc_workgroup2alloca,                       "workgroup2alloca",                       1, generic_lir_pass_fn,                   0,    0x01d8daf0);
@@ -81,7 +81,7 @@ DEFINE_LIR_DESC(desc_narrow_tl_wl,                           "narrow_tl_wl",    
 DEFINE_LIR_DESC(desc_alloca2const,                           "alloca2const",                           1, pass_alloca2const,                     0,    0x01d36590);
 DEFINE_LIR_DESC(desc_constant_fold_blocks,                   "constant_fold_blocks",                   1, pass_constant_fold_blocks,             0,    0x01d3b0b0);
 DEFINE_LIR_DESC(desc_optimize_basic_block_sequences,         "optimize_basic_block_sequences",         1, pass_optimize_basic_block_sequences,   0,    0x01d6a530);
-DEFINE_LIR_DESC(desc_optimize_basic_block_joins,             "optimize_basic_block_joins",             1, generic_lir_pass_fn,                   0,    0x01d6a960);
+DEFINE_LIR_DESC(desc_optimize_basic_block_joins,             "optimize_basic_block_joins",             1, pass_optimize_basic_block_joins,       0,    0x01d6a960);
 DEFINE_LIR_DESC(desc_forward_tls_const,                      "forward_tls_const",                      1, generic_lir_pass_fn,                   0,    0x01d61a30);
 DEFINE_LIR_DESC(desc_loop_unroll,                            "loop_unroll",                            1, generic_lir_pass_fn,                   0,    0x01d64270);
 DEFINE_LIR_DESC(desc_cse_nodes,                              "cse_nodes",                              1, pass_cse_nodes,                        0,    0x01d604d0);
@@ -105,7 +105,7 @@ DEFINE_LIR_DESC(desc_optimize_precision,                     "optimize_precision
 DEFINE_LIR_DESC(desc_rewrite_sampler_transform_variant,      "rewrite_sampler_transform_variant",      1, generic_lir_pass_fn,                   64,   0x01d86000);
 DEFINE_LIR_DESC(desc_range_analysis,                         "range_analysis",                         1, generic_lir_pass_fn,                   0,    0x01d81810);
 DEFINE_LIR_DESC(desc_remove_redundant_st_tile,               "remove_redundant_st_tile",               1, generic_lir_pass_fn,                   0,    0x01d85a00);
-DEFINE_LIR_DESC(desc_normalize_before_llvm,                  "normalize_before_llvm",                  1, generic_lir_pass_fn,                   0,    0x01c9c940);
+DEFINE_LIR_DESC(desc_normalize_before_llvm,                  "normalize_before_llvm",                  1, pass_normalize_before_llvm,            0,    0x01c9c940);
 DEFINE_LIR_DESC(desc_texture_index_masking,                  "texture_index_masking",                  1, generic_lir_pass_fn,                   0,    0x01dce6a0);
 DEFINE_LIR_DESC(desc_program_metadata_pass,                  "program_metadata_pass",                  0, generic_lir_pass_fn,                   0,    0x01d81440);
 DEFINE_LIR_DESC(desc_gles_addr_alloc,                        "gles_addr_alloc",                        0, generic_lir_pass_fn,                   0,    0x01c805d0);
@@ -261,6 +261,11 @@ static std::string summarizeLirNode(const cmpbe_node& n) {
         << " c=" << n.num_components << " w=" << n.bit_width;
     if (!n.sub_pred.empty()) oss << " pred=" << n.sub_pred;
     for (uint32_t a : n.args) oss << " %" << a;
+    if (n.op == cmpbe_op::BR && n.target_bb != 0) {
+        oss << " -> bb_" << n.target_bb;
+    } else if (n.op == cmpbe_op::CONDBR) {
+        oss << " ? bb_" << n.target_bb << " : bb_" << n.false_bb;
+    }
     return oss.str();
 }
 
@@ -276,6 +281,32 @@ int cmpbep_run_pass(cmpbep_pass_manager_context* pm_ctx, const cmpbep_pass_desc*
                 if (!N.erased) preSnap[N.id] = summarizeLirNode(N);
             }
         }
+    }
+
+    if (desc == &desc_legalize_cfg && ctx->has_deferred_inlining && !ctx->helper_lir_funcs.empty()) {
+        cmpbe_lir_module SavedEntry = std::move(ctx->lir);
+        for (auto& HelperMod : ctx->helper_lir_funcs) {
+            ctx->lir = std::move(HelperMod);
+            ctx->executed_lir_passes.push_back(desc->name);
+            pass_legalize_cfg(pm_ctx);
+            size_t hNodes = 0;
+            for (const auto& HBB : ctx->lir.blocks)
+                for (const auto& HN : HBB.nodes)
+                    if (!HN.erased) hNodes++;
+            if (ctx->emit_bisect) {
+                std::cout << "[BISECT:LIR] step=" << ctx->executed_lir_passes.size()
+                          << " pass=" << desc->name
+                          << " bbs=" << ctx->lir.blocks.size()
+                          << " insts=" << hNodes << "\n";
+            }
+            if (ctx->debug_opts.shouldEmitPass("lir", desc->name)) {
+                std::cout << "=== [CMPBE LIR PASS #" << ctx->executed_lir_passes.size()
+                          << ": " << desc->name << "] BBs=" << ctx->lir.blocks.size()
+                          << " LIRNodes=" << hNodes << " ===\n";
+            }
+            HelperMod = std::move(ctx->lir);
+        }
+        ctx->lir = std::move(SavedEntry);
     }
 
     ctx->executed_lir_passes.push_back(desc->name);

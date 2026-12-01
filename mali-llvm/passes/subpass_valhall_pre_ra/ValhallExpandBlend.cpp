@@ -5,7 +5,6 @@
 #include "valhall/ValhallMachinePasses.h"
 #include "mali/MaliIntrinsics.h"
 #include "subpass_valhall_mir/ValhallMirParitySubpasses.h"
-#include "subpass_valhall_mir/ValhallR54MirSubpasses.h"
 
 #include <algorithm>
 #include <cmath>
@@ -30,7 +29,7 @@ bool ValhallExpandBlend::runOnMachineFunction(MachineFunction& MF) {
             else if (MBB->Instrs[i]->Mnemonic.find("ATEST") == 0) AtestIdx = static_cast<int>(i);
             else if (MBB->Instrs[i]->Mnemonic.find("BLEND") == 0) BlendIdx = static_cast<int>(i);
         }
-        if (!MF.UseR54MirMode && DiscardIdx >= 0 && AtestIdx >= 0) {
+        if (DiscardIdx >= 0 && AtestIdx >= 0) {
             (void)BlendIdx;
             // Move ATEST immediately after DISCARD so sinkNonDiscardAluAfterAtest can
             // place all non-discard-critical post-TEX ALU after DISCARD + ATEST.
@@ -87,13 +86,13 @@ bool ValhallExpandBlend::runOnMachineFunction(MachineFunction& MF) {
             Changed = true;
         }
     }
-    if (!MF.UseR54MirMode) {
+    {
         Changed |= mali::subpass_valhall_mir::sinkNonDiscardAluAfterAtest(MF);
         Changed |= mali::subpass_valhall_mir::sinkFrcpBeforeConsumers(MF);
     }
     Changed |= mali::subpass_valhall_mir::mergeTrailingBlendExits(MF);
     Changed |= mali::subpass_valhall_mir::expandBlendTrampoline(MF);
-    if (!MF.UseR54MirMode) {
+    {
         for (auto& MBB : MF.Blocks) {
             for (auto& MI : MBB->Instrs) {
                 if (MI && MI->MirOpcode == "PSEUDO_BLEND_v4f32") {
@@ -103,7 +102,6 @@ bool ValhallExpandBlend::runOnMachineFunction(MachineFunction& MF) {
             }
         }
     }
-    Changed |= mali::subpass_valhall_mir::runR54ExpandBlend(MF);
     return Changed;
 }
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 from collections import Counter
 import os
 from pathlib import Path
@@ -24,6 +25,7 @@ from .passes.registry import discover_passes
 from .passes.trace_diff import run_trace_shape_comparison
 from .shrink import shrink_diverging_shader
 from .sweep import run_corpus_sweep, run_tar_sample_sweep
+from .lir_waterfall import format_lir_waterfall_report, run_lir_waterfall, run_lir_waterfall_sweep
 from .waterfall import format_waterfall_report, run_pass_gap_sweep, run_waterfall_diff, run_waterfall_sweep
 
 
@@ -147,6 +149,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--pass", dest="pass_filter", default=None, help="Optional pass name for r54p3 IR drill-down in --bisect")
     p.add_argument("--stop-at", dest="stop_at", default=None, help="Stop r54p3 oracle at pass <name> and emit its IR in --bisect")
     p.add_argument("--waterfall", action="store_true", help="Run first-divergence waterfall across matched passes with side-by-side canonical IR")
+    p.add_argument("--waterfall-lir", action="store_true", help="Run Layer-1 CMPBE LIR first-divergence waterfall (stops at first diverging LIR pass)")
     p.add_argument("--full-waterfall", action="store_true", help="Check all waterfall passes without stopping at first divergence")
     p.add_argument("--shrink", action="store_true", help="Shrink a diverging shader with spirv-reduce (requires single shader)")
     p.add_argument("--shrink-out", default=None, help="Output path for shrunk .spv shader (default: <shader>.reduced.spv)")
@@ -213,6 +216,62 @@ def main(argv: Optional[List[str]] = None) -> int:
         )
         print(report)
         return 0
+
+    if args.waterfall_lir:
+        if args.spv_dir:
+            spv_dir = Path(args.spv_dir)
+            spv_files = sorted(spv_dir.glob("*.spv"))
+            if not spv_files:
+                parser.error(f"No .spv files found in {spv_dir}")
+            payload, report = run_lir_waterfall_sweep(
+                spv_files,
+                paths,
+                jobs=args.jobs,
+                timeout=args.timeout,
+            )
+            print(report)
+            if args.json_out:
+                Path(args.json_out).write_text(json.dumps(payload, indent=2))
+            return 0
+        if not args.shader:
+            parser.error("--waterfall-lir requires <shader.spv> or --dir <dir>")
+        spv_path = Path(args.shader)
+        lres = run_lir_waterfall(
+            spv_path,
+            paths,
+            stage=stage,
+            timeout=args.timeout,
+        )
+        print(
+            format_lir_waterfall_report(
+                lres,
+                stop_on_first=not args.full_waterfall,
+                max_rows=args.max_rows,
+            )
+        )
+        if args.json_out:
+            Path(args.json_out).write_text(json.dumps({
+                "shader": lres.shader,
+                "stage": lres.stage,
+                "r54_ok": lres.r54_ok,
+                "vm_ok": lres.vm_ok,
+                "first_div_idx": lres.first_div_idx,
+                "rows": [
+                    {
+                        "pass": r.pass_name,
+                        "occ": r.occ,
+                        "r54_bb": r.r54.bbs if r.r54 else None,
+                        "r54_nodes": r.r54.nodes if r.r54 else None,
+                        "vm_bb": r.vm.bbs if r.vm else None,
+                        "vm_nodes": r.vm.nodes if r.vm else None,
+                        "d_bb": r.d_bb,
+                        "d_nodes": r.d_nodes,
+                        "diverged": r.diverged,
+                    }
+                    for r in lres.rows
+                ],
+            }, indent=2))
+        return 0 if (lres.r54_ok and lres.vm_ok) else 1
 
     if args.waterfall:
         if args.spv_dir:

@@ -5,7 +5,6 @@
 #include "valhall/ValhallMachinePasses.h"
 #include "mali/MaliIntrinsics.h"
 #include "subpass_valhall_mir/ValhallMirParitySubpasses.h"
-#include "subpass_valhall_mir/ValhallR54MirSubpasses.h"
 
 #include <algorithm>
 #include <cmath>
@@ -1803,7 +1802,7 @@ bool ValhallDAGToDAGISel::runOnMachineFunction(MachineFunction& MF) {
                     MI->IsMessagePassing = true;
                     MI->addOperand(MachineOperand::CreateReg(Dst, true));
                     if (Intr.find("llvm.bifrost.texture.v4f32") == 0 || Intr.find("llvm.bifrost.texture.v2f32") == 0 ||
-                        (!MF.UseR54MirMode && Intr.find("llvm.bifrost.texture.conv.v4f32") == 0)) {
+                        Intr.find("llvm.bifrost.texture.conv.v4f32") == 0) {
                         if (I->getNumOperands() >= 1) MI->addOperand(lowerValueOperand(I->getOperand(0), MF, VRegMap));
                         if (I->getNumOperands() >= 2) MI->addOperand(lowerValueOperand(I->getOperand(1), MF, VRegMap));
                         if (I->getNumOperands() >= 6) MI->addOperand(lowerValueOperand(I->getOperand(5), MF, VRegMap));
@@ -2183,16 +2182,7 @@ bool ValhallDAGToDAGISel::runOnMachineFunction(MachineFunction& MF) {
         }
     }
     mali::subpass_valhall_mir::interleaveIndependentMulSelectPairs(MF);
-    mali::subpass_valhall_mir::materializeR54SsaMirAtISel(MF);
-    if (MF.UseR54MirMode) {
-        for (auto& MBB : MF.Blocks) {
-            auto& Ins = MBB->Instrs;
-            Ins.erase(std::remove_if(Ins.begin(), Ins.end(), [](const std::unique_ptr<MachineInstr>& MI) {
-                return MI && MI->Comment == "gen_reg_seq";
-            }), Ins.end());
-        }
-    }
-    if (!MF.ReferenceR55p0 && !MF.UseR54MirMode) {
+    if (!MF.ReferenceR55p0) {
         auto shouldMaterializeImmOp = [](const MachineInstr* MI) -> bool {
             if (!MI || !MI->MirOpcode.empty()) return false;
             const std::string& m = MI->Mnemonic;

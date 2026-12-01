@@ -6,12 +6,6 @@
 #include "valhall/ValhallMachinePasses.h"
 #include "mali/MaliIntrinsics.h"
 #include "subpass_valhall_mir/ValhallMirParitySubpasses.h"
-#include "subpass_valhall_mir/ValhallR54MirSubpasses.h"
-#include "subpass_valhall_mir/ValhallR54MultiBlockSubpass.h"
-#include "subpass_valhall_mir/ValhallR54DiamondSubpass.h"
-#include "subpass_valhall_mir/ValhallR54QuadDiamondSubpass.h"
-#include "subpass_valhall_mir/ValhallR54SingleBlockDiscardSubpass.h"
-#include "subpass_valhall_mir/ValhallR54ComputeSubpass.h"
 
 #include <algorithm>
 #include <cmath>
@@ -25,10 +19,6 @@ namespace mali {
 namespace Valhall {
 
 bool ValhallGlobalOutputModifiers::runOnMachineFunction(MachineFunction& MF) {
-    if (mali::subpass_valhall_mir::isR54SingleBlockDiscardSsaMir(MF))
-        return mali::subpass_valhall_mir::runR54SingleBlockDiscardPropagateOutputModifiers(MF);
-    if (mali::subpass_valhall_mir::isR54ComputeSsaMir(MF))
-        return mali::subpass_valhall_mir::runR54ComputePropagateOutputModifiers(MF);
     bool Changed = false;
     for (auto& MBB : MF.Blocks) {
         for (size_t i = 0; i < MBB->Instrs.size(); ++i) {
@@ -105,14 +95,6 @@ bool ValhallGlobalOutputModifiers::runOnMachineFunction(MachineFunction& MF) {
 // single-operand FADD(x.neg/abs, 0.0) into consuming FP instructions.
 // ----------------------------------------------------------------------------
 bool ValhallGlobalInputModifiers::runOnMachineFunction(MachineFunction& MF) {
-    if (mali::subpass_valhall_mir::isR54ComputeSsaMir(MF))
-        return mali::subpass_valhall_mir::runR54ComputePropagateInputModifiers(MF);
-    if (mali::subpass_valhall_mir::isR54DiamondSsaMir(MF))
-        return mali::subpass_valhall_mir::runR54DiamondPropagateInputModifiers(MF);
-    if (mali::subpass_valhall_mir::isR54QuadDiamondSsaMir(MF))
-        return mali::subpass_valhall_mir::runR54QuadDiamondPropagateInputModifiers(MF);
-    if (mali::subpass_valhall_mir::isR54SingleBlockDiscardSsaMir(MF))
-        return mali::subpass_valhall_mir::runR54SingleBlockDiscardPropagateInputModifiers(MF);
     bool Changed = mali::subpass_valhall_mir::foldFnegInputModifiers(MF);
     std::unordered_map<uint32_t, MachineOperand> ModDefMap;
     for (auto& MBB : MF.Blocks) {
@@ -161,16 +143,10 @@ bool ValhallGlobalInputModifiers::runOnMachineFunction(MachineFunction& MF) {
 // Eliminates dead MOV.i32 and folded modifier instructions after FAU & modifier propagation.
 // ----------------------------------------------------------------------------
 bool ValhallPeepholeOptimizer::runOnMachineFunction(MachineFunction& MF) {
-    if (mali::subpass_valhall_mir::isR54ComputeSsaMir(MF))
-        return mali::subpass_valhall_mir::runR54ComputePeephole(MF);
     bool Changed = mali::subpass_valhall_mir::fuseFcmpCselPeephole(MF);
-    Changed |= mali::subpass_valhall_mir::fuseR54IcmpCselV2u16(MF);
-    Changed |= mali::subpass_valhall_mir::runR54DiamondPeephole(MF);
-    Changed |= mali::subpass_valhall_mir::runR54QuadDiamondPeephole(MF);
-    Changed |= mali::subpass_valhall_mir::runR54SingleBlockDiscardPeephole(MF);
 
     // Fold boolean NOT of integer compare: ICMP_OR.u32.eq.m1 (ICMP_OR.<ty>.<cc>.m1 a, b, 0), 0, 0 -> ICMP_OR.<ty>.<inv_cc>.m1
-    if (!MF.ReferenceR55p0 && !MF.UseR54MirMode) {
+    if (!MF.ReferenceR55p0) {
         auto invertIcmpMnem = [](const std::string& M) -> std::string {
             auto rep = [&](const char* A, const char* B) -> std::string {
                 size_t p = M.find(A);
@@ -490,7 +466,6 @@ bool ValhallPeepholeOptimizer::runOnMachineFunction(MachineFunction& MF) {
 Pass* createValhallPeepholeOptimizer() { return new ValhallPeepholeOptimizer(); }
 
 bool ValhallUpdateMode::runOnMachineFunction(MachineFunction& MF) {
-    if (MF.UseR54MirMode) return mali::subpass_valhall_mir::runR54UpdateMode(MF);
     for (auto& MBB : MF.Blocks) {
         for (auto& MI : MBB->Instrs) {
             if (MF.ReferenceR55p0 && MI->Mnemonic.find("TEX_") == 0 && MI->Mnemonic.find(".reserved") == std::string::npos) MI->UpdateModeMod = ".retrieve";
@@ -500,12 +475,14 @@ bool ValhallUpdateMode::runOnMachineFunction(MachineFunction& MF) {
 }
 
 bool ValhallSmallConstantPropagation::runOnMachineFunction(MachineFunction& MF) {
-    return mali::subpass_valhall_mir::runR54SmallConstantPropagation(MF);
+    (void)MF;
+    return false;
 }
 Pass* createValhallSmallConstantPropagationPass() { return new ValhallSmallConstantPropagation(); }
 
 bool ValhallGlobalConstProp::runOnMachineFunction(MachineFunction& MF) {
-    return mali::subpass_valhall_mir::runR54GlobalConstProp(MF);
+    (void)MF;
+    return false;
 }
 
 bool ValhallHoistLargeRegSequence::runOnMachineFunction(MachineFunction& MF) { (void)MF; return false; }

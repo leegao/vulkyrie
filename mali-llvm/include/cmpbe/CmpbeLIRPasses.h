@@ -678,6 +678,8 @@ struct cmpbe_shader_context {
 
     // Parsed & optimized CMPBE LIR module
     cmpbe_lir_module lir;
+    std::vector<cmpbe_lir_module> helper_lir_funcs;
+    bool has_deferred_inlining = false;
 
     // Generated & optimized LLVM IR Module + snapshots
     std::unique_ptr<mali::LLVMContext> llvm_ctx;

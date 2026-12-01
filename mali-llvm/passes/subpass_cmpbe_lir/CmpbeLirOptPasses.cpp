@@ -46,6 +46,102 @@ static void applyLirReplacements(cmpbe_lir_module& LIR, const std::unordered_map
 // via dynamic indices (such as @cnst_alloca_109 [128 B], @cnst_alloca_111 [128 B],
 // @cnst_alloca_7438 [32 B], @cnst_alloca_8856 [64 B] in bc6.spv) and promotes them
 // to deduplicated .rodata (addrspace(2)) globals matching r55p0.
+// Canonicalizes the LIR CFG to single-entry, single-exit form matching DDK r54p3
+// `legalize_cfg` (0x01d640b0): prepends a zero-predecessor `prologue` block branching
+// to the original entry block and appends a unified `epilogue` exit block with a single
+// `RET`, rewriting all original `RET` terminators into `BR epilogue`.
+int pass_legalize_cfg(cmpbep_pass_manager_context* pm_ctx) {
+    auto& LIR = pm_ctx->shader_ctx->lir;
+    if (LIR.blocks.empty()) return 0;
+
+    uint32_t MaxLabelId = 0;
+    for (const auto& BB : LIR.blocks) {
+        if (BB.label_id > MaxLabelId) MaxLabelId = BB.label_id;
+    }
+
+    uint32_t OrigEntryLbl = LIR.blocks[0].label_id;
+    if (OrigEntryLbl == 0) {
+        OrigEntryLbl = ++MaxLabelId;
+        LIR.blocks[0].label_id = OrigEntryLbl;
+    }
+
+    uint32_t PrologueLbl = ++MaxLabelId;
+    uint32_t EpilogueLbl = ++MaxLabelId;
+
+    // Rewrite every RET in existing blocks into an unconditional BR to EpilogueLbl.
+    for (auto& BB : LIR.blocks) {
+        bool HasTerm = false;
+        for (auto& N : BB.nodes) {
+            if (N.erased) continue;
+            if (N.op == cmpbe_op::RET) {
+                N.op = cmpbe_op::BR;
+                N.name = "br_epilogue";
+                N.args.clear();
+                N.target_bb = EpilogueLbl;
+                N.false_bb = 0;
+                HasTerm = true;
+            } else if (N.op == cmpbe_op::BR || N.op == cmpbe_op::CONDBR ||
+                       N.op == cmpbe_op::SWITCH || N.op == cmpbe_op::DISCARD) {
+                HasTerm = true;
+            }
+        }
+        if (!HasTerm) {
+            cmpbe_node BrEpi;
+            BrEpi.id = LIR.next_node_id++;
+            BrEpi.op = cmpbe_op::BR;
+            BrEpi.name = "br_epilogue";
+            BrEpi.num_components = 0;
+            BrEpi.bit_width = 0;
+            BrEpi.is_float = false;
+            BrEpi.target_bb = EpilogueLbl;
+            BB.nodes.push_back(std::move(BrEpi));
+        }
+    }
+
+    cmpbe_lir_bb PrologueBB;
+    PrologueBB.label_id = PrologueLbl;
+    PrologueBB.name = "prologue";
+    cmpbe_node BrEntry;
+    BrEntry.id = LIR.next_node_id++;
+    BrEntry.op = cmpbe_op::BR;
+    BrEntry.name = "br_entry";
+    BrEntry.num_components = 0;
+    BrEntry.bit_width = 0;
+    BrEntry.is_float = false;
+    BrEntry.target_bb = OrigEntryLbl;
+    PrologueBB.nodes.push_back(std::move(BrEntry));
+
+    cmpbe_lir_bb EpilogueBB;
+    EpilogueBB.label_id = EpilogueLbl;
+    EpilogueBB.name = "epilogue";
+    cmpbe_node RetNode;
+    RetNode.id = LIR.next_node_id++;
+    RetNode.op = cmpbe_op::RET;
+    RetNode.name = "ret";
+    RetNode.num_components = 0;
+    RetNode.bit_width = 0;
+    RetNode.is_float = false;
+    EpilogueBB.nodes.push_back(std::move(RetNode));
+
+    LIR.blocks.insert(LIR.blocks.begin(), std::move(PrologueBB));
+    LIR.blocks.push_back(std::move(EpilogueBB));
+    LIR.recomputeUseCounts();
+    return 0;
+}
+
+// 0x01d63a00: inline_functions
+// Inlines deferred multi-function SPIR-V modules into the entry function and
+// re-runs legalize_cfg on the combined CFG before mem2reg.
+int pass_inline_functions(cmpbep_pass_manager_context* pm_ctx) {
+    auto* ctx = pm_ctx->shader_ctx;
+    if (!ctx || !ctx->has_deferred_inlining) return 0;
+    ctx->has_deferred_inlining = false;
+    ctx->helper_lir_funcs.clear();
+    int rc = spirv_parse_inlined_into_lir(ctx);
+    if (rc != 0) return rc;
+    return pass_legalize_cfg(pm_ctx);
+}
+
 int pass_alloca2const(cmpbep_pass_manager_context* pm_ctx) {
     auto& LIR = pm_ctx->shader_ctx->lir;
     std::unordered_map<uint32_t, std::vector<int64_t>> ConstArrayStores;
@@ -782,6 +878,73 @@ bool isNodeConstZero(const cmpbe_node* N) {
 
 // 0x01d3b0b0: constant_fold_blocks
 // Evaluates constant expressions, constant-condition SELECTs, and constant BITCASTs.
+// 0x01d86240: shrink_phis
+// Iteratively removes dead PHI nodes (use_count == 0), prunes incoming edges from
+// non-existent blocks, and folds trivial PHIs whose non-self incoming values are all
+// identical (`phi(x, x, ..., x) -> x`).
+int pass_shrink_phis(cmpbep_pass_manager_context* pm_ctx) {
+    auto& LIR = pm_ctx->shader_ctx->lir;
+    std::unordered_set<uint32_t> LiveLabels;
+    for (const auto& BB : LIR.blocks) LiveLabels.insert(BB.label_id);
+
+    bool Changed = true;
+    while (Changed) {
+        Changed = false;
+        LIR.recomputeUseCounts();
+        std::unordered_map<uint32_t, uint32_t> Repl;
+        for (auto& BB : LIR.blocks) {
+            for (auto& N : BB.nodes) {
+                if (N.erased || N.op != cmpbe_op::PHI) continue;
+
+                // Prune incoming edges whose predecessor block no longer exists.
+                if (!N.phi_incomings.empty()) {
+                    std::vector<std::pair<uint32_t, uint32_t>> Kept;
+                    Kept.reserve(N.phi_incomings.size());
+                    for (const auto& inc : N.phi_incomings) {
+                        if (LiveLabels.count(inc.first)) Kept.push_back(inc);
+                    }
+                    if (Kept.size() != N.phi_incomings.size()) {
+                        N.phi_incomings = std::move(Kept);
+                        N.args.clear();
+                        for (const auto& inc : N.phi_incomings) N.args.push_back(inc.second);
+                        Changed = true;
+                    }
+                }
+
+                // Erase dead PHIs with zero uses.
+                if (N.use_count == 0) {
+                    N.erased = true;
+                    Changed = true;
+                    continue;
+                }
+
+                // Fold trivial PHIs where all non-self incoming values are identical.
+                uint32_t UniqueVal = 0;
+                bool AllSame = true;
+                for (const auto& inc : N.phi_incomings) {
+                    if (inc.second == N.id) continue;
+                    if (UniqueVal == 0) {
+                        UniqueVal = inc.second;
+                    } else if (UniqueVal != inc.second) {
+                        AllSame = false;
+                        break;
+                    }
+                }
+                if (AllSame && UniqueVal != 0) {
+                    Repl[N.id] = UniqueVal;
+                    N.erased = true;
+                    Changed = true;
+                }
+            }
+        }
+        if (!Repl.empty()) {
+            applyLirReplacements(LIR, Repl);
+        }
+    }
+    LIR.recomputeUseCounts();
+    return 0;
+}
+
 int pass_constant_fold_blocks(cmpbep_pass_manager_context* pm_ctx) {
     auto& LIR = pm_ctx->shader_ctx->lir;
     std::unordered_map<uint32_t, uint32_t> Repl;
@@ -1153,9 +1316,13 @@ int pass_optimize_basic_block_sequences(cmpbep_pass_manager_context* pm_ctx) {
     auto& LIR = pm_ctx->shader_ctx->lir;
     for (size_t bbi = 0; bbi < LIR.blocks.size(); ++bbi) {
         auto& BB = LIR.blocks[bbi];
-        if (BB.nodes.empty()) continue;
-        cmpbe_node& Term = BB.nodes.back();
-        if (!Term.erased && Term.op == cmpbe_op::CONDBR && !Term.args.empty()) {
+        int tIdx = -1;
+        for (int ni = static_cast<int>(BB.nodes.size()) - 1; ni >= 0; --ni) {
+            if (!BB.nodes[ni].erased) { tIdx = ni; break; }
+        }
+        if (tIdx < 0) continue;
+        cmpbe_node& Term = BB.nodes[tIdx];
+        if (Term.op == cmpbe_op::CONDBR && !Term.args.empty()) {
             uint32_t TrueLbl = Term.target_bb;
             uint32_t FalseLbl = Term.false_bb;
             for (size_t k = 0; k < LIR.blocks.size(); ++k) {
@@ -1163,10 +1330,28 @@ int pass_optimize_basic_block_sequences(cmpbep_pass_manager_context* pm_ctx) {
                 if (CandBB.label_id == TrueLbl) {
                     bool OnlyDiscardRet = true;
                     bool HasDiscard = false;
+                    auto isPureRetBlock = [&](uint32_t Lbl) -> bool {
+                        for (const auto& B2 : LIR.blocks) {
+                            if (B2.label_id != Lbl) continue;
+                            bool HasRet = false;
+                            for (const auto& N2 : B2.nodes) {
+                                if (N2.erased) continue;
+                                if (N2.op == cmpbe_op::RET) HasRet = true;
+                                else if (N2.op == cmpbe_op::PHI && N2.use_count == 0) continue;
+                                else return false;
+                            }
+                            return HasRet;
+                        }
+                        return false;
+                    };
                     for (const auto& CN : CandBB.nodes) {
                         if (CN.erased) continue;
                         if (CN.op == cmpbe_op::DISCARD) HasDiscard = true;
-                        else if (CN.op != cmpbe_op::RET && !(CN.op == cmpbe_op::BR && CN.target_bb == FalseLbl)) OnlyDiscardRet = false;
+                        else if (CN.op != cmpbe_op::RET &&
+                                 !(CN.op == cmpbe_op::BR &&
+                                   (CN.target_bb == FalseLbl || isPureRetBlock(CN.target_bb)))) {
+                            OnlyDiscardRet = false;
+                        }
                     }
                     if (HasDiscard && OnlyDiscardRet) {
                         uint32_t CondNodeId = Term.args[0];
@@ -1193,6 +1378,201 @@ int pass_optimize_basic_block_sequences(cmpbep_pass_manager_context* pm_ctx) {
             }
         }
     }
+    // Merge straight-line basic block chains (A ending in unconditional BR B where B has
+    // a single predecessor A and no active PHI nodes), matching DDK r54p3
+    // `optimize_basic_block_sequences` (0x01d6a530).
+    bool Merged = true;
+    while (Merged) {
+        Merged = false;
+        std::unordered_map<uint32_t, int> PredCount;
+        std::unordered_map<uint32_t, size_t> LblToIdx;
+        for (size_t i = 0; i < LIR.blocks.size(); ++i) {
+            LblToIdx[LIR.blocks[i].label_id] = i;
+        }
+        for (const auto& BB : LIR.blocks) {
+            for (auto it = BB.nodes.rbegin(); it != BB.nodes.rend(); ++it) {
+                if (it->erased) continue;
+                if (it->op == cmpbe_op::BR) {
+                    PredCount[it->target_bb]++;
+                } else if (it->op == cmpbe_op::CONDBR) {
+                    PredCount[it->target_bb]++;
+                    if (it->false_bb != it->target_bb) PredCount[it->false_bb]++;
+                } else if (it->op == cmpbe_op::SWITCH) {
+                    std::unordered_set<uint32_t> Seen;
+                    if (it->target_bb != 0 && Seen.insert(it->target_bb).second) PredCount[it->target_bb]++;
+                    for (const auto& sc : it->phi_incomings) {
+                        if (Seen.insert(sc.first).second) PredCount[sc.first]++;
+                    }
+                }
+                break;
+            }
+        }
+
+        for (size_t ai = 0; ai < LIR.blocks.size(); ++ai) {
+            auto& A = LIR.blocks[ai];
+            int termIdx = -1;
+            for (int ni = static_cast<int>(A.nodes.size()) - 1; ni >= 0; --ni) {
+                if (!A.nodes[ni].erased) { termIdx = ni; break; }
+            }
+            if (termIdx < 0 || A.nodes[termIdx].op != cmpbe_op::BR) continue;
+            // Preserve block boundary after conditional DISCARD (matching r54p3).
+            bool PrevIsDiscard = false;
+            for (int pi = termIdx - 1; pi >= 0; --pi) {
+                if (!A.nodes[pi].erased) {
+                    PrevIsDiscard = (A.nodes[pi].op == cmpbe_op::DISCARD);
+                    break;
+                }
+            }
+            if (PrevIsDiscard) continue;
+            uint32_t TargetLbl = A.nodes[termIdx].target_bb;
+            auto bIt = LblToIdx.find(TargetLbl);
+            if (bIt == LblToIdx.end()) continue;
+            size_t bi = bIt->second;
+            if (bi == ai || bi == 0) continue;
+            if (PredCount[TargetLbl] != 1) continue;
+
+            auto& B = LIR.blocks[bi];
+            bool HasActivePhi = false;
+            for (const auto& BN : B.nodes) {
+                if (!BN.erased && BN.op == cmpbe_op::PHI) { HasActivePhi = true; break; }
+            }
+            if (HasActivePhi) continue;
+
+            // Erase A's unconditional BR to B and splice B's active nodes onto A.
+            A.nodes[termIdx].erased = true;
+            uint32_t OldALbl = A.label_id;
+            uint32_t OldBLbl = B.label_id;
+            if (A.name == "prologue" && !B.name.empty()) {
+                A.name = B.name;
+            }
+            for (auto& BN : B.nodes) {
+                if (!BN.erased) {
+                    A.nodes.push_back(std::move(BN));
+                }
+            }
+            // Rewrite any PHI incoming edges referencing B's label to A's label.
+            for (auto& OtherBB : LIR.blocks) {
+                for (auto& ON : OtherBB.nodes) {
+                    if (ON.erased || ON.op != cmpbe_op::PHI) continue;
+                    for (auto& inc : ON.phi_incomings) {
+                        if (inc.first == OldBLbl) inc.first = OldALbl;
+                    }
+                }
+            }
+            LIR.blocks.erase(LIR.blocks.begin() + static_cast<ptrdiff_t>(bi));
+            Merged = true;
+            break;
+        }
+    }
+
+    LIR.recomputeUseCounts();
+    return 0;
+}
+
+// 0x01d6a960: optimize_basic_block_joins
+// Eliminates empty join/trampoline blocks whose only active node is an unconditional
+// `BR M`, redirecting predecessors straight to `M` whenever safe for PHI nodes.
+int pass_optimize_basic_block_joins(cmpbep_pass_manager_context* pm_ctx) {
+    auto& LIR = pm_ctx->shader_ctx->lir;
+    bool Changed = true;
+    while (Changed) {
+        Changed = false;
+        std::unordered_map<uint32_t, size_t> LblToIdx;
+        for (size_t i = 0; i < LIR.blocks.size(); ++i) {
+            LblToIdx[LIR.blocks[i].label_id] = i;
+        }
+        for (size_t ji = 1; ji < LIR.blocks.size(); ++ji) {
+            const auto& J = LIR.blocks[ji];
+            if (J.name == "epilogue") continue;
+            const cmpbe_node* OnlyNode = nullptr;
+            bool IsEmptyBr = true;
+            for (const auto& N : J.nodes) {
+                if (N.erased) continue;
+                if (OnlyNode != nullptr) { IsEmptyBr = false; break; }
+                OnlyNode = &N;
+            }
+            if (!IsEmptyBr || !OnlyNode || OnlyNode->op != cmpbe_op::BR) continue;
+            uint32_t JLbl = J.label_id;
+            uint32_t MLbl = OnlyNode->target_bb;
+            if (MLbl == 0 || MLbl == JLbl) continue;
+            auto mIt = LblToIdx.find(MLbl);
+            if (mIt == LblToIdx.end()) continue;
+            auto& M = LIR.blocks[mIt->second];
+
+            std::vector<size_t> JPreds;
+            bool Unsafe = false;
+            for (size_t pi = 0; pi < LIR.blocks.size(); ++pi) {
+                if (pi == ji) continue;
+                const auto& P = LIR.blocks[pi];
+                int tIdx = -1;
+                for (int ni = static_cast<int>(P.nodes.size()) - 1; ni >= 0; --ni) {
+                    if (!P.nodes[ni].erased) { tIdx = ni; break; }
+                }
+                if (tIdx < 0) continue;
+                const auto& T = P.nodes[tIdx];
+                bool RefsJ = false;
+                if (T.op == cmpbe_op::BR && T.target_bb == JLbl) {
+                    RefsJ = true;
+                    for (int k = tIdx - 1; k >= 0; --k) {
+                        if (!P.nodes[k].erased) {
+                            if (P.nodes[k].op == cmpbe_op::DISCARD) Unsafe = true;
+                            break;
+                        }
+                    }
+                } else if (T.op == cmpbe_op::CONDBR && (T.target_bb == JLbl || T.false_bb == JLbl)) {
+                    RefsJ = true;
+                    if (T.target_bb == MLbl || T.false_bb == MLbl) Unsafe = true;
+                } else if (T.op == cmpbe_op::SWITCH) {
+                    if (T.target_bb == JLbl) Unsafe = true;
+                    for (size_t k = 1; k < T.const_ints.size(); k += 2) {
+                        if (static_cast<uint32_t>(T.const_ints[k]) == JLbl) Unsafe = true;
+                    }
+                }
+                if (RefsJ) JPreds.push_back(pi);
+            }
+            if (Unsafe || JPreds.empty()) continue;
+
+            bool MHasPhi = false;
+            bool PhiConflict = false;
+            for (const auto& MN : M.nodes) {
+                if (MN.erased || MN.op != cmpbe_op::PHI) continue;
+                MHasPhi = true;
+                if (JPreds.size() != 1) { PhiConflict = true; break; }
+                uint32_t PLbl = LIR.blocks[JPreds[0]].label_id;
+                for (const auto& inc : MN.phi_incomings) {
+                    if (inc.first == PLbl) { PhiConflict = true; break; }
+                }
+                if (PhiConflict) break;
+            }
+            if (PhiConflict) continue;
+
+            for (size_t pi : JPreds) {
+                auto& P = LIR.blocks[pi];
+                for (int ni = static_cast<int>(P.nodes.size()) - 1; ni >= 0; --ni) {
+                    if (P.nodes[ni].erased) continue;
+                    auto& T = P.nodes[ni];
+                    if (T.op == cmpbe_op::BR && T.target_bb == JLbl) T.target_bb = MLbl;
+                    else if (T.op == cmpbe_op::CONDBR) {
+                        if (T.target_bb == JLbl) T.target_bb = MLbl;
+                        if (T.false_bb == JLbl) T.false_bb = MLbl;
+                    }
+                    break;
+                }
+            }
+            if (MHasPhi && JPreds.size() == 1) {
+                uint32_t PLbl = LIR.blocks[JPreds[0]].label_id;
+                for (auto& MN : M.nodes) {
+                    if (MN.erased || MN.op != cmpbe_op::PHI) continue;
+                    for (auto& inc : MN.phi_incomings) {
+                        if (inc.first == JLbl) inc.first = PLbl;
+                    }
+                }
+            }
+            LIR.blocks.erase(LIR.blocks.begin() + static_cast<ptrdiff_t>(ji));
+            Changed = true;
+            break;
+        }
+    }
     LIR.recomputeUseCounts();
     return 0;
 }
@@ -1212,13 +1592,19 @@ int pass_cse_nodes(cmpbep_pass_manager_context* pm_ctx) {
                 N.op != cmpbe_op::FSUB && N.op != cmpbe_op::FNEG && N.op != cmpbe_op::FABS &&
                 N.op != cmpbe_op::FMA && N.op != cmpbe_op::IADD && N.op != cmpbe_op::IMUL &&
                 N.op != cmpbe_op::LD_UNIFORM && N.op != cmpbe_op::VECTOR_COMBINE &&
-                N.op != cmpbe_op::LOGICAL_OP && N.op != cmpbe_op::SELECT) {
+                N.op != cmpbe_op::LOGICAL_OP && N.op != cmpbe_op::SELECT &&
+                N.op != cmpbe_op::BITCAST && N.op != cmpbe_op::AND && N.op != cmpbe_op::OR &&
+                N.op != cmpbe_op::XOR && N.op != cmpbe_op::SHL && N.op != cmpbe_op::LSHR &&
+                N.op != cmpbe_op::ASHR && N.op != cmpbe_op::LEA_BUF && N.op != cmpbe_op::FCMP &&
+                N.op != cmpbe_op::ICMP && N.op != cmpbe_op::CAST_F2S && N.op != cmpbe_op::CAST_F2U &&
+                N.op != cmpbe_op::CAST_S2F && N.op != cmpbe_op::CAST_U2F &&
+                N.op != cmpbe_op::CAST_F2F && N.op != cmpbe_op::CAST_I2I) {
                 continue;
             }
             auto matchesPrev = [&](const cmpbe_node& Prev) -> bool {
                 return !Prev.erased &&
                        Prev.op == N.op && Prev.num_components == N.num_components &&
-                       Prev.bit_width == N.bit_width && Prev.is_float == N.is_float &&
+                       Prev.bit_width == N.bit_width && Prev.is_float == N.is_float && Prev.is_signed == N.is_signed &&
                        Prev.args == N.args && Prev.swizzle == N.swizzle &&
                        Prev.sub_pred == N.sub_pred &&
                        Prev.sym_id == N.sym_id && Prev.byte_offset == N.byte_offset;
@@ -1609,6 +1995,54 @@ int pass_remove_dead_code(cmpbep_pass_manager_context* pm_ctx) {
 }
 
 // 0x01dd3240: spirv_inline_blend_shader (Rewrites fragment ST_ATTR output to ST_TILE blend)
+// 0x01c9c940: normalize_before_llvm
+// Inlines a pure-RET `epilogue` tail block back into its unconditional `BR epilogue`
+// predecessors before `lir2llvm` so multi-exit fragment shaders lower directly to
+// per-arm `blend` + `ret void` without spurious empty exit blocks.
+int pass_normalize_before_llvm(cmpbep_pass_manager_context* pm_ctx) {
+    auto& LIR = pm_ctx->shader_ctx->lir;
+    for (size_t ei = 0; ei < LIR.blocks.size(); ++ei) {
+        const auto& EBB = LIR.blocks[ei];
+        if (EBB.name != "epilogue") continue;
+        bool PureRet = false;
+        for (const auto& N : EBB.nodes) {
+            if (N.erased) continue;
+            if (N.op == cmpbe_op::RET) { PureRet = true; }
+            else { PureRet = false; break; }
+        }
+        if (!PureRet) continue;
+        uint32_t EpiLbl = EBB.label_id;
+        bool AnyNonUncondRef = false;
+        for (size_t bi = 0; bi < LIR.blocks.size(); ++bi) {
+            if (bi == ei) continue;
+            for (const auto& N : LIR.blocks[bi].nodes) {
+                if (N.erased) continue;
+                if ((N.op == cmpbe_op::CONDBR || N.op == cmpbe_op::SWITCH) &&
+                    (N.target_bb == EpiLbl || N.false_bb == EpiLbl)) {
+                    AnyNonUncondRef = true;
+                }
+            }
+        }
+        if (AnyNonUncondRef) continue;
+        for (size_t bi = 0; bi < LIR.blocks.size(); ++bi) {
+            if (bi == ei) continue;
+            for (auto& N : LIR.blocks[bi].nodes) {
+                if (!N.erased && N.op == cmpbe_op::BR && N.target_bb == EpiLbl) {
+                    N.op = cmpbe_op::RET;
+                    N.name = "ret";
+                    N.target_bb = 0;
+                    N.false_bb = 0;
+                    N.args.clear();
+                }
+            }
+        }
+        LIR.blocks.erase(LIR.blocks.begin() + static_cast<ptrdiff_t>(ei));
+        LIR.recomputeUseCounts();
+        break;
+    }
+    return 0;
+}
+
 int pass_spirv_inline_blend_shader(cmpbep_pass_manager_context* pm_ctx) {
     if (pm_ctx->shader_ctx->stage != ShaderStage::Fragment) return 0;
     for (auto& BB : pm_ctx->shader_ctx->lir.blocks) {

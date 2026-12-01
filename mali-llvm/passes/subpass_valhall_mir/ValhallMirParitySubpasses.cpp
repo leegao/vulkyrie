@@ -481,17 +481,27 @@ bool sinkNonDiscardAluAfterAtest(MachineFunction& MF) {
             else if (NewAtest < MBB->Instrs.size() && MBB->Instrs[i]->Mnemonic.find("BLEND") == 0) { NewBlend = i; break; }
         }
         if (NewBlend < MBB->Instrs.size() && NewAtest + 2 < NewBlend) {
-            std::vector<std::unique_ptr<MachineInstr>> AlphaPost;
-            std::vector<std::unique_ptr<MachineInstr>> ColorPost;
+            bool HasAlphaPost = false;
+            bool HasColorPost = false;
             for (size_t i = NewAtest + 1; i < NewBlend; ++i) {
                 MachineInstr* MI = MBB->Instrs[i].get();
                 if (MI && (!MI->ClampMod.empty() || MI->Mnemonic.find("CSEL") == 0)) {
-                    AlphaPost.push_back(std::move(MBB->Instrs[i]));
+                    HasAlphaPost = true;
                 } else {
-                    ColorPost.push_back(std::move(MBB->Instrs[i]));
+                    HasColorPost = true;
                 }
             }
-            if (!AlphaPost.empty() && !ColorPost.empty()) {
+            if (HasAlphaPost && HasColorPost) {
+                std::vector<std::unique_ptr<MachineInstr>> AlphaPost;
+                std::vector<std::unique_ptr<MachineInstr>> ColorPost;
+                for (size_t i = NewAtest + 1; i < NewBlend; ++i) {
+                    MachineInstr* MI = MBB->Instrs[i].get();
+                    if (MI && (!MI->ClampMod.empty() || MI->Mnemonic.find("CSEL") == 0)) {
+                        AlphaPost.push_back(std::move(MBB->Instrs[i]));
+                    } else {
+                        ColorPost.push_back(std::move(MBB->Instrs[i]));
+                    }
+                }
                 size_t pos = NewAtest + 1;
                 for (auto& A : AlphaPost) MBB->Instrs[pos++] = std::move(A);
                 for (auto& C : ColorPost) MBB->Instrs[pos++] = std::move(C);
