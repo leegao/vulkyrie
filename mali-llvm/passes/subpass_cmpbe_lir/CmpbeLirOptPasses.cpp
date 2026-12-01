@@ -151,7 +151,50 @@ int pass_mem2reg(cmpbep_pass_manager_context* pm_ctx) {
         return (static_cast<uint64_t>(allocaId) << 32) | static_cast<uint32_t>(byteOff);
     };
 
-    // Identify allocas that are indexed dynamically or store large constant lookup tables (promoted by alloca2const)
+    bool PromoteVertexOutputs = (pm_ctx && pm_ctx->shader_ctx &&
+                                 pm_ctx->shader_ctx->stage == ShaderStage::Vertex);
+
+    // Unify multiple RET blocks in vertex shaders into a single exit block (UnifyFunctionExitNodes)
+    // so promoted SC_Output slots merge via PHIs and emit each output store once at shader exit.
+    if (PromoteVertexOutputs && LIR.blocks.size() >= 2) {
+        std::vector<std::pair<size_t, size_t>> RetLocs;
+        uint32_t MaxLabelId = 0;
+        for (size_t bbi = 0; bbi < LIR.blocks.size(); ++bbi) {
+            MaxLabelId = std::max(MaxLabelId, LIR.blocks[bbi].label_id);
+            for (size_t ni = 0; ni < LIR.blocks[bbi].nodes.size(); ++ni) {
+                const auto& N = LIR.blocks[bbi].nodes[ni];
+                if (!N.erased && N.op == cmpbe_op::RET) {
+                    RetLocs.push_back({bbi, ni});
+                    break;
+                }
+            }
+        }
+        if (RetLocs.size() >= 2) {
+            uint32_t UnifiedLbl = MaxLabelId + 1;
+            for (const auto& loc : RetLocs) {
+                auto& RN = LIR.blocks[loc.first].nodes[loc.second];
+                RN.op = cmpbe_op::BR;
+                RN.name = "br_unified_exit";
+                RN.target_bb = UnifiedLbl;
+                RN.false_bb = 0;
+                RN.args.clear();
+            }
+            cmpbe_lir_bb ExitBB;
+            ExitBB.label_id = UnifiedLbl;
+            ExitBB.name = "unified_exit";
+            cmpbe_node RetN;
+            RetN.id = LIR.next_node_id++;
+            RetN.op = cmpbe_op::RET;
+            RetN.name = "ret";
+            RetN.num_components = 0;
+            RetN.bit_width = 0;
+            RetN.is_float = false;
+            ExitBB.nodes.push_back(std::move(RetN));
+            LIR.blocks.push_back(std::move(ExitBB));
+        }
+    }
+
+    // Identify allocas and output symbols that are indexed dynamically or store large constant lookup tables
     std::unordered_set<uint32_t> DynamicAllocas;
     for (const auto& BB : LIR.blocks) {
         for (const auto& N : BB.nodes) {
@@ -162,6 +205,42 @@ int pass_mem2reg(cmpbep_pass_manager_context* pm_ctx) {
             } else if (N.op == cmpbe_op::STORE_VAR && N.args.size() >= 2) {
                 if (const auto* V = LIR.findNode(N.args[1])) {
                     if (V->const_ints.size() >= 8) DynamicAllocas.insert(N.args[0]);
+                }
+            } else if (N.op == cmpbe_op::ST_ATTR && (N.args.size() >= 2 || N.sub_pred == "dyn_out")) {
+                DynamicAllocas.insert(0x40000000u | N.sym_id);
+            }
+        }
+    }
+
+    // Track vertex output (sym_id, base_vec_off) groups that receive scalar lane accesses
+    // so vector stores to those groups can be unpacked into per-lane SSA slots cleanly.
+    struct VertexOutMeta {
+        uint32_t sym_id = 0;
+        int32_t byte_offset = 0;
+        std::string name;
+        std::string sub_pred;
+        uint32_t num_components = 1;
+        uint32_t bit_width = 32;
+        bool is_float = true;
+    };
+    std::unordered_set<uint64_t> ScalarizedOutGroups;
+    std::unordered_map<uint64_t, VertexOutMeta> VertexOutSlotMeta;
+    if (PromoteVertexOutputs) {
+        for (const auto& BB : LIR.blocks) {
+            for (const auto& N : BB.nodes) {
+                if (N.erased) continue;
+                if (N.op == cmpbe_op::ST_ATTR && N.args.size() == 1 &&
+                    !DynamicAllocas.count(0x40000000u | N.sym_id)) {
+                    const cmpbe_node* ValN = LIR.findNode(N.args[0]);
+                    uint32_t Comps = ValN ? ValN->num_components : 1;
+                    if (Comps == 1 || (N.byte_offset & 15) != 0) {
+                        ScalarizedOutGroups.insert(makeSlotKey(0x40000000u | N.sym_id, N.byte_offset & ~15));
+                    }
+                } else if (N.op == cmpbe_op::LOAD_VAR && N.args.size() == 1 &&
+                           (N.args[0] & 0x40000000u) != 0 && !DynamicAllocas.count(N.args[0])) {
+                    if (N.num_components == 1 || (N.byte_offset & 15) != 0) {
+                        ScalarizedOutGroups.insert(makeSlotKey(N.args[0], N.byte_offset & ~15));
+                    }
                 }
             }
         }
@@ -195,12 +274,67 @@ int pass_mem2reg(cmpbep_pass_manager_context* pm_ctx) {
     std::vector<std::unordered_set<uint64_t>> BlockWrittenKeys(LIR.blocks.size());
     for (size_t b = 0; b < LIR.blocks.size(); ++b) {
         for (const auto& N : LIR.blocks[b].nodes) {
-            if (!N.erased && N.op == cmpbe_op::STORE_VAR && N.args.size() >= 2 && !DynamicAllocas.count(N.args[0])) {
+            if (N.erased) continue;
+            if (N.op == cmpbe_op::STORE_VAR && N.args.size() >= 2 && !DynamicAllocas.count(N.args[0])) {
                 BlockWrittenKeys[b].insert(makeSlotKey(N.args[0], N.byte_offset));
                 BlockWrittenKeys[b].insert(makeSlotKey(N.args[0], N.byte_offset & ~15));
+            } else if (PromoteVertexOutputs && N.op == cmpbe_op::ST_ATTR && N.args.size() == 1 &&
+                       !DynamicAllocas.count(0x40000000u | N.sym_id)) {
+                uint32_t OutBase = 0x40000000u | N.sym_id;
+                int32_t BaseVecOff = N.byte_offset & ~15;
+                uint64_t GroupKey = makeSlotKey(OutBase, BaseVecOff);
+                if (ScalarizedOutGroups.count(GroupKey)) {
+                    const cmpbe_node* ValN = LIR.findNode(N.args[0]);
+                    uint32_t Comps = ValN ? ValN->num_components : 1;
+                    if (Comps > 1 && (N.byte_offset & 15) == 0) {
+                        for (uint32_t c = 0; c < Comps; ++c) {
+                            BlockWrittenKeys[b].insert(makeSlotKey(OutBase, BaseVecOff + static_cast<int32_t>(c * 4)));
+                        }
+                    } else {
+                        BlockWrittenKeys[b].insert(makeSlotKey(OutBase, N.byte_offset));
+                    }
+                } else {
+                    BlockWrittenKeys[b].insert(makeSlotKey(OutBase, N.byte_offset));
+                }
             }
         }
     }
+
+    // Helper to lazily create a dominating zero constant in entry block for partial-path output PHIs
+    uint32_t EntryZeroF32Id = 0;
+    uint32_t EntryZeroI32Id = 0;
+    auto getOrCreateEntryZero = [&](bool isFloat, uint32_t comps) -> uint32_t {
+        if (LIR.blocks.empty()) return 0;
+        if (comps == 1 && isFloat && EntryZeroF32Id != 0) return EntryZeroF32Id;
+        if (comps == 1 && !isFloat && EntryZeroI32Id != 0) return EntryZeroI32Id;
+        cmpbe_node Z;
+        Z.id = LIR.next_node_id++;
+        Z.num_components = comps;
+        Z.bit_width = 32;
+        Z.is_float = isFloat;
+        if (comps > 1) {
+            Z.op = cmpbe_op::CONST_VEC;
+            Z.name = "m2r_out_zero_v" + std::to_string(comps) + "_" + std::to_string(Z.id);
+            Z.const_floats.assign(comps, 0.0);
+            Z.const_ints.assign(comps, 0);
+        } else if (isFloat) {
+            Z.op = cmpbe_op::CONST_FLOAT;
+            Z.name = "m2r_out_zero_f_" + std::to_string(Z.id);
+            Z.const_floats = {0.0};
+            Z.const_ints = {0};
+            EntryZeroF32Id = Z.id;
+        } else {
+            Z.op = cmpbe_op::CONST_INT;
+            Z.name = "m2r_out_zero_i_" + std::to_string(Z.id);
+            Z.const_ints = {0};
+            EntryZeroI32Id = Z.id;
+        }
+        uint32_t ZId = Z.id;
+        auto& EntryNodes = LIR.blocks[0].nodes;
+        size_t InsPos = EntryNodes.empty() ? 0 : (EntryNodes.size() - 1);
+        EntryNodes.insert(EntryNodes.begin() + static_cast<ptrdiff_t>(InsPos), std::move(Z));
+        return ZId;
+    };
 
     struct PendingLoopPhi {
         size_t hdr_bbi;
@@ -280,12 +414,28 @@ int pass_mem2reg(cmpbep_pass_manager_context* pm_ctx) {
                 uint32_t CommonVal = 0;
                 bool AllSame = true;
                 std::vector<std::pair<uint32_t, uint32_t>> Incomings;
+                bool IsPromotedOutKey = PromoteVertexOutputs && (((Key >> 32) & 0x40000000u) != 0);
+                uint32_t SampleValForZero = 0;
+                if (IsPromotedOutKey) {
+                    for (size_t p : FwdPreds) {
+                        auto it = OutSlotVal[p].find(Key);
+                        if (it != OutSlotVal[p].end() && it->second != 0) {
+                            SampleValForZero = it->second;
+                            break;
+                        }
+                    }
+                }
                 for (size_t p : FwdPreds) {
                     auto it = OutSlotVal[p].find(Key);
-                    if (it != OutSlotVal[p].end() && it->second != 0) {
-                        if (CommonVal == 0) CommonVal = it->second;
-                        else if (CommonVal != it->second) AllSame = false;
-                        Incomings.push_back({LIR.blocks[p].label_id, it->second});
+                    uint32_t IncomingVal = (it != OutSlotVal[p].end()) ? it->second : 0;
+                    if (IncomingVal == 0 && IsPromotedOutKey && SampleValForZero != 0) {
+                        const cmpbe_node* SN = LIR.findNode(SampleValForZero);
+                        IncomingVal = getOrCreateEntryZero(SN ? SN->is_float : true, SN ? SN->num_components : 1);
+                    }
+                    if (IncomingVal != 0) {
+                        if (CommonVal == 0) CommonVal = IncomingVal;
+                        else if (CommonVal != IncomingVal) AllSame = false;
+                        Incomings.push_back({LIR.blocks[p].label_id, IncomingVal});
                     }
                 }
                 if (AllSame || Incomings.size() < 2) {
@@ -325,19 +475,56 @@ int pass_mem2reg(cmpbep_pass_manager_context* pm_ctx) {
             } else if (N.op == cmpbe_op::EMIT_VERTEX || N.op == cmpbe_op::END_PRIMITIVE) {
                 LastOutputAttrStore.clear();
             } else if (N.op == cmpbe_op::ST_ATTR && N.args.size() == 1) {
-                uint64_t OutKey = makeSlotKey(0x40000000u | N.sym_id, N.byte_offset);
-                bool IsMultiVertexStage = (pm_ctx && pm_ctx->shader_ctx &&
-                                           (pm_ctx->shader_ctx->stage == ShaderStage::Geometry ||
-                                            pm_ctx->shader_ctx->stage == ShaderStage::TessControl));
-                // Only erase an earlier ST_ATTR to the exact same output slot if it was
-                // overwritten within the SAME basic block (never across mutually exclusive branches).
-                if (!IsMultiVertexStage && LastOutputAttrStore.count(OutKey) &&
-                    LastOutputAttrStore[OutKey].first == bbi) {
-                    auto prev = LastOutputAttrStore[OutKey];
-                    LIR.blocks[prev.first].nodes[prev.second].erased = true;
+                uint32_t OutBase = 0x40000000u | N.sym_id;
+                uint64_t OutKey = makeSlotKey(OutBase, N.byte_offset);
+                if (PromoteVertexOutputs && !DynamicAllocas.count(OutBase)) {
+                    uint32_t ValId = N.args[0];
+                    const cmpbe_node* ValN = LIR.findNode(ValId);
+                    uint32_t Comps = ValN ? ValN->num_components : 1;
+                    uint32_t BW = ValN ? ValN->bit_width : 32;
+                    bool IsF = ValN ? ValN->is_float : true;
+                    int32_t BaseVecOff = N.byte_offset & ~15;
+                    uint64_t GroupKey = makeSlotKey(OutBase, BaseVecOff);
+                    if (ScalarizedOutGroups.count(GroupKey) && Comps > 1 && (N.byte_offset & 15) == 0) {
+                        std::vector<cmpbe_node> Extracts;
+                        for (uint32_t c = 0; c < Comps; ++c) {
+                            cmpbe_node Ext;
+                            Ext.id = LIR.next_node_id++;
+                            Ext.op = cmpbe_op::SWIZZLE;
+                            Ext.name = "m2r_out_ext_" + std::to_string(Ext.id);
+                            Ext.num_components = 1;
+                            Ext.bit_width = BW;
+                            Ext.is_float = IsF;
+                            Ext.args = {ValId};
+                            Ext.swizzle = {static_cast<int>(c)};
+                            int32_t LaneOff = BaseVecOff + static_cast<int32_t>(c * 4);
+                            uint64_t LaneKey = makeSlotKey(OutBase, LaneOff);
+                            SlotCurVal[LaneKey] = Ext.id;
+                            VertexOutSlotMeta[LaneKey] = {N.sym_id, LaneOff, N.name, N.sub_pred, 1, BW, IsF};
+                            Extracts.push_back(std::move(Ext));
+                        }
+                        N.erased = true;
+                        BB.nodes.insert(BB.nodes.begin() + static_cast<ptrdiff_t>(ni + 1),
+                                        std::make_move_iterator(Extracts.begin()),
+                                        std::make_move_iterator(Extracts.end()));
+                        ni += Extracts.size();
+                    } else {
+                        SlotCurVal[OutKey] = ValId;
+                        VertexOutSlotMeta[OutKey] = {N.sym_id, N.byte_offset, N.name, N.sub_pred, Comps, BW, IsF};
+                        N.erased = true;
+                    }
+                } else {
+                    bool IsMultiVertexStage = (pm_ctx && pm_ctx->shader_ctx &&
+                                               (pm_ctx->shader_ctx->stage == ShaderStage::Geometry ||
+                                                pm_ctx->shader_ctx->stage == ShaderStage::TessControl));
+                    if (!IsMultiVertexStage && LastOutputAttrStore.count(OutKey) &&
+                        LastOutputAttrStore[OutKey].first == bbi) {
+                        auto prev = LastOutputAttrStore[OutKey];
+                        LIR.blocks[prev.first].nodes[prev.second].erased = true;
+                    }
+                    LastOutputAttrStore[OutKey] = {bbi, ni};
+                    SlotCurVal[OutKey] = N.args[0];
                 }
-                LastOutputAttrStore[OutKey] = {bbi, ni};
-                SlotCurVal[OutKey] = N.args[0];
             } else if (N.op == cmpbe_op::STORE_VAR && N.args.size() == 2 && !DynamicAllocas.count(N.args[0])) {
                 uint32_t AllocaId = N.args[0];
                 uint32_t ValId = N.args[1];
@@ -408,45 +595,156 @@ int pass_mem2reg(cmpbep_pass_manager_context* pm_ctx) {
         }
     }
 
-    // Cross-block dead-store elimination for vertex entry-block constant-init ST_ATTRs
-    // unconditionally overwritten in every return block (no intervening output reads).
-    if (pm_ctx && pm_ctx->shader_ctx && pm_ctx->shader_ctx->stage == ShaderStage::Vertex && LIR.blocks.size() >= 2) {
+    // Exit-only packed ST_ATTR emission for promoted vertex SC_Output SSA slots.
+    // Every promoted vertex output is emitted once right before each RET, packed by (sym_id, base_vec_off).
+    if (PromoteVertexOutputs && !VertexOutSlotMeta.empty()) {
         std::vector<size_t> ExitBBs;
         for (size_t bbi = 0; bbi < LIR.blocks.size(); ++bbi) {
-            bool HasRet = false;
             for (const auto& N : LIR.blocks[bbi].nodes) {
-                if (!N.erased && N.op == cmpbe_op::RET) { HasRet = true; break; }
+                if (!N.erased && N.op == cmpbe_op::RET) {
+                    ExitBBs.push_back(bbi);
+                    break;
+                }
             }
-            if (HasRet) ExitBBs.push_back(bbi);
         }
-        if (!ExitBBs.empty()) {
-            std::unordered_set<uint64_t> MustWriteAllExits;
-            for (size_t ei = 0; ei < ExitBBs.size(); ++ei) {
-                std::unordered_set<uint64_t> WrittenHere;
-                for (const auto& N : LIR.blocks[ExitBBs[ei]].nodes) {
-                    if (!N.erased && N.op == cmpbe_op::ST_ATTR && N.args.size() == 1) {
-                        WrittenHere.insert(makeSlotKey(0x40000000u | N.sym_id, N.byte_offset));
-                    }
-                }
-                if (ei == 0) MustWriteAllExits = std::move(WrittenHere);
-                else {
-                    for (auto it = MustWriteAllExits.begin(); it != MustWriteAllExits.end();) {
-                        if (!WrittenHere.count(*it)) it = MustWriteAllExits.erase(it);
-                        else ++it;
-                    }
+        if (ExitBBs.empty() && !LIR.blocks.empty()) {
+            ExitBBs.push_back(LIR.blocks.size() - 1);
+        }
+
+        for (size_t exitBbi : ExitBBs) {
+            struct ExitOutGroup {
+                uint32_t sym_id = 0;
+                int32_t base_off = 0;
+                std::string name;
+                std::string sub_pred;
+                uint32_t whole_val_id = 0;
+                uint32_t whole_comps = 0;
+                std::map<int, uint32_t> lanes; // lane -> val_id
+                uint32_t bit_width = 32;
+                bool is_float = true;
+            };
+            // Sort deterministically by (base_off, sym_id)
+            std::map<std::pair<int32_t, uint32_t>, ExitOutGroup> Groups;
+            for (const auto& kv : OutSlotVal[exitBbi]) {
+                uint64_t Key = kv.first;
+                uint32_t ValId = kv.second;
+                if (ValId == 0 || ((Key >> 32) & 0x40000000u) == 0) continue;
+                auto mIt = VertexOutSlotMeta.find(Key);
+                if (mIt == VertexOutSlotMeta.end()) continue;
+                const auto& M = mIt->second;
+                int32_t BaseOff = M.byte_offset & ~15;
+                int Lane = (M.byte_offset & 15) / 4;
+                auto& G = Groups[{BaseOff, M.sym_id}];
+                G.sym_id = M.sym_id;
+                G.base_off = BaseOff;
+                if (G.name.empty()) G.name = M.name;
+                if (G.sub_pred.empty()) G.sub_pred = M.sub_pred;
+                G.bit_width = M.bit_width;
+                G.is_float = M.is_float;
+                const cmpbe_node* VN = LIR.findNode(ValId);
+                uint32_t VComps = VN ? VN->num_components : M.num_components;
+                if (VComps > 1 && (M.byte_offset & 15) == 0) {
+                    G.whole_val_id = ValId;
+                    G.whole_comps = VComps;
+                } else {
+                    G.lanes[Lane] = ValId;
                 }
             }
-            if (!MustWriteAllExits.empty()) {
-                auto& EntryBB = LIR.blocks[0];
-                for (auto& N : EntryBB.nodes) {
-                    if (N.erased || N.op != cmpbe_op::ST_ATTR || N.args.size() != 1) continue;
-                    uint64_t Key = makeSlotKey(0x40000000u | N.sym_id, N.byte_offset);
-                    if (!MustWriteAllExits.count(Key)) continue;
-                    const cmpbe_node* ValN = LIR.findNode(N.args[0]);
-                    if (ValN && (ValN->op == cmpbe_op::CONST_FLOAT || ValN->op == cmpbe_op::CONST_INT)) {
-                        N.erased = true;
+
+            std::vector<cmpbe_node> Emitted;
+            for (const auto& kv : Groups) {
+                const auto& G = kv.second;
+                if (G.whole_val_id != 0 && G.lanes.empty()) {
+                    cmpbe_node St;
+                    St.id = LIR.next_node_id++;
+                    St.op = cmpbe_op::ST_ATTR;
+                    St.name = G.name;
+                    St.sub_pred = G.sub_pred;
+                    St.num_components = 0;
+                    St.bit_width = 0;
+                    St.is_float = false;
+                    St.sym_id = G.sym_id;
+                    St.byte_offset = G.base_off;
+                    St.args = {G.whole_val_id};
+                    Emitted.push_back(std::move(St));
+                } else if (G.lanes.size() >= 2) {
+                    int MaxLane = G.lanes.rbegin()->first;
+                    uint32_t VecComps = std::min(4u, std::max(2u, static_cast<uint32_t>(MaxLane + 1)));
+                    bool AllSameConstF = true;
+                    double FirstConst = 0.0;
+                    std::vector<uint32_t> LaneIds;
+                    for (uint32_t c = 0; c < VecComps; ++c) {
+                        auto lIt = G.lanes.find(static_cast<int>(c));
+                        uint32_t VId = (lIt != G.lanes.end())
+                                           ? lIt->second
+                                           : getOrCreateEntryZero(G.is_float, 1);
+                        LaneIds.push_back(VId);
+                        const cmpbe_node* LN = LIR.findNode(VId);
+                        if (LN && LN->op == cmpbe_op::CONST_FLOAT && !LN->const_floats.empty()) {
+                            if (c == 0) FirstConst = LN->const_floats[0];
+                            else if (std::abs(LN->const_floats[0] - FirstConst) > 1e-7) AllSameConstF = false;
+                        } else {
+                            AllSameConstF = false;
+                        }
+                    }
+                    cmpbe_node VecComb;
+                    VecComb.id = LIR.next_node_id++;
+                    VecComb.op = AllSameConstF ? cmpbe_op::CONST_VEC : cmpbe_op::VECTOR_COMBINE;
+                    VecComb.name = "exit_out_" + std::to_string(VecComb.id);
+                    VecComb.num_components = VecComps;
+                    VecComb.bit_width = G.bit_width;
+                    VecComb.is_float = G.is_float;
+                    if (AllSameConstF) {
+                        VecComb.const_floats.assign(VecComps, FirstConst);
+                        VecComb.const_ints.assign(VecComps, static_cast<int64_t>(floatToBits(static_cast<float>(FirstConst))));
+                    } else {
+                        VecComb.args = LaneIds;
+                    }
+                    uint32_t VecId = VecComb.id;
+                    Emitted.push_back(std::move(VecComb));
+
+                    cmpbe_node St;
+                    St.id = LIR.next_node_id++;
+                    St.op = cmpbe_op::ST_ATTR;
+                    St.name = G.name;
+                    St.sub_pred = G.sub_pred;
+                    St.num_components = 0;
+                    St.bit_width = 0;
+                    St.is_float = false;
+                    St.sym_id = G.sym_id;
+                    St.byte_offset = G.base_off;
+                    St.args = {VecId};
+                    Emitted.push_back(std::move(St));
+                } else if (G.lanes.size() == 1) {
+                    int Lane = G.lanes.begin()->first;
+                    uint32_t VId = G.lanes.begin()->second;
+                    cmpbe_node St;
+                    St.id = LIR.next_node_id++;
+                    St.op = cmpbe_op::ST_ATTR;
+                    St.name = G.name;
+                    St.sub_pred = G.sub_pred;
+                    St.num_components = 0;
+                    St.bit_width = 0;
+                    St.is_float = false;
+                    St.sym_id = G.sym_id;
+                    St.byte_offset = G.base_off + Lane * 4;
+                    St.args = {VId};
+                    Emitted.push_back(std::move(St));
+                }
+            }
+
+            if (!Emitted.empty()) {
+                auto& Nodes = LIR.blocks[exitBbi].nodes;
+                size_t RetPos = Nodes.size();
+                for (size_t k = 0; k < Nodes.size(); ++k) {
+                    if (!Nodes[k].erased && Nodes[k].op == cmpbe_op::RET) {
+                        RetPos = k;
+                        break;
                     }
                 }
+                Nodes.insert(Nodes.begin() + static_cast<ptrdiff_t>(RetPos),
+                             std::make_move_iterator(Emitted.begin()),
+                             std::make_move_iterator(Emitted.end()));
             }
         }
     }
@@ -988,6 +1286,21 @@ int pass_conditional_select(cmpbep_pass_manager_context* pm_ctx) {
     if (LIR.blocks.size() < 3) return 0;
 
     bool ChangedAny = false;
+    std::unordered_map<uint32_t, uint32_t> TrivialRepl;
+    auto isIdenticalValue = [&](uint32_t A, uint32_t B) -> bool {
+        if (A == B) return true;
+        const cmpbe_node* NA = LIR.findNode(A);
+        const cmpbe_node* NB = LIR.findNode(B);
+        if (!NA || !NB || NA->op != NB->op) return false;
+        if (NA->op == cmpbe_op::CONST_FLOAT && !NA->const_floats.empty() && !NB->const_floats.empty()) {
+            return floatToBits(static_cast<float>(NA->const_floats[0])) ==
+                   floatToBits(static_cast<float>(NB->const_floats[0]));
+        }
+        if (NA->op == cmpbe_op::CONST_INT && !NA->const_ints.empty() && !NB->const_ints.empty()) {
+            return NA->const_ints[0] == NB->const_ints[0];
+        }
+        return false;
+    };
     bool Progress = true;
     while (Progress) {
         Progress = false;
@@ -1077,9 +1390,16 @@ int pass_conditional_select(cmpbep_pass_manager_context* pm_ctx) {
                             else if (inc.first == SideLbl) { ValSide = inc.second; FoundSide = true; }
                         }
                         if (FoundHdr && FoundSide) {
+                            uint32_t TrueV = SideIsTrue ? ValSide : ValHdr;
+                            uint32_t FalseV = SideIsTrue ? ValHdr : ValSide;
+                            if (isIdenticalValue(TrueV, FalseV)) {
+                                TrivialRepl[MN.id] = TrueV;
+                                MN.erased = true;
+                                continue;
+                            }
                             MN.op = cmpbe_op::SELECT;
                             MN.is_if_convert_select = true;
-                            MN.args = {CondId, SideIsTrue ? ValSide : ValHdr, SideIsTrue ? ValHdr : ValSide};
+                            MN.args = {CondId, TrueV, FalseV};
                             MN.phi_incomings.clear();
                         }
                     }
@@ -1106,7 +1426,107 @@ int pass_conditional_select(cmpbep_pass_manager_context* pm_ctx) {
                 return true;
             };
 
-            if (tryTriangle(TrueLbl, FalseLbl, true) || tryTriangle(FalseLbl, TrueLbl, false)) {
+            auto tryDiamond = [&](uint32_t TLbl, uint32_t FLbl) -> bool {
+                auto tIt = LblToIdx.find(TLbl);
+                auto fIt = LblToIdx.find(FLbl);
+                if (tIt == LblToIdx.end() || fIt == LblToIdx.end()) return false;
+                size_t ti = tIt->second;
+                size_t fi = fIt->second;
+                if (ti == hi || fi == hi || ti == fi) return false;
+
+                const auto& TPreds = Preds[TLbl];
+                const auto& FPreds = Preds[FLbl];
+                if (TPreds.size() != 1 || TPreds[0] != Hdr.label_id) return false;
+                if (FPreds.size() != 1 || FPreds[0] != Hdr.label_id) return false;
+
+                auto& TrueBB = LIR.blocks[ti];
+                auto& FalseBB = LIR.blocks[fi];
+                if (TrueBB.nodes.empty() || FalseBB.nodes.empty()) return false;
+                const auto& TTerm = TrueBB.nodes.back();
+                const auto& FTerm = FalseBB.nodes.back();
+                if (TTerm.erased || TTerm.op != cmpbe_op::BR || TTerm.target_bb == 0) return false;
+                if (FTerm.erased || FTerm.op != cmpbe_op::BR || FTerm.target_bb != TTerm.target_bb) return false;
+
+                uint32_t MergeLbl = TTerm.target_bb;
+                auto mIt = LblToIdx.find(MergeLbl);
+                if (mIt == LblToIdx.end()) return false;
+                size_t mi = mIt->second;
+                if (mi == hi || mi == ti || mi == fi) return false;
+
+                const auto& MergePreds = Preds[MergeLbl];
+                if (MergePreds.size() != 2) return false;
+                bool hasT = (MergePreds[0] == TLbl || MergePreds[1] == TLbl);
+                bool hasF = (MergePreds[0] == FLbl || MergePreds[1] == FLbl);
+                if (!hasT || !hasF) return false;
+
+                size_t activeT = 0, activeF = 0;
+                for (size_t k = 0; k + 1 < TrueBB.nodes.size(); ++k) {
+                    const auto& N = TrueBB.nodes[k];
+                    if (N.erased) continue;
+                    if (!isSafeToSpeculateForIfConvert(N.op)) return false;
+                    ++activeT;
+                }
+                for (size_t k = 0; k + 1 < FalseBB.nodes.size(); ++k) {
+                    const auto& N = FalseBB.nodes[k];
+                    if (N.erased) continue;
+                    if (!isSafeToSpeculateForIfConvert(N.op)) return false;
+                    ++activeF;
+                }
+                if (activeT > 8 || activeF > 8) return false;
+
+                auto& MergeBB = LIR.blocks[mi];
+                Hdr.nodes.pop_back();
+                for (size_t k = 0; k + 1 < TrueBB.nodes.size(); ++k) {
+                    if (!TrueBB.nodes[k].erased) Hdr.nodes.push_back(std::move(TrueBB.nodes[k]));
+                }
+                for (size_t k = 0; k + 1 < FalseBB.nodes.size(); ++k) {
+                    if (!FalseBB.nodes[k].erased) Hdr.nodes.push_back(std::move(FalseBB.nodes[k]));
+                }
+                for (auto& MN : MergeBB.nodes) {
+                    if (MN.erased) continue;
+                    if (MN.op == cmpbe_op::PHI) {
+                        uint32_t ValT = 0, ValF = 0;
+                        bool FoundT = false, FoundF = false;
+                        for (const auto& inc : MN.phi_incomings) {
+                            if (inc.first == TLbl) { ValT = inc.second; FoundT = true; }
+                            else if (inc.first == FLbl) { ValF = inc.second; FoundF = true; }
+                        }
+                        if (FoundT && FoundF) {
+                            if (isIdenticalValue(ValT, ValF)) {
+                                TrivialRepl[MN.id] = ValT;
+                                MN.erased = true;
+                                continue;
+                            }
+                            MN.op = cmpbe_op::SELECT;
+                            MN.is_if_convert_select = true;
+                            MN.args = {CondId, ValT, ValF};
+                            MN.phi_incomings.clear();
+                        }
+                    }
+                    Hdr.nodes.push_back(std::move(MN));
+                }
+
+                for (auto& B : LIR.blocks) {
+                    for (auto& N : B.nodes) {
+                        if (N.erased || N.op != cmpbe_op::PHI) continue;
+                        for (auto& inc : N.phi_incomings) {
+                            if (inc.first == MergeLbl || inc.first == TLbl || inc.first == FLbl) {
+                                inc.first = Hdr.label_id;
+                            }
+                        }
+                    }
+                }
+
+                std::vector<size_t> toDel = {ti, fi, mi};
+                std::sort(toDel.begin(), toDel.end(), std::greater<size_t>());
+                for (size_t idx : toDel) {
+                    LIR.blocks.erase(LIR.blocks.begin() + static_cast<ptrdiff_t>(idx));
+                }
+                return true;
+            };
+
+            if (tryTriangle(TrueLbl, FalseLbl, true) || tryTriangle(FalseLbl, TrueLbl, false) ||
+                tryDiamond(TrueLbl, FalseLbl)) {
                 ChangedAny = true;
                 Progress = true;
                 break;
@@ -1114,6 +1534,9 @@ int pass_conditional_select(cmpbep_pass_manager_context* pm_ctx) {
         }
     }
 
+    if (!TrivialRepl.empty()) {
+        applyLirReplacements(LIR, TrivialRepl);
+    }
     if (ChangedAny) {
         LIR.recomputeUseCounts();
     }

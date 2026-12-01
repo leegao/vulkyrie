@@ -947,5 +947,50 @@ class CheckpointV25FourStageLoopTests(unittest.TestCase):
         self.assertLessEqual(rec["passes"]["MIR:ValhallDAGToDAGISel"]["ied"], 100.0)
 
 
+
+class CheckpointV26VertexOutputPromotionTests(unittest.TestCase):
+    """Regression suite for Checkpoint v26 Vertex SC_Output SSA promotion, unified exit, and diamond if-conversion."""
+
+    def test_v26_vertex_sc_output_ssa_and_unified_exit(self):
+        import subprocess
+        from pathlib import Path
+        from tools.diff_spirv.runners import discover_compilers
+        from tools.diff_spirv.waterfall import _eval_shader_pass_gaps
+
+        repo_root = Path(__file__).resolve().parents[3]
+        opt_bin = repo_root / "build" / "mali-llvm" / "mali-valhall-opt"
+        paths = discover_compilers(str(repo_root))
+
+        # 1. d9ad37f4: SC_Output promotion + diamond/triangle if-conversion collapses 44 BBs -> <=15 BBs
+        spv_d9ad = repo_root / "shaders" / "sweep-200" / "d9ad37f4c4ea41c025bd155a93b0ed0f73b003bf98e7a1855ac1d54448e4bd8e.spv"
+        r_d9ad = subprocess.run(
+            [str(opt_bin), "--reference-r54p3", "--spirv", str(spv_d9ad), "--stage", "vertex",
+             "--emit", "llvm-ir", "--pass", "lir2llvm"],
+            capture_output=True, text=True, check=True,
+        )
+        self.assertEqual(r_d9ad.stdout.count("ret void"), 1, "d9ad37f4 must unify multiple returns to 1 ret void")
+        rec_d9ad = _eval_shader_pass_gaps(paths, str(spv_d9ad), timeout_sec=60)
+        self.assertLessEqual(rec_d9ad["passes"]["LIR2LLVM:lir2llvm"]["ied"], 395.0)
+        self.assertLessEqual(rec_d9ad["passes"]["ISA:FinalISA"]["ied"], 165.0)
+
+        # 2. d98ec91c: 6 OpReturns unified into 1 exit -> ret delta == 0, single st.pos, ST_CVT delta <= 5
+        spv_d98e = repo_root / "shaders" / "sweep-200" / "d98ec91cbe451460f74433dca255c1af2616a6766d3e820f524d7f7563477737.spv"
+        r_d98e = subprocess.run(
+            [str(opt_bin), "--reference-r54p3", "--spirv", str(spv_d98e), "--stage", "vertex",
+             "--emit", "llvm-ir", "--pass", "lir2llvm"],
+            capture_output=True, text=True, check=True,
+        )
+        self.assertEqual(r_d98e.stdout.count("ret void"), 1, "d98ec91c must have 1 unified ret void")
+        self.assertEqual(r_d98e.stdout.count("llvm.bifrost.2827.v4f32"), 1, "d98ec91c must emit exactly 1 st.pos")
+        rec_d98e = _eval_shader_pass_gaps(paths, str(spv_d98e), timeout_sec=60)
+        self.assertEqual(rec_d98e["op_deltas"]["LIR2LLVM:lir2llvm"].get("ret", 0), 0)
+        self.assertLessEqual(rec_d98e["op_deltas"]["ISA:FinalISA"].get("ST_CVT", 0), 5)
+
+        # 3. d272acbc: exit-only packed output emission keeps FinalISA IED <= 24.0
+        spv_d272 = repo_root / "shaders" / "sweep-200" / "d272acbc0b34f78373cd5a0246d99700cd239af1b16b3f4bd29db64b134631da.spv"
+        rec_d272 = _eval_shader_pass_gaps(paths, str(spv_d272), timeout_sec=60)
+        self.assertLessEqual(rec_d272["passes"]["ISA:FinalISA"]["ied"], 24.0)
+
+
 if __name__ == "__main__":
     unittest.main()

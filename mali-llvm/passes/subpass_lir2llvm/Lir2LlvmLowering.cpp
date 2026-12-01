@@ -206,7 +206,7 @@ static void populateLLVMModuleFromLIR(const cmpbe_shader_context* ctx, mali::Mod
         std::unordered_map<uint32_t, Instruction*> RtBlendInBB;
         std::unordered_map<uint32_t, std::array<Value*, 4>> RtBlendLanesInBB;
         std::unordered_map<uint32_t, std::array<Value*, 4>> RtBlendWidePartsInBB;
-        std::unordered_map<uint32_t, Instruction*> OutAttrInBB;
+        std::unordered_map<uint64_t, Instruction*> OutAttrInBB;
         std::unordered_set<uint32_t> NoPerspVecDeferNodes;
         std::unordered_map<uint32_t, uint32_t> LirNodeUseCount;
         for (const auto& ScanBB : ctx->lir.blocks) {
@@ -2118,7 +2118,7 @@ static void populateLLVMModuleFromLIR(const cmpbe_shader_context* ctx, mali::Mod
             }
             case cmpbe_op::ST_ATTR: {
                 if (N.byte_offset > 0 && ctx->stage == ShaderStage::Vertex) {
-                    uint32_t OutSlot = N.byte_offset / 16u;
+                    uint64_t OutSlot = (static_cast<uint64_t>(N.sym_id) << 32) | static_cast<uint32_t>(N.byte_offset / 16u);
                     auto OutIt = OutAttrInBB.find(OutSlot);
                     if (OutIt != OutAttrInBB.end()) {
                         if (!N.args.empty()) {
@@ -2154,7 +2154,8 @@ static void populateLLVMModuleFromLIR(const cmpbe_shader_context* ctx, mali::Mod
                 }
                 Instruction* EmittedSt = BB->appendInst(std::move(I));
                 if (N.byte_offset > 0 && ctx->stage == ShaderStage::Vertex) {
-                    OutAttrInBB[N.byte_offset / 16u] = EmittedSt;
+                    uint64_t OutSlot = (static_cast<uint64_t>(N.sym_id) << 32) | static_cast<uint32_t>(N.byte_offset / 16u);
+                    OutAttrInBB[OutSlot] = EmittedSt;
                 }
                 break;
             }
