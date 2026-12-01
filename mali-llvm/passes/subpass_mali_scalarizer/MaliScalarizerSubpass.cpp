@@ -507,7 +507,12 @@ bool shouldScalarizeVectorOp(const Instruction* I) {
             I->IntrinsicName.find("llvm.mali.tex") != std::string::npos ||
             I->IntrinsicName.find("llvm.mali.ld.var") != std::string::npos ||
             I->IntrinsicName.find("llvm.bifrost.ld.uattr.tex") != std::string::npos ||
-            I->IntrinsicName.find("llvm.bifrost.lea.attr.tex") != std::string::npos ||
+            I->IntrinsicName.find("llvm.bifrost.lea.attr") != std::string::npos ||
+            I->IntrinsicName.find("llvm.bifrost.st.cvt") != std::string::npos ||
+            I->IntrinsicName.find("llvm.bifrost.ld.attr") != std::string::npos ||
+            I->IntrinsicName.find("llvm.bifrost.get.vertex.index") != std::string::npos ||
+            I->IntrinsicName.find("llvm.bifrost.get.instance.index") != std::string::npos ||
+            I->IntrinsicName.find("llvm.bifrost.get.internal.vertex.id") != std::string::npos ||
             I->IntrinsicName.find("llvm.bifrost.st.ucvt") != std::string::npos ||
             I->IntrinsicName.find("llvm.mali.ld.attr") != std::string::npos ||
             I->IntrinsicName.find("llvm.bifrost.2651") != std::string::npos ||

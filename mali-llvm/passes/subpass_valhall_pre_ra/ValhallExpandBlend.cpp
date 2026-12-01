@@ -93,6 +93,16 @@ bool ValhallExpandBlend::runOnMachineFunction(MachineFunction& MF) {
     }
     Changed |= mali::subpass_valhall_mir::mergeTrailingBlendExits(MF);
     Changed |= mali::subpass_valhall_mir::expandBlendTrampoline(MF);
+    if (!MF.UseR54MirMode) {
+        for (auto& MBB : MF.Blocks) {
+            for (auto& MI : MBB->Instrs) {
+                if (MI && MI->MirOpcode == "PSEUDO_BLEND_v4f32") {
+                    MI->MirOpcode = "BLEND_FRAG_TERM_v4f32";
+                    Changed = true;
+                }
+            }
+        }
+    }
     Changed |= mali::subpass_valhall_mir::runR54ExpandBlend(MF);
     return Changed;
 }

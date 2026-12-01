@@ -49,7 +49,13 @@ bool ValhallInstructionPatcher::runOnMachineFunction(MachineFunction& MF) {
     if (!MF.ReferenceR55p0 && !MF.UseR54MirMode) {
         for (auto& MBB : MF.Blocks) {
             for (auto& MI : MBB->Instrs) {
-                if (MI && (MI->MirOpcode == "COPY" || MI->MirOpcode == "PHI")) {
+                if (MI && !MI->MirOpcode.empty() &&
+                    (MI->MirOpcode == "COPY" || MI->MirOpcode == "PHI" ||
+                     MI->MirOpcode == "MOV_IMM_i32" || MI->MirOpcode == "REG_SEQUENCE" ||
+                     MI->MirOpcode == "FNEG_f32" || MI->MirOpcode == "FABS_f32" ||
+                     MI->MirOpcode == "AND_i32" || MI->MirOpcode == "FCMP_f32" ||
+                     MI->MirOpcode == "BRANCH" || MI->MirOpcode == "JUMP_LOCAL" ||
+                     MI->MirOpcode == "PSEUDO_BLEND_v4f32" || MI->MirOpcode == "BLEND_FRAG_TERM_v4f32")) {
                     MI->MirOpcode.clear();
                 }
             }
@@ -773,6 +779,7 @@ bool ValhallExpandViewportTransform::runOnMachineFunction(MachineFunction& MF) {
     }
     for (size_t bIdx = 0; bIdx < MF.Blocks.size(); ++bIdx) {
         auto& MBB = MF.Blocks[bIdx];
+        bool AlreadyHasLea = false;
         if (bIdx == 0 && !MBB->Instrs.empty()) {
             // Fix 38: Prepend vertex instance/base-vertex address setup ONLY to entry block (bIdx == 0), not every MBB!
             auto Pka = std::make_unique<MachineInstr>(0x66A, "LD_PKA.i32.unsigned");
@@ -781,21 +788,31 @@ bool ValhallExpandViewportTransform::runOnMachineFunction(MachineFunction& MF) {
             Pka->addOperand(MachineOperand::CreateFAU(4, 0));
             MBB->Instrs.insert(MBB->Instrs.begin(), std::move(Pka));
 
-            auto Lea0 = std::make_unique<MachineInstr>(0x670, "LEA_ATTR_IMM");
-            Lea0->IsMessagePassing = true;
-            Lea0->addOperand(MachineOperand::CreateReg(56, true));
-            Lea0->addOperand(MachineOperand::CreateReg(59));
-            Lea0->addOperand(MachineOperand::CreateImm(0));
-            MBB->Instrs.insert(MBB->Instrs.begin() + 1, std::move(Lea0));
+
+            for (const auto& BChk : MF.Blocks) {
+                for (const auto& IChk : BChk->Instrs) {
+                    if (IChk && IChk->Mnemonic.find("LEA_ATTR_IMM") == 0) { AlreadyHasLea = true; break; }
+                }
+                if (AlreadyHasLea) break;
+            }
+            if (!AlreadyHasLea) {
+                auto Lea0 = std::make_unique<MachineInstr>(0x670, "LEA_ATTR_IMM");
+                Lea0->IsMessagePassing = true;
+                Lea0->addOperand(MachineOperand::CreateReg(56, true));
+                Lea0->addOperand(MachineOperand::CreateReg(59));
+                Lea0->addOperand(MachineOperand::CreateImm(0));
+                MBB->Instrs.insert(MBB->Instrs.begin() + 1, std::move(Lea0));
+            }
 
             auto AddId = std::make_unique<MachineInstr>(0x200, "IADD.u32");
             AddId->addOperand(MachineOperand::CreateReg(3, true));
             AddId->addOperand(MachineOperand::CreateReg(61));
             AddId->addOperand(MachineOperand::CreateReg(3));
-            MBB->Instrs.insert(MBB->Instrs.begin() + 2, std::move(AddId));
+            MBB->Instrs.insert(MBB->Instrs.begin() + (AlreadyHasLea ? 1 : 2), std::move(AddId));
         }
 
-        size_t AdjLastPosInstr = (bIdx == 0 && !MBB->Instrs.empty()) ? (LastPosInstr + 3) : LastPosInstr;
+        size_t PrologueInserted = (bIdx == 0 && !MBB->Instrs.empty()) ? (AlreadyHasLea ? 2 : 3) : 0;
+        size_t AdjLastPosInstr = LastPosInstr + PrologueInserted;
         for (size_t i = 0; i < MBB->Instrs.size(); ++i) {
             if (MBB->Instrs[i]->Mnemonic == "ST_CVT.v4.f32" && !MBB->Instrs[i]->Operands.empty()) {
                 if (bIdx != LastPosBlock || i != AdjLastPosInstr) {

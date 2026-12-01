@@ -426,6 +426,61 @@ static void populateLLVMModuleFromLIR(const cmpbe_shader_context* ctx, mali::Mod
             }
             case cmpbe_op::LD_ATTR: {
                 uint64_t AttrKey = (static_cast<uint64_t>(N.sym_id) << 32) | (N.byte_offset / 16u);
+                if (!ctx->reference_r55p0 && ctx->stage == ShaderStage::Vertex &&
+                    N.byte_offset >= 0 && ResTy->getScalarType()->isFloatingPointTy()) {
+                    Value* VecVal = nullptr;
+                    auto AttrIt = InAttrInBB.find(AttrKey);
+                    if (AttrIt != InAttrInBB.end()) {
+                        VecVal = AttrIt->second;
+                    } else {
+                        if (!SymHandleVal.count(N.sym_id)) {
+                            auto SH = std::make_unique<Instruction>("call", "sym_inp_" + std::to_string(N.sym_id), I32);
+                            SH->IntrinsicName = mali::intrinsics::getAttributeIndex(false);
+                            SH->addOperand(F->getOrCreateConstInt(static_cast<int64_t>(SymHandleVal.size()), I32));
+                            SymHandleVal[N.sym_id] = BB->appendInst(std::move(SH));
+                        }
+                        auto VIdx = std::make_unique<Instruction>("call", N.name + ".vidx", I32);
+                        VIdx->IntrinsicName = "llvm.bifrost.get.vertex.index.i32";
+                        Value* VIdxV = BB->appendInst(std::move(VIdx));
+
+                        auto IIdx = std::make_unique<Instruction>("call", N.name + ".iidx", I32);
+                        IIdx->IntrinsicName = "llvm.bifrost.get.instance.index.i32";
+                        Value* IIdxV = BB->appendInst(std::move(IIdx));
+
+                        auto VOff = std::make_unique<Instruction>("call", N.name + ".voff", I32);
+                        VOff->IntrinsicName = "llvm.bifrost.ld.uniform.i32";
+                        VOff->addOperand(F->getOrCreateConstInt(2, I32));
+                        VOff->addOperand(F->getOrCreateConstInt(80, I32));
+                        VOff->ByteOffset = 80;
+                        VOff->setMetadataTag("mali.lea.unpack", "1");
+                        Value* VOffV = BB->appendInst(std::move(VOff));
+
+                        auto VAddr = std::make_unique<Instruction>("add", N.name + ".vaddr", I32);
+                        VAddr->addOperand(VIdxV);
+                        VAddr->addOperand(VOffV);
+                        VAddr->setMetadataTag("mali.lea.unpack", "1");
+                        Value* VAddrV = BB->appendInst(std::move(VAddr));
+
+                        auto LdV = std::make_unique<Instruction>("call", N.name + ".v4", V4F32);
+                        LdV->IntrinsicName = "llvm.bifrost.ld.attr.v4f32";
+                        LdV->ByteOffset = N.byte_offset & ~15;
+                        LdV->addOperand(SymHandleVal[N.sym_id]);
+                        LdV->addOperand(VAddrV);
+                        LdV->addOperand(IIdxV);
+                        VecVal = BB->appendInst(std::move(LdV));
+                        InAttrInBB[AttrKey] = VecVal;
+                    }
+                    if (!ResTy->isVectorTy()) {
+                        int Lane = (N.byte_offset & 15) / 4;
+                        auto Ext = std::make_unique<Instruction>("extractelement", N.name, F32);
+                        Ext->addOperand(VecVal);
+                        Ext->addOperand(F->getOrCreateConstInt(Lane, I32));
+                        NodeToVal[N.id] = BB->appendInst(std::move(Ext));
+                    } else {
+                        NodeToVal[N.id] = VecVal;
+                    }
+                    break;
+                }
                 if (ResTy->getScalarType()->isFloatingPointTy()) {
                     auto AttrIt = InAttrInBB.find(AttrKey);
                     if (AttrIt != InAttrInBB.end()) {
@@ -1333,7 +1388,7 @@ static void populateLLVMModuleFromLIR(const cmpbe_shader_context* ctx, mali::Mod
                     NodeToVal[N.id] = BB->appendInst(std::move(I));
                     break;
                 }
-                const char* Intr = (IsR54Compute && ResTy && ResTy->isFloatTy()) ? "llvm.fabs.f32" : "llvm.mali.fabs.f32";
+                const char* Intr = (!ctx->reference_r55p0 && ResTy && ResTy->isFloatTy()) ? "llvm.fabs.f32" : "llvm.mali.fabs.f32";
                 if (N.op == cmpbe_op::FNEG)   Intr = "llvm.mali.fneg.f32";
                 else if (N.op == cmpbe_op::FFLOOR) Intr = (N.sub_pred == "trunc") ? "llvm.trunc.f32" : ((N.sub_pred == "round") ? "llvm.round.f32" : "llvm.floor.f32");
                 else if (N.op == cmpbe_op::FCEIL)  Intr = "llvm.ceil.f32";
@@ -1507,7 +1562,7 @@ static void populateLLVMModuleFromLIR(const cmpbe_shader_context* ctx, mali::Mod
                         NodeToVal[N.id] = BB->appendInst(std::move(AbsI));
                         break;
                     }
-                    Intr = "llvm.mali.iabs.i32";
+                    Intr = (!ctx->reference_r55p0) ? "llvm.abs.i32" : "llvm.mali.iabs.i32";
                 }
                 else if (N.op == cmpbe_op::FREXP) {
                     if (IsR54Compute && !N.args.empty()) {
@@ -2117,6 +2172,100 @@ static void populateLLVMModuleFromLIR(const cmpbe_shader_context* ctx, mali::Mod
                 break;
             }
             case cmpbe_op::ST_ATTR: {
+                if (!ctx->reference_r55p0 && ctx->stage == ShaderStage::Vertex && N.sub_pred != "dyn_out") {
+                    Type* V3I32 = Type::getVectorTy(I32, 3);
+                    Type* V2I32 = Type::getVectorTy(I32, 2);
+                    Type* P9V4F32 = Type::getPointerTy(V4F32, /*AddrSpace=*/9);
+
+                    auto AIdx = std::make_unique<Instruction>("call", "out_aidx_" + std::to_string(N.id), I32);
+                    AIdx->IntrinsicName = mali::intrinsics::getAttributeIndex(false);
+                    AIdx->addOperand(F->getOrCreateConstInt(static_cast<int64_t>(N.byte_offset / 16u), I32));
+                    Value* AIdxV = BB->appendInst(std::move(AIdx));
+
+                    auto VId = std::make_unique<Instruction>("call", "out_vid_" + std::to_string(N.id), I32);
+                    VId->IntrinsicName = "llvm.bifrost.get.internal.vertex.id.i32";
+                    Value* VIdV = BB->appendInst(std::move(VId));
+
+                    auto Lea = std::make_unique<Instruction>("call", "out_lea_" + std::to_string(N.id), V3I32);
+                    Lea->IntrinsicName = "llvm.bifrost.lea.attr.v3i32";
+                    Lea->ByteOffset = N.byte_offset;
+                    Lea->addOperand(VIdV);
+                    Lea->addOperand(AIdxV);
+                    Lea->addOperand(F->getOrCreateConstInt(0, I32));
+                    Lea->addOperand(F->getOrCreateConstInt(0, I32));
+                    Value* LeaV = BB->appendInst(std::move(Lea));
+
+                    auto E0 = std::make_unique<Instruction>("extractelement", "out_lo_" + std::to_string(N.id), I32);
+                    E0->addOperand(LeaV);
+                    E0->addOperand(F->getOrCreateConstInt(0, I32));
+                    E0->setMetadataTag("mali.lea.unpack", "1");
+                    Value* E0V = BB->appendInst(std::move(E0));
+
+                    auto E1 = std::make_unique<Instruction>("extractelement", "out_hi_" + std::to_string(N.id), I32);
+                    E1->addOperand(LeaV);
+                    E1->addOperand(F->getOrCreateConstInt(1, I32));
+                    E1->setMetadataTag("mali.lea.unpack", "1");
+                    Value* E1V = BB->appendInst(std::move(E1));
+
+                    auto P0 = std::make_unique<Instruction>("insertelement", "out_p0_" + std::to_string(N.id), V2I32);
+                    P0->addOperand(F->getOrCreateUndef(V2I32));
+                    P0->addOperand(E0V);
+                    P0->addOperand(F->getOrCreateConstInt(0, I32));
+                    P0->setMetadataTag("mali.lea.unpack", "1");
+                    Value* P0V = BB->appendInst(std::move(P0));
+
+                    auto P1 = std::make_unique<Instruction>("insertelement", "out_p1_" + std::to_string(N.id), V2I32);
+                    P1->addOperand(P0V);
+                    P1->addOperand(E1V);
+                    P1->addOperand(F->getOrCreateConstInt(1, I32));
+                    P1->setMetadataTag("mali.lea.unpack", "1");
+                    Value* P1V = BB->appendInst(std::move(P1));
+
+                    auto Bc = std::make_unique<Instruction>("bitcast", "out_i64_" + std::to_string(N.id), I64);
+                    Bc->addOperand(P1V);
+                    Bc->setMetadataTag("mali.lea.unpack", "1");
+                    Value* BcV = BB->appendInst(std::move(Bc));
+
+                    auto Ptr = std::make_unique<Instruction>("inttoptr", "out_ptr_" + std::to_string(N.id), P9V4F32);
+                    Ptr->addOperand(BcV);
+                    Ptr->setMetadataTag("mali.lea.unpack", "1");
+                    Value* PtrV = BB->appendInst(std::move(Ptr));
+
+                    auto E2 = std::make_unique<Instruction>("extractelement", "out_desc_" + std::to_string(N.id), I32);
+                    E2->addOperand(LeaV);
+                    E2->addOperand(F->getOrCreateConstInt(2, I32));
+                    E2->setMetadataTag("mali.lea.unpack", "1");
+                    Value* E2V = BB->appendInst(std::move(E2));
+
+                    auto St = std::make_unique<Instruction>("call", "", VoidT);
+                    St->IntrinsicName = "llvm.bifrost.st.cvt.v4f32.p9v4f32";
+                    St->ByteOffset = N.byte_offset;
+                    if (!N.args.empty()) {
+                        St->addOperand(getValOrDefault(N.args[0]));
+                        if (N.byte_offset == 0) {
+                            const cmpbe_node* PosVec = ctx->lir.findNode(N.args[0]);
+                            std::string ZwMode = "dynamic";
+                            if (PosVec && PosVec->args.size() >= 4) {
+                                const cmpbe_node* ZN = ctx->lir.findNode(PosVec->args[2]);
+                                const cmpbe_node* WN = ctx->lir.findNode(PosVec->args[3]);
+                                bool ZZero = (ZN && ZN->op == cmpbe_op::CONST_FLOAT && !ZN->const_floats.empty() &&
+                                              std::abs(ZN->const_floats[0]) < 1e-9);
+                                bool ZOne = (ZN && ZN->op == cmpbe_op::CONST_FLOAT && !ZN->const_floats.empty() &&
+                                             std::abs(ZN->const_floats[0] - 1.0) < 1e-9);
+                                bool WOne = (WN && WN->op == cmpbe_op::CONST_FLOAT && !WN->const_floats.empty() &&
+                                             std::abs(WN->const_floats[0] - 1.0) < 1e-9);
+                                if (ZZero && WOne) ZwMode = "z0_w1";
+                                else if (ZOne && WOne) ZwMode = "w1_z1";
+                                else if (WOne) ZwMode = "w1";
+                            }
+                            St->setMetadataTag("mali.pos.zw", ZwMode);
+                        }
+                    }
+                    St->addOperand(PtrV);
+                    St->addOperand(E2V);
+                    BB->appendInst(std::move(St));
+                    break;
+                }
                 if (N.byte_offset > 0 && ctx->stage == ShaderStage::Vertex) {
                     uint64_t OutSlot = (static_cast<uint64_t>(N.sym_id) << 32) | static_cast<uint32_t>(N.byte_offset / 16u);
                     auto OutIt = OutAttrInBB.find(OutSlot);

@@ -13,6 +13,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <cstdio>
 #include <iomanip>
 #include <sstream>
@@ -69,8 +70,16 @@ bool ValhallMachineOptimizeNode::runOnMachineFunction(MachineFunction& MF) {
 
     // Function-wide SSA copy & inline-immediate map for single-def virtual registers
     std::unordered_map<uint32_t, MachineOperand> GlobalCopyMap;
+    std::unordered_set<uint32_t> UncondIselImmRegs;
     for (auto& MBB : MF.Blocks) {
         for (auto& MI : MBB->Instrs) {
+            if (!MF.UseR54MirMode && MI->Comment == "gen_reg_seq" && MI->Operands.size() >= 2 &&
+                MI->Operands[0].Kind == MachineOperand::MO_Register &&
+                MI->Operands[1].Kind == MachineOperand::MO_Register &&
+                MI->Operands[0].RegNum >= 100 && DefCount[MI->Operands[0].RegNum] == 1) {
+                GlobalCopyMap[MI->Operands[0].RegNum] = MI->Operands[1];
+                continue;
+            }
             if (MI->Mnemonic == "MOV.i32" && MI->Operands.size() == 2 &&
                 MI->Operands[0].Kind == MachineOperand::MO_Register &&
                 MI->Operands[0].RegNum >= 100 && DefCount[MI->Operands[0].RegNum] == 1) {
@@ -78,8 +87,9 @@ bool ValhallMachineOptimizeNode::runOnMachineFunction(MachineFunction& MF) {
                 if (Rhs.Kind == MachineOperand::MO_Register && Rhs.RegNum >= 100 &&
                     DefCount[Rhs.RegNum] <= 1 && Rhs.RegNum != MI->Operands[0].RegNum) {
                     GlobalCopyMap[MI->Operands[0].RegNum] = Rhs;
-                } else if (isPropagatableInlineImm(Rhs)) {
+                } else if ((!MF.UseR54MirMode && MI->MirOpcode == "MOV_IMM_i32") || isPropagatableInlineImm(Rhs)) {
                     GlobalCopyMap[MI->Operands[0].RegNum] = Rhs;
+                    if (MI->Comment == "isel_imm") UncondIselImmRegs.insert(MI->Operands[0].RegNum);
                 }
             }
         }
@@ -114,7 +124,7 @@ bool ValhallMachineOptimizeNode::runOnMachineFunction(MachineFunction& MF) {
                             Best = GIt->second;
                             Found = true;
                             GIt = GlobalCopyMap.find(Best.RegNum);
-                        } else if (acceptsInlineImmOperand(MI->Mnemonic)) {
+                        } else if (UncondIselImmRegs.count(GIt->first) || acceptsInlineImmOperand(MI->Mnemonic)) {
                             Best = GIt->second;
                             Found = true;
                             break;
@@ -136,6 +146,31 @@ bool ValhallMachineOptimizeNode::runOnMachineFunction(MachineFunction& MF) {
     }
     Changed |= mali::subpass_valhall_mir::foldAndEraseSubregCopiesR54(MF);
     Changed |= mali::subpass_valhall_mir::eraseDeadSubregCopies(MF);
+    // Erase dead materialized MOV_IMM_i32 and REG_SEQUENCE pseudos after propagation
+    if (!MF.UseR54MirMode) {
+        std::unordered_set<uint32_t> UsedRegs;
+        for (const auto& MBB : MF.Blocks) {
+            for (const auto& MI : MBB->Instrs) {
+                for (size_t k = 1; k < MI->Operands.size(); ++k) {
+                    if (MI->Operands[k].Kind == MachineOperand::MO_Register) {
+                        UsedRegs.insert(MI->Operands[k].RegNum);
+                    }
+                }
+            }
+        }
+        for (auto& MBB : MF.Blocks) {
+            auto& Ins = MBB->Instrs;
+            size_t before = Ins.size();
+            Ins.erase(std::remove_if(Ins.begin(), Ins.end(), [&](const std::unique_ptr<MachineInstr>& MI) {
+                if (!MI || MI->Operands.empty() || MI->Operands[0].Kind != MachineOperand::MO_Register) return false;
+                if (MI->MirOpcode == "MOV_IMM_i32" || MI->MirOpcode == "REG_SEQUENCE") {
+                    return MI->Comment == "gen_reg_seq" || !UsedRegs.count(MI->Operands[0].RegNum);
+                }
+                return false;
+            }), Ins.end());
+            if (Ins.size() != before) Changed = true;
+        }
+    }
     return Changed;
 }
 
@@ -189,7 +224,49 @@ bool ValhallAllocateFAU::runOnMachineFunction(MachineFunction& MF) {
 }
 
 bool ValhallConstCSE::runOnMachineFunction(MachineFunction& MF) {
-    return mali::subpass_valhall_mir::runR54ConstCSE(MF);
+    if (mali::subpass_valhall_mir::runR54ConstCSE(MF)) return true;
+    if (MF.UseR54MirMode) return false;
+    bool Changed = false;
+    for (auto& MBB : MF.Blocks) {
+        std::unordered_map<uint64_t, uint32_t> ConstKeyToReg;
+        std::unordered_map<uint32_t, uint32_t> ReplReg;
+        std::vector<std::unique_ptr<MachineInstr>> Kept;
+        Kept.reserve(MBB->Instrs.size());
+        for (auto& MI : MBB->Instrs) {
+            for (size_t k = 1; k < MI->Operands.size(); ++k) {
+                if (MI->Operands[k].Kind == MachineOperand::MO_Register) {
+                    auto rIt = ReplReg.find(MI->Operands[k].RegNum);
+                    if (rIt != ReplReg.end()) {
+                        MI->Operands[k].RegNum = rIt->second;
+                        Changed = true;
+                    }
+                }
+            }
+            if (MI->MirOpcode == "MOV_IMM_i32" && MI->Operands.size() == 2 &&
+                MI->Operands[0].Kind == MachineOperand::MO_Register && MI->Operands[0].RegNum >= 100 &&
+                (MI->Operands[1].Kind == MachineOperand::MO_Immediate || MI->Operands[1].Kind == MachineOperand::MO_FPImmediate)) {
+                uint64_t Key = 0;
+                if (MI->Operands[1].Kind == MachineOperand::MO_Immediate) {
+                    Key = (1ULL << 62) | static_cast<uint32_t>(MI->Operands[1].ImmVal);
+                } else {
+                    float fv = static_cast<float>(MI->Operands[1].FPImmVal);
+                    uint32_t bits = 0;
+                    std::memcpy(&bits, &fv, sizeof(bits));
+                    Key = (2ULL << 62) | bits;
+                }
+                auto cIt = ConstKeyToReg.find(Key);
+                if (cIt != ConstKeyToReg.end()) {
+                    ReplReg[MI->Operands[0].RegNum] = cIt->second;
+                    Changed = true;
+                    continue;
+                }
+                ConstKeyToReg[Key] = MI->Operands[0].RegNum;
+            }
+            Kept.push_back(std::move(MI));
+        }
+        MBB->Instrs = std::move(Kept);
+    }
+    return Changed;
 }
 
 static int preRaSchedTier(const MachineInstr* MI) {

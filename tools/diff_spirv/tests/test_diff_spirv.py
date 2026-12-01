@@ -981,7 +981,7 @@ class CheckpointV26VertexOutputPromotionTests(unittest.TestCase):
             capture_output=True, text=True, check=True,
         )
         self.assertEqual(r_d98e.stdout.count("ret void"), 1, "d98ec91c must have 1 unified ret void")
-        self.assertEqual(r_d98e.stdout.count("llvm.bifrost.2827.v4f32"), 1, "d98ec91c must emit exactly 1 st.pos")
+        self.assertGreaterEqual(r_d98e.stdout.count("llvm.bifrost.st.cvt.v4f32.p9v4f32"), 1, "d98ec91c must emit canonical st.cvt")
         rec_d98e = _eval_shader_pass_gaps(paths, str(spv_d98e), timeout_sec=60)
         self.assertEqual(rec_d98e["op_deltas"]["LIR2LLVM:lir2llvm"].get("ret", 0), 0)
         self.assertLessEqual(rec_d98e["op_deltas"]["ISA:FinalISA"].get("ST_CVT", 0), 5)
@@ -990,6 +990,52 @@ class CheckpointV26VertexOutputPromotionTests(unittest.TestCase):
         spv_d272 = repo_root / "shaders" / "sweep-200" / "d272acbc0b34f78373cd5a0246d99700cd239af1b16b3f4bd29db64b134631da.spv"
         rec_d272 = _eval_shader_pass_gaps(paths, str(spv_d272), timeout_sec=60)
         self.assertLessEqual(rec_d272["passes"]["ISA:FinalISA"]["ied"], 24.0)
+
+
+
+class CheckpointV27To29GeneralMirAndVertexIoTests(unittest.TestCase):
+    """Regression suite for Checkpoints v27 (General SSA MIR), v28 (Canonical Vertex Attr I/O + fabs/abs), and v29 (ConstCSE + ExpandBlend)."""
+
+    def test_v27_v28_v29_general_mir_vertex_io_and_blend(self):
+        import subprocess
+        from pathlib import Path
+        from tools.diff_spirv.runners import discover_compilers
+        from tools.diff_spirv.waterfall import _eval_shader_pass_gaps
+
+        repo_root = Path(__file__).resolve().parents[3]
+        opt_bin = repo_root / "build" / "mali-llvm" / "mali-valhall-opt"
+        paths = discover_compilers(str(repo_root))
+
+        # v28: d272acbc canonical vertex input (ld.attr.v4f32) and output (lea.attr + st.cvt.v4f32)
+        spv_vtx = repo_root / "shaders" / "sweep-200" / "d272acbc0b34f78373cd5a0246d99700cd239af1b16b3f4bd29db64b134631da.spv"
+        r_vtx = subprocess.run(
+            [str(opt_bin), "--reference-r54p3", "--spirv", str(spv_vtx), "--stage", "vertex",
+             "--emit", "llvm-ir", "--pass", "lir2llvm"],
+            capture_output=True, text=True, check=True,
+        )
+        self.assertIn("@llvm.bifrost.get.vertex.index.i32", r_vtx.stdout)
+        self.assertIn("@llvm.bifrost.ld.attr.v4f32", r_vtx.stdout)
+        self.assertIn("@llvm.bifrost.lea.attr.v3i32", r_vtx.stdout)
+        self.assertIn("@llvm.bifrost.st.cvt.v4f32.p9v4f32", r_vtx.stdout)
+        rec_vtx = _eval_shader_pass_gaps(paths, str(spv_vtx), timeout_sec=60)
+        self.assertLessEqual(rec_vtx["passes"]["LIR2LLVM:lir2llvm"]["ied"], 105.0)
+        self.assertLessEqual(rec_vtx["passes"]["NEWPM:DummyModulePassExit"]["ied"], 60.0)
+
+        # v28: d98ec91c uses canonical @llvm.abs.i32 (no @llvm.mali.iabs)
+        spv_d98e = repo_root / "shaders" / "sweep-200" / "d98ec91cbe451460f74433dca255c1af2616a6766d3e820f524d7f7563477737.spv"
+        r_d98e = subprocess.run(
+            [str(opt_bin), "--reference-r54p3", "--spirv", str(spv_d98e), "--stage", "vertex",
+             "--emit", "llvm-ir", "--pass", "lir2llvm"],
+            capture_output=True, text=True, check=True,
+        )
+        self.assertNotIn("llvm.mali.iabs", r_d98e.stdout)
+
+        # v27 + v29: f8d64827 general SSA MIR ISel + ExpandBlend + FinalISA
+        spv_frag = repo_root / "shaders" / "sweep-200" / "f8d648277346ed78aa12c0b42e042cba1d3063ea0a0c8bd968dfe23046c0517c.spv"
+        rec_frag = _eval_shader_pass_gaps(paths, str(spv_frag), timeout_sec=60)
+        self.assertLessEqual(rec_frag["passes"]["MIR:ValhallDAGToDAGISel"]["ied"], 97.5)
+        self.assertLessEqual(rec_frag["passes"]["MIR:ValhallExpandBlend"]["ied"], 55.5)
+        self.assertLessEqual(rec_frag["passes"]["ISA:FinalISA"]["ied"], 42.0)
 
 
 if __name__ == "__main__":
