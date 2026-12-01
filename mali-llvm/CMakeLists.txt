@@ -52,6 +52,7 @@ set(MALI_CORE_SOURCES
     passes/subpass_cmpbe_lir/CmpbeLirOptPasses.cpp
     passes/subpass_cmpbe_lir/CmpbeLtoPasses.cpp
     passes/subpass_lir2llvm/Lir2LlvmTextureLowering.cpp
+    passes/subpass_lir2llvm/Lir2LlvmPostLower.cpp
     passes/subpass_lir2llvm/Lir2LlvmLowering.cpp
     passes/subpass_mali_scalarizer/MaliScalarizerSubpass.cpp
     passes/subpass_mali_newpm/StandardNewPMPasses.cpp
@@ -70,6 +71,7 @@ set(MALI_CORE_SOURCES
     passes/subpass_valhall_mir/ValhallMirParitySubpasses.cpp
     passes/subpass_valhall_mir/ValhallR54MirSubpasses.cpp
     passes/subpass_valhall_mir/ValhallR54MultiBlockSubpass.cpp
+    passes/subpass_valhall_mir/ValhallR54DiamondSubpass.cpp
     passes/subpass_valhall_mir/ValhallR54ComputeSubpass.cpp
     src/CmpbeLIRPasses.cpp
     src/DummyModulePassNewPM.cpp

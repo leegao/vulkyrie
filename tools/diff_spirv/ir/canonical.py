@@ -380,6 +380,7 @@ _MIR_OP_PREFIX_MAP: List[Tuple[re.Pattern, str]] = [
     (re.compile(r"^ST_TILE.*"), "ST_TILE"),
     (re.compile(r"^VAR_TEX_SINGLE.*"), "VAR_TEX_SINGLE"),
     (re.compile(r"^TEX_SINGLE.*"), "TEX_SINGLE"),
+    (re.compile(r"^TEX_DUAL.*"), "TEX_DUAL"),
     (re.compile(r"^TEXS_2D.*"), "TEX_SINGLE"),
     (re.compile(r"^TEX_FETCH.*"), "TEX_FETCH"),
     (re.compile(r"^PSEUDO_FCLAMP_0_1.*"), "FCLAMP_0_1"),

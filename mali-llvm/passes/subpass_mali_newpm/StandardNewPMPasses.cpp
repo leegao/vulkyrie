@@ -217,20 +217,41 @@ PreservedAnalyses SimplifyCFGPass::run(Function& F, FunctionAnalysisManager&) {
             if (!Term || Term->OpcodeName != "br" || Term->getNumOperands() != 1) continue;
             auto* Target = dynamic_cast<BasicBlock*>(Term->getOperand(0));
             if (!Target || Target == BB) continue;
-            // Abort if any PHI anywhere in F references BB
+            // Check PHI references to BB. If BB has a single predecessor Pred that is not
+            // already an incoming block on any PHI referencing BB, we can safely fold BB and
+            // retarget those PHI incoming edges from BB -> Pred (standard SimplifyCFG).
             bool ReferencedByPhi = false;
+            bool CanRetargetPhi = (BB->Predecessors.size() == 1 && BB->Predecessors[0] != BB &&
+                                   BB->Predecessors[0] != Target);
+            BasicBlock* SinglePred = CanRetargetPhi ? BB->Predecessors[0] : nullptr;
             for (const auto& AnyBB : F.Blocks) {
                 for (const auto& AnyI : AnyBB->InstList) {
                     if (AnyI->OpcodeName == "phi") {
+                        bool HasBB = false;
+                        bool HasPred = false;
                         for (const auto& inc : AnyI->PhiIncoming) {
-                            if (inc.first == BB) { ReferencedByPhi = true; break; }
+                            if (inc.first == BB) HasBB = true;
+                            if (SinglePred && inc.first == SinglePred) HasPred = true;
+                        }
+                        if (HasBB) {
+                            ReferencedByPhi = true;
+                            if (!CanRetargetPhi || AnyBB.get() != Target || HasPred) {
+                                CanRetargetPhi = false;
+                            }
                         }
                     }
-                    if (ReferencedByPhi) break;
                 }
-                if (ReferencedByPhi) break;
             }
-            if (ReferencedByPhi) continue;
+            if (ReferencedByPhi && !CanRetargetPhi) continue;
+            if (ReferencedByPhi && CanRetargetPhi) {
+                for (auto& AnyI : Target->InstList) {
+                    if (AnyI->OpcodeName == "phi") {
+                        for (auto& inc : AnyI->PhiIncoming) {
+                            if (inc.first == BB) inc.first = SinglePred;
+                        }
+                    }
+                }
+            }
             // Redirect ALL blocks in F that reference BB as terminator operand or successor
             for (const auto& AnyBB : F.Blocks) {
                 BasicBlock* Pred = AnyBB.get();

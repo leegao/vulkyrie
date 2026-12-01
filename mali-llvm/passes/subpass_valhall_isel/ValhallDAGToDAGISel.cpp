@@ -459,8 +459,20 @@ bool ValhallDAGToDAGISel::runOnMachineFunction(MachineFunction& MF) {
                 uint32_t Opc = 0x122;
                 if (I->OpcodeName == "fptosi")      { Mnem = "F32_TO_S32"; Opc = 0x3D0; }
                 else if (I->OpcodeName == "fptoui") { Mnem = "F32_TO_U32"; Opc = 0x3D2; }
-                else if (I->OpcodeName == "sitofp") { Mnem = "S32_TO_F32"; Opc = 0x3D4; }
-                else if (I->OpcodeName == "uitofp") { Mnem = "U32_TO_F32"; Opc = 0x3D6; }
+                else if (I->OpcodeName == "sitofp") {
+                    Type* SrcT = (I->getNumOperands() >= 1 && I->getOperand(0)) ? I->getOperand(0)->getType() : nullptr;
+                    Type* ElemT = (SrcT && SrcT->isVectorTy()) ? SrcT->getElementType() : SrcT;
+                    if (ElemT && ElemT->isIntegerTy(16)) { Mnem = "S16_TO_F32"; Opc = 0x3D4; }
+                    else if (ElemT && ElemT->isIntegerTy(8)) { Mnem = "S8_TO_F32"; Opc = 0x3D4; }
+                    else { Mnem = "S32_TO_F32"; Opc = 0x3D4; }
+                }
+                else if (I->OpcodeName == "uitofp") {
+                    Type* SrcT = (I->getNumOperands() >= 1 && I->getOperand(0)) ? I->getOperand(0)->getType() : nullptr;
+                    Type* ElemT = (SrcT && SrcT->isVectorTy()) ? SrcT->getElementType() : SrcT;
+                    if (ElemT && ElemT->isIntegerTy(16)) { Mnem = "U16_TO_F32"; Opc = 0x3D6; }
+                    else if (ElemT && ElemT->isIntegerTy(8)) { Mnem = "U8_TO_F32"; Opc = 0x3D6; }
+                    else { Mnem = "U32_TO_F32"; Opc = 0x3D6; }
+                }
                 else if (I->OpcodeName == "fptrunc"){ Mnem = "F32_TO_F16"; Opc = 0x3D8; }
                 else if (I->OpcodeName == "fpext")  { Mnem = "F16_TO_F32"; Opc = 0x3DA; }
                 if (MDNode* CvtMD = I->getMetadata("valhall.cvt")) {
@@ -603,7 +615,7 @@ bool ValhallDAGToDAGISel::runOnMachineFunction(MachineFunction& MF) {
                     MBB->Instrs.push_back(std::move(MI));
                 }
 
-            } else if (I->OpcodeName == "getelementptr" && F->StageKind == "compute" && I->getNumOperands() >= 2) {
+            } else if (I->OpcodeName == "getelementptr" && I->getNumOperands() >= 2) {
                 uint32_t Dst = MF.createVirtualRegister();
                 VRegMap[I] = Dst;
                 auto Sh = std::make_unique<MachineInstr>(0x2A3, "SHADDX.u64");
@@ -612,7 +624,7 @@ bool ValhallDAGToDAGISel::runOnMachineFunction(MachineFunction& MF) {
                 Sh->addOperand(lowerValueOperand(I->getOperand(1), MF, VRegMap));
                 Sh->addOperand(MachineOperand::CreateImm(2));
                 MBB->Instrs.push_back(std::move(Sh));
-            } else if (I->OpcodeName == "load" && F->StageKind == "compute" && I->getNumOperands() >= 1) {
+            } else if (I->OpcodeName == "load" && I->getNumOperands() >= 1) {
                 uint32_t Dst = MF.createVirtualRegister();
                 VRegMap[I] = Dst;
                 auto MI = std::make_unique<MachineInstr>(0x660, "LOAD.i32.unsigned");
@@ -621,7 +633,7 @@ bool ValhallDAGToDAGISel::runOnMachineFunction(MachineFunction& MF) {
                 MI->addOperand(lowerValueOperand(I->getOperand(0), MF, VRegMap));
                 MI->addOperand(MachineOperand::CreateImm(0));
                 MBB->Instrs.push_back(std::move(MI));
-            } else if (I->OpcodeName == "store" && F->StageKind == "compute" && I->getNumOperands() >= 2) {
+            } else if (I->OpcodeName == "store" && I->getNumOperands() >= 2) {
                 auto MI = std::make_unique<MachineInstr>(0x661, "STORE.i32");
                 MI->IsMessagePassing = true;
                 MI->addOperand(lowerValueOperand(I->getOperand(0), MF, VRegMap));
@@ -662,6 +674,21 @@ bool ValhallDAGToDAGISel::runOnMachineFunction(MachineFunction& MF) {
                         MBB->Instrs.push_back(std::move(Fl));
                         VRegMap[I] = FlushedReg;
                     }
+                } else if (Intr.find("llvm.mali.ubfe") == 0 && !MF.ReferenceR55p0 && I->getNumOperands() >= 3 &&
+                           I->getOperand(1) && I->getOperand(1)->IsConstant &&
+                           I->getOperand(2) && I->getOperand(2)->IsConstant) {
+                    uint32_t Dst = MF.createVirtualRegister();
+                    VRegMap[I] = Dst;
+                    int64_t Off = I->getOperand(1)->ConstInt;
+                    int64_t Width = I->getOperand(2)->ConstInt;
+                    int64_t Mask = (Width >= 32) ? -1LL : ((1LL << Width) - 1LL);
+                    std::string Mnem = (Off == 0) ? "LSHIFT_AND.i32" : "RSHIFT_AND.i32";
+                    auto MI = std::make_unique<MachineInstr>(Off == 0 ? 0x220 : 0x222, Mnem);
+                    MI->addOperand(MachineOperand::CreateReg(Dst, true));
+                    MI->addOperand(lowerValueOperand(I->getOperand(0), MF, VRegMap));
+                    MI->addOperand(MachineOperand::CreateImm(Off));
+                    MI->addOperand(MachineOperand::CreateImm(Mask));
+                    MBB->Instrs.push_back(std::move(MI));
                 } else if (Intr.find("llvm.mali.ubfe") == 0 || Intr.find("llvm.mali.sbfe") == 0 ||
                            Intr.find("llvm.mali.bfins") == 0 || Intr.find("llvm.bitreverse") == 0) {
                     uint32_t Dst = MF.createVirtualRegister();
@@ -1068,7 +1095,8 @@ bool ValhallDAGToDAGISel::runOnMachineFunction(MachineFunction& MF) {
                     MI->addOperand(Src);
                     MI->addOperand(MachineOperand::CreateFPImm(0.0));
                     MBB->Instrs.push_back(std::move(MI));
-                } else if ((Intr.find("llvm.sin") == 0 || Intr.find("llvm.cos") == 0) &&
+                } else if ((Intr.find("llvm.sin") == 0 || Intr.find("llvm.cos") == 0 ||
+                            Intr.find("llvm.bifrost.sin") == 0 || Intr.find("llvm.bifrost.cos") == 0) &&
                            I->getNumOperands() >= 1) {
                     // Cluster 2 Fix: Expand @llvm.sin.f32 / @llvm.cos.f32 into the 9-instruction
                     // Valhall Cody-Waite range-reduction & lookup sequence!
@@ -1124,7 +1152,7 @@ bool ValhallDAGToDAGISel::runOnMachineFunction(MachineFunction& MF) {
                         MBB->Instrs.push_back(std::move(Fl));
                         VRegMap[I] = FlushedReg;
                     }
-                } else if (Intr.find("llvm.exp2") == 0 && I->getNumOperands() >= 1) {
+                } else if ((Intr.find("llvm.exp2") == 0 || Intr.find("llvm.bifrost.exp2") == 0) && I->getNumOperands() >= 1) {
                     // Cluster 4 Fix: Expand @llvm.exp2.f32 into the 3-instruction Valhall hardware sequence!
                     MachineOperand Src = lowerValueOperand(I->getOperand(0), MF, VRegMap);
                     auto emitStep = [&](uint32_t opc, const std::string& mnem, std::vector<MachineOperand> ops) -> uint32_t {
@@ -1150,7 +1178,7 @@ bool ValhallDAGToDAGISel::runOnMachineFunction(MachineFunction& MF) {
                 } else if ((Intr.find("llvm.floor") == 0 || Intr.find("llvm.ceil") == 0 ||
                             Intr.find("llvm.round") == 0 || Intr.find("llvm.trunc") == 0 ||
                             Intr.find("llvm.sqrt") == 0  || Intr.find("llvm.mali.frsq") == 0 ||
-                            Intr.find("llvm.exp2") == 0  || Intr.find("llvm.log2") == 0 ||
+                            (Intr.find("llvm.exp2") == 0 || Intr.find("llvm.bifrost.exp2") == 0)  || Intr.find("llvm.log2") == 0 ||
                             Intr.find("llvm.sin") == 0   || Intr.find("llvm.cos") == 0) &&
                            I->getNumOperands() >= 1) {
                     uint32_t Dst = MF.createVirtualRegister();
@@ -1167,10 +1195,27 @@ bool ValhallDAGToDAGISel::runOnMachineFunction(MachineFunction& MF) {
                                        : (Intr.find("frsq") != std::string::npos) ? "FRSQ.f32"
                                        : (Intr.find("exp2") != std::string::npos) ? "FEXP2.f32"
                                                                                   : "FLOG2.f32";
-                    auto MI = std::make_unique<MachineInstr>(0x3E2, Mnem);
-                    MI->addOperand(MachineOperand::CreateReg(Dst, true));
-                    MI->addOperand(lowerValueOperand(I->getOperand(0), MF, VRegMap));
-                    MBB->Instrs.push_back(std::move(MI));
+                    if (Mnem == "FSQRT.f32" && !MF.ReferenceR55p0) {
+                        uint32_t RsqReg = MF.createVirtualRegister();
+                        MachineOperand SrcOp = lowerValueOperand(I->getOperand(0), MF, VRegMap);
+                        auto Rsq = std::make_unique<MachineInstr>(0x3E4, "FRSQ.f32");
+                        Rsq->addOperand(MachineOperand::CreateReg(RsqReg, true));
+                        Rsq->addOperand(SrcOp);
+                        MBB->Instrs.push_back(std::move(Rsq));
+                        auto Mul = std::make_unique<MachineInstr>(0x3A2, "FMA.f32");
+                        Mul->addOperand(MachineOperand::CreateReg(Dst, true));
+                        Mul->addOperand(SrcOp);
+                        Mul->addOperand(MachineOperand::CreateReg(RsqReg));
+                        MachineOperand NegZero = MachineOperand::CreateFPImm(0.0);
+                        NegZero.NegMod = true;
+                        Mul->addOperand(NegZero);
+                        MBB->Instrs.push_back(std::move(Mul));
+                    } else {
+                        auto MI = std::make_unique<MachineInstr>(0x3E2, Mnem);
+                        MI->addOperand(MachineOperand::CreateReg(Dst, true));
+                        MI->addOperand(lowerValueOperand(I->getOperand(0), MF, VRegMap));
+                        MBB->Instrs.push_back(std::move(MI));
+                    }
                     bool IsRoundEven = (Intr.find("round") != std::string::npos);
                     if (IsRoundOp && !IsRoundEven && MF.DenormFTZ32 && MF.SpirvVersion >= 0x00010600u && !IsHalfScalar) {
                         uint32_t FlushedReg = MF.createVirtualRegister();

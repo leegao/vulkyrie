@@ -1384,7 +1384,8 @@ PreservedAnalyses MaliIC::run(Function& F, FunctionAnalysisManager& FAM) {
                 Instruction* Ext = BB->InstList[i].get();
                 if (Ext->OpcodeName != "extractelement" || Ext->getNumOperands() < 1) continue;
                 auto* Tex = dynamic_cast<Instruction*>(Ext->getOperand(0));
-                if (!Tex || Tex->Parent != BB.get() || Tex->IntrinsicName.find("texture") == std::string::npos) continue;
+                if (!Tex || Tex->Parent != BB.get() || Tex->IntrinsicName.find("texture") == std::string::npos ||
+                    Tex->users().size() != 1) continue;
                 size_t texIdx = BB->InstList.size();
                 for (size_t j = 0; j < i; ++j) {
                     if (BB->InstList[j].get() == Tex) { texIdx = j; break; }

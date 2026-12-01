@@ -73,12 +73,14 @@ public:
             return Parts;
         }
 
-        // Insert extracts immediately after the defining instruction when in the
-        // same block, matching r54p3's MaliScalarizer placement right after ld.var.
+        // Insert extracts immediately after the defining instruction in its parent
+        // block, matching r54p3's MaliScalarizer placement right after ld.var.
         Instruction* DefInst = dynamic_cast<Instruction*>(V);
         BasicBlock* TargetBB = InsertBefore ? InsertBefore->Parent : F.Blocks.front().get();
         Instruction* PlaceBefore = InsertBefore;
-        if (DefInst && DefInst->Parent == TargetBB) {
+        if (DefInst && DefInst->Parent && DefInst->OpcodeName != "phi") {
+            TargetBB = DefInst->Parent;
+            PlaceBefore = nullptr;
             for (size_t k = 0; k + 1 < TargetBB->InstList.size(); ++k) {
                 if (TargetBB->InstList[k].get() == DefInst) {
                     PlaceBefore = TargetBB->InstList[k + 1].get();
@@ -191,6 +193,11 @@ class MaliScalarizerImpl {
     Function& F;
     PartsCacheTy PartsCache;
     std::vector<Instruction*> DeadInsts;
+    struct DeferredScalarPhi {
+        Instruction* OrigPhi = nullptr;
+        std::vector<Instruction*> ScalarPhis;
+    };
+    std::vector<DeferredScalarPhi> DeferredPhis;
 
     void finishScalarized(Instruction* I, const std::vector<Value*>& Lanes) {
         PartsCache.setParts(I, Lanes);
@@ -314,6 +321,9 @@ class MaliScalarizerImpl {
         if (I->getNumOperands() < 2) return false;
         Value* VecOp = I->getOperand(0);
         Value* IdxOp = I->getOperand(1);
+        if (auto* VecInst = dynamic_cast<Instruction*>(VecOp)) {
+            if (!shouldScalarizeVectorOp(VecInst)) return false;
+        }
         if (IdxOp && IdxOp->IsConstant && PartsCache.hasParts(VecOp)) {
             auto Parts = PartsCache.getOrCreateParts(VecOp, I);
             int64_t Idx = IdxOp->ConstInt;
@@ -350,8 +360,33 @@ class MaliScalarizerImpl {
         return true;
     }
 
+    bool scalarizePhi(Instruction* I) {
+        if (!I || !I->getType() || !I->getType()->isVectorTy()) return false;
+        unsigned NumLanes = I->getType()->getNumElements();
+        Type* ScalarTy = I->getType()->getElementType();
+        std::vector<Value*> Lanes;
+        std::vector<Instruction*> ScalarPhis;
+        Lanes.reserve(NumLanes);
+        ScalarPhis.reserve(NumLanes);
+        for (unsigned lane = 0; lane < NumLanes; ++lane) {
+            auto SPhi = std::make_unique<Instruction>(
+                "phi",
+                F.nextName(I->getName().str() + ".s" + std::to_string(lane)),
+                ScalarTy);
+            Instruction* Ptr = I->Parent->insertBefore(I, std::move(SPhi));
+            Lanes.push_back(Ptr);
+            ScalarPhis.push_back(Ptr);
+        }
+        DeferredPhis.push_back({I, std::move(ScalarPhis)});
+        finishScalarized(I, Lanes);
+        return true;
+    }
+
     bool scalarize(Instruction* I) {
         if (!shouldScalarizeVectorOp(I)) return false;
+        if (I->OpcodeName == "phi") {
+            return scalarizePhi(I);
+        }
         if (I->OpcodeName == "extractelement") {
             return scalarizeExtractElement(I);
         }
@@ -399,13 +434,37 @@ public:
                 Changed |= scalarize(I);
             }
         }
+        // Populate deferred scalar PHI incoming values now that all blocks are scalarized.
+        for (auto& DP : DeferredPhis) {
+            for (const auto& Inc : DP.OrigPhi->PhiIncoming) {
+                BasicBlock* PredBB = Inc.first;
+                Value* IncVal = Inc.second;
+                Instruction* InsertPt = (PredBB && !PredBB->InstList.empty())
+                                            ? PredBB->InstList.back().get()
+                                            : nullptr;
+                auto Parts = PartsCache.getOrCreateParts(IncVal, InsertPt);
+                for (unsigned lane = 0; lane < DP.ScalarPhis.size(); ++lane) {
+                    Value* LaneVal = (lane < Parts.size())
+                                         ? Parts[lane]
+                                         : F.getOrCreateUndef(DP.ScalarPhis[lane]->getType());
+                    DP.ScalarPhis[lane]->addOperand(LaneVal);
+                    DP.ScalarPhis[lane]->PhiIncoming.push_back({PredBB, LaneVal});
+                }
+            }
+        }
         // Erase dead scalarized instructions in reverse order so earlier
         // instructions whose only users were later scalarized instructions
         // have empty user lists when erased.
-        for (auto It = DeadInsts.rbegin(); It != DeadInsts.rend(); ++It) {
-            Instruction* Dead = *It;
-            if (Dead->Parent && Dead->use_empty()) {
-                Dead->Parent->eraseInstruction(Dead);
+        bool ErasedAny = true;
+        while (ErasedAny) {
+            ErasedAny = false;
+            for (auto It = DeadInsts.rbegin(); It != DeadInsts.rend(); ++It) {
+                Instruction* Dead = *It;
+                if (Dead && Dead->Parent && Dead->use_empty()) {
+                    Dead->Parent->eraseInstruction(Dead);
+                    *It = nullptr;
+                    ErasedAny = true;
+                }
             }
         }
         return Changed;
@@ -442,7 +501,7 @@ bool shouldScalarizeVectorOp(const Instruction* I) {
         return true;
     }
     if (!HasVecRes) return false;
-    if (I->OpcodeName == "phi") return false;
+    if (I->OpcodeName == "phi") return HasVecRes;
     if (I->OpcodeName == "call" && !I->IntrinsicName.empty()) {
         if (intrinsics::isTexture2D(I->IntrinsicName) ||
             I->IntrinsicName.find("llvm.mali.tex") != std::string::npos ||

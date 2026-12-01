@@ -802,5 +802,60 @@ class CheckpointV21ComputeParityTests(unittest.TestCase):
         failures = [(n, nz) for n, nz in results if nz]
         self.assertEqual(failures, [], f"Non-zero IED in v21 probes: {failures}")
 
+
+
+class CheckpointV22SweepParityTests(unittest.TestCase):
+    """Regression suite for Checkpoint v22 diamond fragment parity and systemic LIR2LLVM/ISel fixes."""
+
+    def test_v22_d792bf27_full_pipeline_zero_ied(self):
+        from pathlib import Path
+        from tools.diff_spirv.runners import discover_compilers
+        from tools.diff_spirv.waterfall import _eval_shader_pass_gaps
+
+        repo_root = Path(__file__).resolve().parents[3]
+        paths = discover_compilers(str(repo_root))
+        spv = repo_root / "shaders" / "sweep-200" / "d792bf27016bc0fd2506e4d1986b20c1b174085315bb0202ecba5b9dd2c476f5.spv"
+        rec = _eval_shader_pass_gaps(paths, str(spv), timeout_sec=60)
+        passes = rec.get("passes") or {}
+        self.assertGreaterEqual(len(passes), 16)
+        nonzero = [(k, v["ied"]) for k, v in passes.items() if v.get("ied", 0.0) > 0.0]
+        self.assertEqual(nonzero, [], f"Non-zero IED passes on d792bf2701: {nonzero}")
+
+    def test_v22_systemic_alloca_trig_and_valhall_isa_fixes(self):
+        from pathlib import Path
+        from tools.diff_spirv.runners import discover_compilers, run_mali_llvm
+
+        repo_root = Path(__file__).resolve().parents[3]
+        paths = discover_compilers(str(repo_root))
+
+        # 1. d78314fe88: Private 512B alloca array stores/loads preserved through DCEPass
+        spv_alloca = str(repo_root / "shaders" / "sweep-200" / "d78314fe884a13099fd07da80fa920710ff2f64429ff362737d6008bb3384801.spv")
+        vm_alloca = run_mali_llvm(paths.mali_llvm, spv_alloca, "fragment", timeout_sec=60)
+        self.assertTrue(vm_alloca.ok)
+        self.assertGreaterEqual(len(vm_alloca.insts), 2400, "d78314fe88 local array instructions collapsed")
+
+        # 2. d7d2b692f1: compute llvm.bifrost.sin/cos.gles & exp2.fast expanded in ISel
+        spv_trig = str(repo_root / "shaders" / "sweep-200" / "d7d2b692f1100b1f5558eab5e39169916d7967d08a25a73e567af2cf9669fc5d.spv")
+        vm_trig = run_mali_llvm(paths.mali_llvm, spv_trig, "compute", timeout_sec=60)
+        self.assertTrue(vm_trig.ok)
+        trig_ops = [inst.op for inst in vm_trig.insts]
+        self.assertEqual(trig_ops.count("FSIN_TABLE"), 72)
+        self.assertEqual(trig_ops.count("FCOS_TABLE"), 72)
+        self.assertEqual(trig_ops.count("FEXP"), 3)
+
+        # 3. d78867edb6: no synthetic FSQRT/UBFE opcodes emitted
+        spv_frag = str(repo_root / "shaders" / "sweep-200" / "d78867edb6ef1a1bf31daa73b9ef320130389a551fd64f31263db2b80b30c723.spv")
+        vm_frag = run_mali_llvm(paths.mali_llvm, spv_frag, "fragment", timeout_sec=60)
+        self.assertTrue(vm_frag.ok)
+        frag_ops = [inst.op for inst in vm_frag.insts]
+        self.assertEqual(frag_ops.count("FSQRT"), 0)
+        self.assertEqual(frag_ops.count("UBFE"), 0)
+
+        # 4. d1c1ab8d7e2e: extractelement feeding deferred PHI must not use-after-free in LIR2LLVM
+        spv_uaf = str(repo_root / "shaders" / "sweep-200" / "d1c1ab8d7e2ee8e377dc799031afa5ea0027988c0f0e324a25e496ba3536bd97.spv")
+        if Path(spv_uaf).exists():
+            vm_uaf = run_mali_llvm(paths.mali_llvm, spv_uaf, "fragment", timeout_sec=60)
+            self.assertTrue(vm_uaf.ok)
+
 if __name__ == "__main__":
     unittest.main()

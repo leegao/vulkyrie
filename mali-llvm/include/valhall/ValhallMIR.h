@@ -211,7 +211,7 @@ public:
         if (MirOpcode == "ADR") {
             return std::string("IADD_IMM.i32") + (WaitMask == (1u << 2) ? ".wait2" : "") + " r2, program_counter.w0, #0x0";
         }
-        if (MirOpcode == "MOV_i32") {
+        if (MirOpcode == "MOV_i32" && !(Operands.size() >= 2 && Operands[1].Kind == MachineOperand::MO_Register)) {
             return "MOV.i32 r3, program_counter.w1";
         }
         if (MirOpcode == "BARRIER") {

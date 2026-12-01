@@ -586,6 +586,14 @@ bool lowerFmulToFmaForAsm(MachineFunction& MF) {
                 NegZero.NegMod = true;
                 MI->Operands.push_back(NegZero);
                 Changed = true;
+            } else if (MI->Mnemonic == "FNEG.f32" && MI->Operands.size() == 2) {
+                MI->Mnemonic = "FADD.f32";
+                MI->Opcode = 0x380;
+                MI->Operands[1].NegMod = !MI->Operands[1].NegMod;
+                MachineOperand NegZero = MachineOperand::CreateFPImm(0.0);
+                NegZero.NegMod = true;
+                MI->Operands.push_back(NegZero);
+                Changed = true;
             }
         }
     }

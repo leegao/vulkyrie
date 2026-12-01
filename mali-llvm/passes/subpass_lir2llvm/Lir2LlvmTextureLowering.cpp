@@ -81,11 +81,22 @@ Instruction* lowerTextureSample(
     if (UseR54ConvForm) {
         Value* CoordVec = Args[0];
 
-        auto Widen = std::make_unique<Instruction>("shufflevector", Node.name + ".coord4", V4F32);
-        Widen->addOperand(CoordVec);
-        Widen->addOperand(F->getOrCreateUndef(CoordVec->getType()));
-        Widen->ShuffleMask = {0, 1, 0, 0};
-        BB->appendInst(std::move(Widen));
+        bool HasCoord4Widen = false;
+        for (const auto& Existing : BB->InstList) {
+            if (Existing->OpcodeName == "shufflevector" &&
+                !Existing->Operands.empty() && Existing->Operands[0] == CoordVec &&
+                Existing->ShuffleMask == std::vector<int>{0, 1, 0, 0}) {
+                HasCoord4Widen = true;
+                break;
+            }
+        }
+        if (!HasCoord4Widen) {
+            auto Widen = std::make_unique<Instruction>("shufflevector", Node.name + ".coord4", V4F32);
+            Widen->addOperand(CoordVec);
+            Widen->addOperand(F->getOrCreateUndef(CoordVec->getType()));
+            Widen->ShuffleMask = {0, 1, 0, 0};
+            BB->appendInst(std::move(Widen));
+        }
 
         auto ExtU = std::make_unique<Instruction>("extractelement", Node.name + ".u", F32);
         ExtU->addOperand(CoordVec);
