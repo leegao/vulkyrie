@@ -308,7 +308,8 @@ void sinkSingleUseExtracts(Function* F) {
                             Ext->users()[0] && Ext->users()[0]->OpcodeName != "bitcast") {
                             bool HasLdUniformBetween = false;
                             for (size_t k = i + 1; k < BB->InstList.size() && BB->InstList[k].get() != Ext->users()[0]; ++k) {
-                                if (intrinsics::isLdUniform(BB->InstList[k]->IntrinsicName)) {
+                                if (intrinsics::isLdUniform(BB->InstList[k]->IntrinsicName) ||
+                                    intrinsics::isLdVar(BB->InstList[k]->IntrinsicName)) {
                                     HasLdUniformBetween = true;
                                     break;
                                 }

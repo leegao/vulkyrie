@@ -152,8 +152,7 @@ PreservedAnalyses SimplifyCFGPass::run(Function& F, FunctionAnalysisManager&) {
                 } else if (TrueBB && FalseBB && TrueBB != BB && FalseBB != BB &&
                     TrueBB->InstList.size() <= 2 &&
                     !TrueBB->InstList.empty() &&
-                    (TrueBB->InstList[0]->IntrinsicName == "llvm.mali.discard" ||
-                     TrueBB->InstList[0]->IntrinsicName == "llvm.bifrost.2508")) {
+                    mali::intrinsics::isDiscard(TrueBB->InstList[0]->IntrinsicName)) {
                     Value* CondVal = Term->getOperand(0);
                     TrueBB->InstList[0]->Operands.clear();
                     TrueBB->InstList[0]->addOperand(CondVal);
@@ -572,6 +571,24 @@ PreservedAnalyses GVNPass::run(Function& F, FunctionAnalysisManager&) {
         };
         for (auto it = BB->InstList.begin(); it != BB->InstList.end();) {
             Instruction* I = it->get();
+            // Trivial PHI elimination: phi [v, bb1], [v, bb2], ... -> v
+            if (I->OpcodeName == "phi" && !I->PhiIncoming.empty()) {
+                Value* CommonVal = nullptr;
+                bool AllSame = true;
+                for (const auto& inc : I->PhiIncoming) {
+                    Value* V = inc.second;
+                    if (!V || V == I) continue;
+                    if (!CommonVal) CommonVal = V;
+                    else if (CommonVal != V) { AllSame = false; break; }
+                }
+                if (AllSame && CommonVal) {
+                    I->doRAUW(CommonVal);
+                    for (Value* Op : I->Operands) if (Op) Op->removeUser(I);
+                    it = BB->InstList.erase(it);
+                    Changed = true;
+                    continue;
+                }
+            }
             // SimplifyInstruction-equivalent folds in GVNPass:
             //   0) bitcast T (bitcast U X to T) to U -> X
             if (I->OpcodeName == "bitcast" && I->getNumOperands() == 1) {

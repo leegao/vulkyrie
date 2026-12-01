@@ -263,7 +263,7 @@ class BisectTests(unittest.TestCase):
 
         r3 = subprocess.run([str(opt_bin), "--reference-r54p3", "--spirv", str(d70f)], capture_output=True, text=True, check=True)
         self.assertIn("DISCARD.f32.le", r3.stdout)
-        self.assertIn("LD_VAR_IMM.f32.center.retrieve", r3.stdout)
+        self.assertIn("LD_VAR_IMM.slot0.f32.center.retrieve", r3.stdout)
 
 
 
@@ -357,7 +357,7 @@ class BisectTests(unittest.TestCase):
         self.assertIn("@llvm.bifrost.discard", p_exit.raw_text)
         self.assertIn("@llvm.bifrost.atest.f16", p_exit.raw_text)
         self.assertIn("fsub nsz malinnan float", p_exit.raw_text)
-        self.assertIn(".disc_sel = select i1", p_exit.raw_text)
+        self.assertIn("= select i1 %fcmp_181, 0.0000,", p_exit.raw_text)
         # 2. ValhallFinalize: 26 insts (22 in bb.0 + 4 in bb.1 blend trampoline)
         r_mir = subprocess.run(
             [str(opt_bin), "--reference-r54p3", "--spirv", str(d70f), "--stage", "fragment",
@@ -856,6 +856,24 @@ class CheckpointV22SweepParityTests(unittest.TestCase):
         if Path(spv_uaf).exists():
             vm_uaf = run_mali_llvm(paths.mali_llvm, spv_uaf, "fragment", timeout_sec=60)
             self.assertTrue(vm_uaf.ok)
+
+class CheckpointV23SingleBlockDiscardParityTests(unittest.TestCase):
+    """Regression suite for Checkpoint v23 single-block discard+atest fragment 22/22 pass parity."""
+
+    def test_v23_d70ff3aba4_full_pipeline_zero_ied(self):
+        from pathlib import Path
+        from tools.diff_spirv.runners import discover_compilers
+        from tools.diff_spirv.waterfall import _eval_shader_pass_gaps
+
+        repo_root = Path(__file__).resolve().parents[3]
+        paths = discover_compilers(str(repo_root))
+        spv = repo_root / "shaders" / "sweep-200" / "d70ff3aba4f52982376c2ab67cc8df9f941856805ae7fb6b560e0d9a6083ec94.spv"
+        rec = _eval_shader_pass_gaps(paths, str(spv), timeout_sec=60)
+        passes = rec.get("passes") or {}
+        self.assertGreaterEqual(len(passes), 16)
+        nonzero = [(k, v["ied"]) for k, v in passes.items() if v.get("ied", 0.0) > 0.0]
+        self.assertEqual(nonzero, [], f"Non-zero IED passes on d70ff3aba4: {nonzero}")
+
 
 if __name__ == "__main__":
     unittest.main()

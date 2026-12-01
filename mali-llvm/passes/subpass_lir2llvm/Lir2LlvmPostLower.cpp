@@ -57,13 +57,195 @@ void moveInstBefore(BasicBlock* BB, Instruction* Inst, Instruction* Target) {
     BB->insertBefore(Target, std::move(Ptr));
 }
 
-void sinkEntrySecondaryLdVarToFirstUse(Function* F, size_t LirBlockOffset) {
+bool isUsedOnlyOutsideBlock(Instruction* Inst, BasicBlock* BB) {
+    if (!Inst || Inst->users().empty()) return false;
+    for (Instruction* U : Inst->users()) {
+        if (U->Parent == BB) return false;
+    }
+    return true;
+}
+
+void sinkEntrySecondaryLdVarToFirstUse(Function* F, size_t LirBlockOffset, bool HasDiscardInShader) {
     if (!F || F->Blocks.size() <= LirBlockOffset) return;
     BasicBlock* EntryBB = F->Blocks[LirBlockOffset].get();
+
+    Instruction* FirstDiscard = nullptr;
     for (const auto& Inst : EntryBB->InstList) {
         if (Inst->OpcodeName == "call" && intrinsics::isDiscard(Inst->IntrinsicName)) {
-            return;
+            FirstDiscard = Inst.get();
+            break;
         }
+    }
+
+    if (HasDiscardInShader && !FirstDiscard) return;
+
+    // For discard shaders, hoist multi-lane attribute index lookups to the top of
+    // the entry block (matching r54p3 lir2llvm symbol prologue), and sink secondary
+    // ld.var groups to their first same-block consumer while sinking cross-block-only
+    // extracts to just before the first discard.
+    if (HasDiscardInShader && FirstDiscard) {
+        Instruction* FirstNonAttr = nullptr;
+        for (const auto& Inst : EntryBB->InstList) {
+            if (Inst->OpcodeName == "call" &&
+                Inst->IntrinsicName.find("get.attribute.index") != std::string::npos) {
+                continue;
+            }
+            FirstNonAttr = Inst.get();
+            break;
+        }
+
+        std::vector<Instruction*> Candidates;
+        for (size_t idx = 6; idx < EntryBB->InstList.size(); ++idx) {
+            Instruction* I = EntryBB->InstList[idx].get();
+            if (I == FirstDiscard) break;
+            if (I->OpcodeName == "call" && intrinsics::isLdVar(I->IntrinsicName)) {
+                Candidates.push_back(I);
+            }
+        }
+
+        std::unordered_set<Instruction*> HoistedAttrs;
+        if (FirstNonAttr) {
+            for (Instruction* LdVar : Candidates) {
+                size_t ExtCount = 0;
+                for (Instruction* U : LdVar->users()) {
+                    if (U->Parent == EntryBB && U->OpcodeName == "extractelement") {
+                        ++ExtCount;
+                    }
+                }
+                if (ExtCount >= 2 && LdVar->getNumOperands() >= 3) {
+                    if (auto* AttrI = dynamic_cast<Instruction*>(LdVar->getOperand(2))) {
+                        if (AttrI->Parent == EntryBB &&
+                            AttrI->OpcodeName == "call" &&
+                            AttrI->IntrinsicName.find("get.attribute.index") != std::string::npos) {
+                            moveInstBefore(EntryBB, AttrI, FirstNonAttr);
+                            HoistedAttrs.insert(AttrI);
+                        }
+                    }
+                }
+            }
+        }
+
+        for (Instruction* LdVar : Candidates) {
+            size_t LdIdx = EntryBB->InstList.size();
+            for (size_t i = 0; i < EntryBB->InstList.size(); ++i) {
+                if (EntryBB->InstList[i].get() == LdVar) {
+                    LdIdx = i;
+                    break;
+                }
+            }
+            if (LdIdx == EntryBB->InstList.size()) continue;
+
+            std::vector<Instruction*> SameBlockExts;
+            std::unordered_set<Instruction*> TrackedExts;
+            for (Instruction* U : LdVar->users()) {
+                if (U->Parent == EntryBB && U->OpcodeName == "extractelement") {
+                    if (!isUsedOnlyOutsideBlock(U, EntryBB)) {
+                        SameBlockExts.push_back(U);
+                        TrackedExts.insert(U);
+                    }
+                }
+            }
+            if (SameBlockExts.empty()) continue;
+
+            size_t EarliestUserIdx = EntryBB->InstList.size();
+            for (size_t i = LdIdx + 1; i < EntryBB->InstList.size(); ++i) {
+                Instruction* Cand = EntryBB->InstList[i].get();
+                if (Cand == FirstDiscard) break;
+                if (Cand->OpcodeName == "extractelement") continue;
+                if (Cand->OpcodeName == "bitcast" && isUsedOnlyOutsideBlock(Cand, EntryBB)) continue;
+                bool UsesTracked = false;
+                for (Value* Op : Cand->Operands) {
+                    if (auto* OpI = dynamic_cast<Instruction*>(Op)) {
+                        if (TrackedExts.count(OpI)) {
+                            UsesTracked = true;
+                            break;
+                        }
+                    }
+                }
+                if (UsesTracked) {
+                    EarliestUserIdx = i;
+                    break;
+                }
+            }
+            if (EarliestUserIdx == EntryBB->InstList.size()) continue;
+
+            Instruction* FirstUser = EntryBB->InstList[EarliestUserIdx].get();
+            std::vector<Instruction*> ToMove;
+            if (LdVar->getNumOperands() >= 3) {
+                if (auto* AttrI = dynamic_cast<Instruction*>(LdVar->getOperand(2))) {
+                    if (AttrI->Parent == EntryBB && AttrI->users().size() == 1 && !HoistedAttrs.count(AttrI)) {
+                        ToMove.push_back(AttrI);
+                    }
+                }
+            }
+            if (LdVar->getNumOperands() >= 2) {
+                if (auto* BaryI = dynamic_cast<Instruction*>(LdVar->getOperand(1))) {
+                    if (BaryI->Parent == EntryBB && BaryI->users().size() == 1) {
+                        ToMove.push_back(BaryI);
+                    }
+                }
+            }
+            ToMove.push_back(LdVar);
+            // Move only the extract(s) actually consumed by FirstUser right after LdVar;
+            // other extracts (e.g. fed to bitcast or later blocks) sink before FirstDiscard.
+            for (Instruction* ExtI : SameBlockExts) {
+                bool ConsumedByFirstUser = false;
+                for (Value* Op : FirstUser->Operands) {
+                    if (Op == ExtI) {
+                        ConsumedByFirstUser = true;
+                        break;
+                    }
+                }
+                if (ConsumedByFirstUser) {
+                    ToMove.push_back(ExtI);
+                }
+            }
+            for (Instruction* Mv : ToMove) {
+                moveInstBefore(EntryBB, Mv, FirstUser);
+            }
+        }
+
+        // Sink remaining cross-block-only extracts of secondary ld.var instructions (and
+        // bitcasts of those extracts) right before FirstDiscard in r54p3 order:
+        // bitcasted extract + bitcast first, then remaining cross-block extracts.
+        std::unordered_set<Instruction*> CandidateSet(Candidates.begin(), Candidates.end());
+        std::vector<Instruction*> BitcastPair;
+        std::vector<Instruction*> CrossExts;
+        for (size_t i = 0; i < EntryBB->InstList.size(); ++i) {
+            Instruction* I = EntryBB->InstList[i].get();
+            if (I == FirstDiscard) break;
+            if (I->OpcodeName != "extractelement" || I->getNumOperands() < 1) continue;
+            auto* SrcI = dynamic_cast<Instruction*>(I->getOperand(0));
+            if (!SrcI || !CandidateSet.count(SrcI)) continue;
+            if (isUsedOnlyOutsideBlock(I, EntryBB)) {
+                CrossExts.push_back(I);
+            } else {
+                // Check if its only same-block user is a bitcast used only outside EntryBB.
+                Instruction* BcUser = nullptr;
+                bool OnlyCrossBitcast = true;
+                for (Instruction* U : I->users()) {
+                    if (U->Parent == EntryBB) {
+                        if (U->OpcodeName == "bitcast" && isUsedOnlyOutsideBlock(U, EntryBB) && !BcUser) {
+                            BcUser = U;
+                        } else {
+                            OnlyCrossBitcast = false;
+                            break;
+                        }
+                    }
+                }
+                if (OnlyCrossBitcast && BcUser) {
+                    BitcastPair.push_back(I);
+                    BitcastPair.push_back(BcUser);
+                }
+            }
+        }
+        for (Instruction* Mv : BitcastPair) {
+            moveInstBefore(EntryBB, Mv, FirstDiscard);
+        }
+        for (Instruction* Mv : CrossExts) {
+            moveInstBefore(EntryBB, Mv, FirstDiscard);
+        }
+        return;
     }
 
     std::vector<Instruction*> Candidates;
@@ -191,8 +373,46 @@ void sinkCrossBlockExtractsAndRecip(Function* F, size_t LirBlockOffset) {
     }
 }
 
+// Hoist pure select instructions in non-entry blocks whose operands are all
+// constants or defined in earlier blocks to immediately after any PHIs.
+void hoistBlockInvariantSelects(Function* F, size_t LirBlockOffset) {
+    if (!F) return;
+    for (size_t bidx = LirBlockOffset + 1; bidx < F->Blocks.size(); ++bidx) {
+        BasicBlock* BB = F->Blocks[bidx].get();
+        Instruction* FirstNonPhi = nullptr;
+        for (const auto& Inst : BB->InstList) {
+            if (Inst->OpcodeName != "phi") {
+                FirstNonPhi = Inst.get();
+                break;
+            }
+        }
+        if (!FirstNonPhi) continue;
+        std::vector<Instruction*> ToHoist;
+        for (const auto& Inst : BB->InstList) {
+            if (Inst->OpcodeName != "select" || Inst.get() == FirstNonPhi) continue;
+            bool AllOutside = true;
+            for (Value* Op : Inst->Operands) {
+                if (auto* OpI = dynamic_cast<Instruction*>(Op)) {
+                    if (OpI->Parent == BB) {
+                        AllOutside = false;
+                        break;
+                    }
+                }
+            }
+            if (AllOutside) {
+                ToHoist.push_back(Inst.get());
+            }
+        }
+        for (Instruction* Sel : ToHoist) {
+            moveInstBefore(BB, Sel, FirstNonPhi);
+        }
+    }
+}
+
 struct BlendReturnSite {
     BasicBlock* BB = nullptr;
+    BasicBlock* DedicatedExitBB = nullptr;
+    Instruction* Atest = nullptr;
     Instruction* BDesc = nullptr;
     Instruction* Blend = nullptr;
     Instruction* Ret = nullptr;
@@ -223,7 +443,34 @@ void unifyFragmentBlendReturns(Function* F, size_t LirBlockOffset) {
         }
         Value* VecVal = Blend->getOperand(0);
         if (!VecVal || !VecVal->getType() || !VecVal->getType()->isVectorTy()) continue;
-        Sites.push_back({BB, BDesc, Blend, Ret, VecVal, Blend->getOperand(2)});
+
+        Instruction* Atest = nullptr;
+        Value* CovVal = Blend->getOperand(2);
+        if (N >= 4) {
+            Instruction* CandAtest = BB->InstList[N - 4].get();
+            if (CandAtest->OpcodeName == "call" &&
+                CandAtest->IntrinsicName.find("atest") != std::string::npos &&
+                CandAtest->getNumOperands() >= 2 &&
+                Blend->getOperand(2) == CandAtest) {
+                Atest = CandAtest;
+                CovVal = CandAtest->getOperand(1);
+            }
+        }
+
+        // Handle dedicated single-predecessor *_exit blocks emitted for discard shaders:
+        // [Atest, BDesc, Blend, Ret] with one predecessor ending in `br ExitBB`.
+        if (Atest && N == 4 && BB->Predecessors.size() == 1) {
+            BasicBlock* Pred = BB->Predecessors[0];
+            if (Pred && !Pred->InstList.empty() &&
+                Pred->InstList.back()->OpcodeName == "br" &&
+                Pred->InstList.back()->getNumOperands() == 1 &&
+                Pred->InstList.back()->getOperand(0) == BB) {
+                Sites.push_back({Pred, BB, Atest, BDesc, Blend, Ret, VecVal, CovVal});
+                continue;
+            }
+        }
+
+        Sites.push_back({BB, nullptr, Atest, BDesc, Blend, Ret, VecVal, CovVal});
     }
     if (Sites.size() < 2) return;
 
@@ -231,11 +478,13 @@ void unifyFragmentBlendReturns(Function* F, size_t LirBlockOffset) {
     int FirstByteOffset = Sites[0].Blend->ByteOffset;
     Value* FirstCov = Sites[0].CovVal;
     Type* VecTy = Sites[0].VecVal->getType();
+    bool HasAtest = (Sites[0].Atest != nullptr);
     for (size_t i = 1; i < Sites.size(); ++i) {
         if (Sites[i].Blend->IntrinsicName != FirstBlendName ||
             Sites[i].Blend->ByteOffset != FirstByteOffset ||
             Sites[i].CovVal != FirstCov ||
-            Sites[i].VecVal->getType() != VecTy) {
+            Sites[i].VecVal->getType() != VecTy ||
+            (Sites[i].Atest != nullptr) != HasAtest) {
             return;
         }
     }
@@ -266,6 +515,7 @@ void unifyFragmentBlendReturns(Function* F, size_t LirBlockOffset) {
 
     LLVMContext& LC = F->getParent()->getContext();
     Type* VoidT = Type::getVoidTy(LC);
+    Type* I16 = Type::getInt16Ty(LC);
     Type* I32 = Type::getInt32Ty(LC);
     Type* I64 = Type::getInt64Ty(LC);
     BasicBlock* ExitBB = F->createBasicBlock("blend_exit");
@@ -277,6 +527,16 @@ void unifyFragmentBlendReturns(Function* F, size_t LirBlockOffset) {
     }
     Value* PhiVal = ExitBB->appendInst(std::move(Phi));
 
+    Value* BlendCov = FirstCov;
+    if (HasAtest) {
+        auto NewAtest = std::make_unique<Instruction>("call", "atest_cov", I16);
+        NewAtest->IntrinsicName = Sites[0].Atest->IntrinsicName;
+        for (Value* Op : Sites[0].Atest->Operands) {
+            NewAtest->addOperand(Op);
+        }
+        BlendCov = ExitBB->appendInst(std::move(NewAtest));
+    }
+
     auto NewBDesc = std::make_unique<Instruction>("call", "blend_desc", I64);
     NewBDesc->IntrinsicName = Sites[0].BDesc->IntrinsicName;
     NewBDesc->addOperand(F->getOrCreateConstInt(0, I32));
@@ -287,21 +547,46 @@ void unifyFragmentBlendReturns(Function* F, size_t LirBlockOffset) {
     NewBlend->ByteOffset = FirstByteOffset;
     NewBlend->addOperand(PhiVal);
     NewBlend->addOperand(NewBDescVal);
-    NewBlend->addOperand(FirstCov);
+    NewBlend->addOperand(BlendCov);
     ExitBB->appendInst(std::move(NewBlend));
 
     auto NewRet = std::make_unique<Instruction>("ret", "", VoidT);
     ExitBB->appendInst(std::move(NewRet));
 
+    std::unordered_set<BasicBlock*> DeadExitBBs;
     for (const auto& S : Sites) {
-        S.BB->eraseInstruction(S.Ret);
-        S.BB->eraseInstruction(S.Blend);
-        S.BB->eraseInstruction(S.BDesc);
-        auto Br = std::make_unique<Instruction>("br", "", VoidT);
-        Br->addOperand(ExitBB);
-        S.BB->appendInst(std::move(Br));
-        S.BB->Successors.push_back(ExitBB);
-        ExitBB->Predecessors.push_back(S.BB);
+        if (S.DedicatedExitBB) {
+            S.DedicatedExitBB->eraseInstruction(S.Ret);
+            S.DedicatedExitBB->eraseInstruction(S.Blend);
+            S.DedicatedExitBB->eraseInstruction(S.BDesc);
+            if (S.Atest) S.DedicatedExitBB->eraseInstruction(S.Atest);
+            Instruction* Br = S.BB->InstList.back().get();
+            Br->setOperand(0, ExitBB);
+            S.BB->Successors.clear();
+            S.BB->Successors.push_back(ExitBB);
+            ExitBB->Predecessors.push_back(S.BB);
+            DeadExitBBs.insert(S.DedicatedExitBB);
+        } else {
+            S.BB->eraseInstruction(S.Ret);
+            S.BB->eraseInstruction(S.Blend);
+            S.BB->eraseInstruction(S.BDesc);
+            if (S.Atest) S.BB->eraseInstruction(S.Atest);
+            auto Br = std::make_unique<Instruction>("br", "", VoidT);
+            Br->addOperand(ExitBB);
+            S.BB->appendInst(std::move(Br));
+            S.BB->Successors.push_back(ExitBB);
+            ExitBB->Predecessors.push_back(S.BB);
+        }
+    }
+
+    if (!DeadExitBBs.empty()) {
+        for (auto it = F->Blocks.begin(); it != F->Blocks.end();) {
+            if (DeadExitBBs.count(it->get())) {
+                it = F->Blocks.erase(it);
+            } else {
+                ++it;
+            }
+        }
     }
 
     // Match r54p3 diamond layout: place false branch, then exit block, then true branch.
@@ -336,11 +621,12 @@ void runR54FragmentPostLowerCleanup(
         return;
     }
     eraseDeadVectorExtracts(F);
+    sinkEntrySecondaryLdVarToFirstUse(F, LirBlockOffset, HasDiscardInShader);
     if (!HasDiscardInShader) {
-        sinkEntrySecondaryLdVarToFirstUse(F, LirBlockOffset);
         sinkCrossBlockExtractsAndRecip(F, LirBlockOffset);
-        unifyFragmentBlendReturns(F, LirBlockOffset);
     }
+    hoistBlockInvariantSelects(F, LirBlockOffset);
+    unifyFragmentBlendReturns(F, LirBlockOffset);
 }
 
 } // namespace subpass_lir2llvm

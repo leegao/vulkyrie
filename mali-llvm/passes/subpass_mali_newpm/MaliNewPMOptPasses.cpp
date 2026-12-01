@@ -1152,8 +1152,105 @@ PreservedAnalyses MaliIC::run(Function& F, FunctionAnalysisManager& FAM) {
     // Rule B: Cancel bitcast(float <-> i32) across select(c, bitcast(X), 0) and
     // push select(c, phi(BB0: V0, BB1: V1), 0) into phi when condbr c, BB1, MergeBB.
     for (auto& BB : F.Blocks) {
+        // Determine if BB is reached exclusively via a single conditional branch edge
+        // so branch-implied select values can be folded locally (matching r54p3 MaliIC).
+        Value* EdgeCond = nullptr;
+        bool EdgeCondIsTrue = false;
+        BasicBlock* OnlyPred = nullptr;
+        int PredCount = 0;
+        for (const auto& CandPred : F.Blocks) {
+            Instruction* PTerm = CandPred->getTerminator();
+            if (!PTerm) continue;
+            bool TargetsBB = false;
+            for (Value* Op : PTerm->Operands) {
+                if (Op == BB.get()) { TargetsBB = true; break; }
+            }
+            if (TargetsBB) {
+                OnlyPred = CandPred.get();
+                ++PredCount;
+            }
+        }
+        if (PredCount == 1 && OnlyPred) {
+            Instruction* PTerm = OnlyPred->getTerminator();
+            if (PTerm && PTerm->OpcodeName == "condbr" && PTerm->getNumOperands() >= 3) {
+                auto* TBB = dynamic_cast<BasicBlock*>(PTerm->getOperand(1));
+                auto* FBB = dynamic_cast<BasicBlock*>(PTerm->getOperand(2));
+                if (TBB != FBB) {
+                    if (TBB == BB.get()) {
+                        EdgeCond = PTerm->getOperand(0);
+                        EdgeCondIsTrue = true;
+                    } else if (FBB == BB.get()) {
+                        EdgeCond = PTerm->getOperand(0);
+                        EdgeCondIsTrue = false;
+                    }
+                }
+            }
+        }
         for (size_t i = 0; i < BB->InstList.size(); ++i) {
             Instruction* I = BB->InstList[i].get();
+            // Fold PHI incoming select(cond, T, F) along an edge where cond is known true/false.
+            if (I->OpcodeName == "phi" && I->PhiIncoming.size() == I->getNumOperands()) {
+                for (size_t pi = 0; pi < I->PhiIncoming.size(); ++pi) {
+                    BasicBlock* IncBB = I->PhiIncoming[pi].first;
+                    auto* Sel = dynamic_cast<Instruction*>(I->PhiIncoming[pi].second);
+                    if (!IncBB || !Sel || Sel->OpcodeName != "select" || Sel->getNumOperands() < 3) continue;
+                    BasicBlock* IncPred = nullptr;
+                    int IncPredCount = 0;
+                    for (const auto& CandP : F.Blocks) {
+                        Instruction* PT = CandP->getTerminator();
+                        if (!PT) continue;
+                        for (Value* Op : PT->Operands) {
+                            if (Op == IncBB) { IncPred = CandP.get(); ++IncPredCount; break; }
+                        }
+                    }
+                    if (IncPredCount != 1 || !IncPred) continue;
+                    Instruction* PT = IncPred->getTerminator();
+                    if (!PT || PT->OpcodeName != "condbr" || PT->getNumOperands() < 3) continue;
+                    if (PT->getOperand(0) != Sel->getOperand(0)) continue;
+                    auto* TBB = dynamic_cast<BasicBlock*>(PT->getOperand(1));
+                    auto* FBB = dynamic_cast<BasicBlock*>(PT->getOperand(2));
+                    if (TBB == FBB) continue;
+                    Value* Known = nullptr;
+                    if (IncBB == TBB) Known = Sel->getOperand(1);
+                    else if (IncBB == FBB) Known = Sel->getOperand(2);
+                    if (Known) {
+                        I->setOperand(pi, Known);
+                        I->PhiIncoming[pi].second = Known;
+                        if (Sel->users().empty() && Sel->Parent && Sel->Parent != BB.get()) {
+                            Sel->Parent->eraseInstruction(Sel);
+                        }
+                        Changed = true;
+                    }
+                }
+            }
+            if (EdgeCond && I->OpcodeName == "bitcast" && I->getNumOperands() == 1) {
+                if (auto* Sel = dynamic_cast<Instruction*>(I->getOperand(0))) {
+                    if (Sel->OpcodeName == "select" && Sel->getNumOperands() >= 3 &&
+                        Sel->getOperand(0) == EdgeCond) {
+                        Value* Known = EdgeCondIsTrue ? Sel->getOperand(1) : Sel->getOperand(2);
+                        if (Known && Known->IsConstant && Known->ConstInt == 0 &&
+                            I->getType() && I->getType()->isFloatingPointTy()) {
+                            Value* ZeroF = F.getOrCreateConstFloat(0.0, I->getType());
+                            I->doRAUW(ZeroF);
+                            if (Value* Op0 = I->getOperand(0)) Op0->removeUser(I);
+                            BB->InstList.erase(BB->InstList.begin() + static_cast<long>(i));
+                            --i;
+                            if (Sel->users().empty() && Sel->Parent && Sel->Parent != BB.get()) {
+                                Value* OtherOp = EdgeCondIsTrue ? Sel->getOperand(2) : Sel->getOperand(1);
+                                Sel->Parent->eraseInstruction(Sel);
+                                if (auto* BcOp = dynamic_cast<Instruction*>(OtherOp)) {
+                                    if (BcOp->OpcodeName == "bitcast" && BcOp->users().empty() &&
+                                        BcOp->Parent && BcOp->Parent != BB.get()) {
+                                        BcOp->Parent->eraseInstruction(BcOp);
+                                    }
+                                }
+                            }
+                            Changed = true;
+                            continue;
+                        }
+                    }
+                }
+            }
             // bitcast(float, select(c, bitcast(i32, X), 0)) -> select(c, X, 0.0)
             if (I->OpcodeName == "bitcast" && I->getNumOperands() == 1 &&
                 I->getType() && I->getType()->isFloatTy()) {

@@ -2655,6 +2655,23 @@ static void populateLLVMModuleFromLIR(const cmpbe_shader_context* ctx, mali::Mod
                 }
             }
             if (WidenRoots.size() != 4) continue;
+            bool HasLocalRgbProducer = false;
+            for (int k = 0; k < 3; ++k) {
+                Instruction* W = WidenRoots[k];
+                if (W->getNumOperands() >= 1) {
+                    if (auto* Ins = dynamic_cast<Instruction*>(W->getOperand(0))) {
+                        if (Ins->getNumOperands() >= 2) {
+                            if (auto* Prod = dynamic_cast<Instruction*>(Ins->getOperand(1))) {
+                                if (Prod->Parent == BB) {
+                                    HasLocalRgbProducer = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if (!HasLocalRgbProducer) continue;
 
             std::unordered_map<Instruction*, size_t> OrigPos;
             for (size_t idx = 0; idx < BB->InstList.size(); ++idx) {

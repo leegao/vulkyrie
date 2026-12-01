@@ -9,6 +9,7 @@
 #include "subpass_valhall_mir/ValhallR54MirSubpasses.h"
 #include "subpass_valhall_mir/ValhallR54MultiBlockSubpass.h"
 #include "subpass_valhall_mir/ValhallR54DiamondSubpass.h"
+#include "subpass_valhall_mir/ValhallR54SingleBlockDiscardSubpass.h"
 #include "subpass_valhall_mir/ValhallR54ComputeSubpass.h"
 
 #include <algorithm>
@@ -23,6 +24,8 @@ namespace mali {
 namespace Valhall {
 
 bool ValhallGlobalOutputModifiers::runOnMachineFunction(MachineFunction& MF) {
+    if (mali::subpass_valhall_mir::isR54SingleBlockDiscardSsaMir(MF))
+        return mali::subpass_valhall_mir::runR54SingleBlockDiscardPropagateOutputModifiers(MF);
     if (mali::subpass_valhall_mir::isR54ComputeSsaMir(MF))
         return mali::subpass_valhall_mir::runR54ComputePropagateOutputModifiers(MF);
     bool Changed = false;
@@ -105,6 +108,8 @@ bool ValhallGlobalInputModifiers::runOnMachineFunction(MachineFunction& MF) {
         return mali::subpass_valhall_mir::runR54ComputePropagateInputModifiers(MF);
     if (mali::subpass_valhall_mir::isR54DiamondSsaMir(MF))
         return mali::subpass_valhall_mir::runR54DiamondPropagateInputModifiers(MF);
+    if (mali::subpass_valhall_mir::isR54SingleBlockDiscardSsaMir(MF))
+        return mali::subpass_valhall_mir::runR54SingleBlockDiscardPropagateInputModifiers(MF);
     bool Changed = mali::subpass_valhall_mir::foldFnegInputModifiers(MF);
     std::unordered_map<uint32_t, MachineOperand> ModDefMap;
     for (auto& MBB : MF.Blocks) {
@@ -158,6 +163,7 @@ bool ValhallPeepholeOptimizer::runOnMachineFunction(MachineFunction& MF) {
     bool Changed = mali::subpass_valhall_mir::fuseFcmpCselPeephole(MF);
     Changed |= mali::subpass_valhall_mir::fuseR54IcmpCselV2u16(MF);
     Changed |= mali::subpass_valhall_mir::runR54DiamondPeephole(MF);
+    Changed |= mali::subpass_valhall_mir::runR54SingleBlockDiscardPeephole(MF);
 
     // Fold double bitwise negation: LSHIFT_XOR(LSHIFT_XOR(x, -1, -1), -1, -1) -> x
     std::unordered_map<uint32_t, uint32_t> XorNotSrc;
