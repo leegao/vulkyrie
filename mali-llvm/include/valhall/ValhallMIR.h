@@ -548,7 +548,7 @@ public:
         for (const auto& MBB : Blocks) {
             oss << "bb." << MBB->Number << " (" << MBB->Name << "):\n";
             for (const auto& MI : MBB->Instrs) {
-                if (UseR54MirMode) {
+                if (UseR54MirMode || !MI->MirOpcode.empty()) {
                     oss << "  " << MI->printMIR(IncludeAttr) << "\n";
                 } else {
                     oss << "  " << MI->print(IncludeAttr, /*IncludeFMF=*/true) << "\n";

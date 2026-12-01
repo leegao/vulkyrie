@@ -916,5 +916,36 @@ class CheckpointV27F8ParityTests(unittest.TestCase):
         self.assertLessEqual(l2l["ied"], 17.0, f"f8d64827 LIR2LLVM IED regressed: {l2l}")
 
 
+
+class CheckpointV25FourStageLoopTests(unittest.TestCase):
+    """Regression suite for Checkpoint v25 4-Stage Automated IED Convergence Loop."""
+
+    def test_v25_stage1_ledger_and_stage2_trunc_and_stage3_mir_opcodes(self):
+        import subprocess
+        from pathlib import Path
+        from tools.diff_spirv.runners import discover_compilers
+        from tools.diff_spirv.waterfall import _eval_shader_pass_gaps
+
+        repo_root = Path(__file__).resolve().parents[3]
+        opt_bin = repo_root / "build" / "mali-llvm" / "mali-valhall-opt"
+
+        # Stage 2: f8632436 GLSL_Trunc must emit @llvm.trunc.f32 (not @llvm.floor.f32)
+        spv_vtx = repo_root / "shaders" / "sweep-200" / "f86324366b972c1f81ae113fc607b5c7df4d85c10f83eafbb1406dece9a8a1bb.spv"
+        r_vtx = subprocess.run(
+            [str(opt_bin), "--reference-r54p3", "--spirv", str(spv_vtx), "--stage", "vertex",
+             "--emit", "llvm-ir", "--pass", "lir2llvm"],
+            capture_output=True, text=True, check=True,
+        )
+        self.assertIn("@llvm.trunc.f32", r_vtx.stdout)
+
+        # Stage 1 + Stage 3: _eval_shader_pass_gaps emits first_div + op_deltas, and f8d64827 MIR ISel < 100 IED
+        paths = discover_compilers(str(repo_root))
+        spv_frag = repo_root / "shaders" / "sweep-200" / "f8d648277346ed78aa12c0b42e042cba1d3063ea0a0c8bd968dfe23046c0517c.spv"
+        rec = _eval_shader_pass_gaps(paths, str(spv_frag), timeout_sec=60)
+        self.assertIn("first_div", rec)
+        self.assertIn("op_deltas", rec)
+        self.assertLessEqual(rec["passes"]["MIR:ValhallDAGToDAGISel"]["ied"], 100.0)
+
+
 if __name__ == "__main__":
     unittest.main()

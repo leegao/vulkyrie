@@ -48,6 +48,16 @@ bool ValhallTexCombine::runOnMachineFunction(MachineFunction& MF) {
     if (mali::subpass_valhall_mir::isR54ComputeSsaMir(MF))
         return mali::subpass_valhall_mir::runR54ComputePreTexCombine(MF);
     bool Changed = false;
+    if (!MF.ReferenceR55p0 && !MF.UseR54MirMode) {
+        for (auto& MBB : MF.Blocks) {
+            for (auto& MI : MBB->Instrs) {
+                if (MI && MI->MirOpcode == "PSEUDO_FRECIP_FAST_f32") {
+                    MI->MirOpcode = "FRCP_f32";
+                    Changed = true;
+                }
+            }
+        }
+    }
     for (auto& MBB : MF.Blocks) {
         for (size_t i = 0; i + 1 < MBB->Instrs.size(); ++i) {
             auto& A = MBB->Instrs[i];

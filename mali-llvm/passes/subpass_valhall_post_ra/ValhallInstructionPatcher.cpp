@@ -46,6 +46,41 @@ Pass* createValhallLateUpdateMode() { return new ValhallLateUpdateMode(); }
 // registers (R0..R59) and computes MF.NumPhysicalRegsUsed & RegMode (32 vs 64).
 // ----------------------------------------------------------------------------
 bool ValhallInstructionPatcher::runOnMachineFunction(MachineFunction& MF) {
+    if (!MF.ReferenceR55p0 && !MF.UseR54MirMode) {
+        for (auto& MBB : MF.Blocks) {
+            for (auto& MI : MBB->Instrs) {
+                if (MI && (MI->MirOpcode == "COPY" || MI->MirOpcode == "PHI")) {
+                    MI->MirOpcode.clear();
+                }
+            }
+            // Intra-block dead-write elimination for pure ALU instructions immediately overwritten before read.
+            for (size_t i = 0; i + 1 < MBB->Instrs.size();) {
+                auto& Cur = MBB->Instrs[i];
+                auto& Nxt = MBB->Instrs[i + 1];
+                if (!Cur || !Nxt || Cur->IsMessagePassing || Cur->Operands.empty() || Nxt->Operands.empty()) { ++i; continue; }
+                bool IsPureAlu = (Cur->Mnemonic.find("RSHIFT_AND") == 0 || Cur->Mnemonic.find("LSHIFT_AND") == 0 ||
+                                  Cur->Mnemonic.find("RSHIFT_OR") == 0 || Cur->Mnemonic.find("LSHIFT_OR") == 0 ||
+                                  Cur->Mnemonic.find("IADD_IMM") == 0 || Cur->Mnemonic == "MOV.i32");
+                if (IsPureAlu && Cur->Operands[0].Kind == MachineOperand::MO_Register && Cur->Operands[0].IsDef &&
+                    Nxt->Operands[0].Kind == MachineOperand::MO_Register && Nxt->Operands[0].IsDef &&
+                    Cur->Operands[0].RegNum == Nxt->Operands[0].RegNum && !Nxt->IsMessagePassing) {
+                    uint32_t R = Cur->Operands[0].RegNum;
+                    bool ReadByNext = false;
+                    for (size_t k = 1; k < Nxt->Operands.size(); ++k) {
+                        if (Nxt->Operands[k].Kind == MachineOperand::MO_Register && Nxt->Operands[k].RegNum == R) {
+                            ReadByNext = true;
+                            break;
+                        }
+                    }
+                    if (!ReadByNext) {
+                        MBB->Instrs.erase(MBB->Instrs.begin() + static_cast<ptrdiff_t>(i));
+                        continue;
+                    }
+                }
+                ++i;
+            }
+        }
+    }
     if (mali::subpass_valhall_mir::isR54ComputeSsaMir(MF)) {
         return mali::subpass_valhall_mir::coalesceR54ComputePostRA(MF);
     }

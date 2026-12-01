@@ -195,6 +195,7 @@ bool ValhallDAGToDAGISel::runOnMachineFunction(MachineFunction& MF) {
                 uint32_t DstReg = MF.createVirtualRegister();
                 VRegMap[I] = DstReg;
                 auto MI = std::make_unique<MachineInstr>(0x122, "MOV.i32");
+                if (!MF.ReferenceR55p0) MI->MirOpcode = "COPY";
                 MI->addOperand(MachineOperand::CreateReg(DstReg, /*Def=*/true));
                 MI->addOperand(MachineOperand::CreateReg(BaseReg, /*Def=*/false, /*Imp=*/false, SubLane + 1));
                 MBB->Instrs.push_back(std::move(MI));
@@ -219,6 +220,7 @@ bool ValhallDAGToDAGISel::runOnMachineFunction(MachineFunction& MF) {
                         MBB->Instrs.push_back(std::move(MI));
                     } else {
                         auto MI = std::make_unique<MachineInstr>(0x122, "MOV.i32");
+                        if (!MF.ReferenceR55p0) MI->MirOpcode = "PHI";
                         MI->addOperand(MachineOperand::CreateReg(Dst, true));
                         MI->addOperand(lowerValueOperand(I->getOperand(0), MF, VRegMap));
                         MBB->Instrs.push_back(std::move(MI));
@@ -1027,6 +1029,7 @@ bool ValhallDAGToDAGISel::runOnMachineFunction(MachineFunction& MF) {
                     uint32_t Dst = MF.createVirtualRegister();
                     VRegMap[I] = Dst;
                     auto MI = std::make_unique<MachineInstr>(0x3E0, "FRCP.f32");
+                    if (!MF.ReferenceR55p0) MI->MirOpcode = "PSEUDO_FRECIP_FAST_f32";
                     MI->addOperand(MachineOperand::CreateReg(Dst, true));
                     MI->addOperand(lowerValueOperand(I->getOperand(0), MF, VRegMap));
                     MBB->Instrs.push_back(std::move(MI));

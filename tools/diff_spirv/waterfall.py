@@ -478,6 +478,55 @@ def run_waterfall_sweep(
         lines.append("\n--- Top Attribution Creators for Diverging Instructions ---")
         for p, cnt in attr_creator_ctr.most_common(10):
             lines.append(f"  {p:<42} : {cnt:6d}")
+    if len(shader_rows) > 1:
+        from collections import Counter, defaultdict
+        stage_groups = defaultdict(list)
+        first_div_counts = Counter()
+        pareto = defaultdict(lambda: defaultdict(lambda: [0, 0, 0]))  # layer -> op -> [abs_sum, signed_sum, shader_cnt]
+        for r in shader_rows:
+            stage_groups[r["stage"]].append(r)
+            first_div_counts[r.get("first_div", "UNKNOWN")] += 1
+            for ltag, dmap in (r.get("op_deltas") or {}).items():
+                for op, d in dmap.items():
+                    rec = pareto[ltag][op]
+                    rec[0] += abs(d)
+                    rec[1] += d
+                    rec[2] += 1
+
+        lines.append("")
+        lines.append("  --- Stage 1 Ledger: First-Divergence Buckets ---")
+        for fd, cnt in first_div_counts.most_common():
+            lines.append(f"    {fd:<38} : {cnt:3d} shaders")
+
+        lines.append("")
+        lines.append("  --- Stage 1 Ledger: Per-Stage Layer Summary (Mean IED / Mean Sim%) ---")
+        for st in sorted(stage_groups):
+            srows = stage_groups[st]
+            parts = []
+            for ltag in ("LIR2LLVM:lir2llvm", "NEWPM:DummyModulePassExit", "MIR:ValhallDAGToDAGISel", "ISA:FinalISA"):
+                vs = [r["passes"][ltag] for r in srows if ltag in r["passes"]]
+                if vs:
+                    parts.append(f"{ltag.split(':')[0]}={statistics.mean(v['ied'] for v in vs):.1f}({statistics.mean(v['sim_pct'] for v in vs):.0f}%)")
+            lines.append(f"    {st:<10} (N={len(srows):2d}) | " + "  ".join(parts))
+
+        lines.append("")
+        lines.append("  --- Stage 1 Ledger: Top Opcode-Delta Pareto by Layer (|vm - r54| across corpus) ---")
+        ledger_pareto = {}
+        for ltag in ("LIR2LLVM:lir2llvm", "NEWPM:DummyModulePassExit", "MIR:ValhallDAGToDAGISel", "ISA:FinalISA"):
+            items = sorted(pareto[ltag].items(), key=lambda kv: kv[1][0], reverse=True)[:8]
+            ledger_pareto[ltag] = [{"op": op, "abs_delta": v[0], "net_delta": v[1], "shaders": v[2]} for op, v in items]
+            if items:
+                lines.append(f"    [{ltag}]")
+                for op, (ab, net, sc) in items:
+                    lines.append(f"      {op:<34} | abs={ab:5d} | net={net:+6d} | shaders={sc:3d}")
+
+        summary["ledger"] = {
+            "first_div_buckets": dict(first_div_counts),
+            "opcode_pareto": ledger_pareto,
+        }
+        if json_out:
+            Path(json_out).write_text(json.dumps(summary, indent=2), encoding="utf-8")
+
     return summary, "\n".join(lines)
 
 
@@ -516,6 +565,19 @@ def _index_pass_blocks(blocks: List[Tuple[str, CanonicalProgram]]) -> Dict[str, 
     return by_key
 
 
+
+def _opcode_deltas(r54_insts, vm_insts) -> Dict[str, int]:
+    """Return signed opcode count deltas (vm - r54) for non-zero diffs."""
+    from collections import Counter
+    c54 = Counter(ins.op for ins in r54_insts)
+    cvm = Counter(ins.op for ins in vm_insts)
+    out: Dict[str, int] = {}
+    for op in set(c54) | set(cvm):
+        d = cvm[op] - c54[op]
+        if d != 0:
+            out[op] = d
+    return out
+
 def _eval_shader_pass_gaps(
     paths: CompilerPaths,
     spv_path: str,
@@ -541,6 +603,7 @@ def _eval_shader_pass_gaps(
             return ""
 
     per_pass: Dict[str, Dict[str, float]] = {}
+    op_deltas: Dict[str, Dict[str, int]] = {}
 
     llvm_ck = [(l, p) for l, p, m in PASS_GAP_CHECKPOINTS if m == "llvm-ir"]
     llvm_keys = {norm_pass_key(canonicalize_pass_name(p)) for _, p in llvm_ck}
@@ -567,6 +630,8 @@ def _eval_shader_pass_gaps(
                 "ied": aln.ied, "op_ed": aln.op_ed, "field_ed": aln.field_ed,
                 "sim_pct": aln.similarity_pct, "r54_n": len(p54.insts), "vm_n": len(pvm.insts),
             }
+            if f"{layer}:{pname}" in ("LIR2LLVM:lir2llvm", "NEWPM:DummyModulePassExit", "MIR:ValhallDAGToDAGISel"):
+                op_deltas[f"{layer}:{pname}"] = _opcode_deltas(p54.insts, pvm.insts)
     del r54_llvm, vm_llvm
 
     mir_ck = [(l, p) for l, p, m in PASS_GAP_CHECKPOINTS if m == "isa-ir"]
@@ -594,6 +659,8 @@ def _eval_shader_pass_gaps(
                 "ied": aln.ied, "op_ed": aln.op_ed, "field_ed": aln.field_ed,
                 "sim_pct": aln.similarity_pct, "r54_n": len(p54.insts), "vm_n": len(pvm.insts),
             }
+            if f"{layer}:{pname}" in ("LIR2LLVM:lir2llvm", "NEWPM:DummyModulePassExit", "MIR:ValhallDAGToDAGISel"):
+                op_deltas[f"{layer}:{pname}"] = _opcode_deltas(p54.insts, pvm.insts)
     del r54_mir, vm_mir
 
     r54_isa = _index_pass_blocks(
@@ -615,8 +682,21 @@ def _eval_shader_pass_gaps(
             "ied": aln.ied, "op_ed": aln.op_ed, "field_ed": aln.field_ed,
             "sim_pct": aln.similarity_pct, "r54_n": len(p54.insts), "vm_n": len(pvm.insts),
         }
+        op_deltas["ISA:FinalISA"] = _opcode_deltas(p54.insts, pvm.insts)
 
-    return {"shader": os.path.basename(spv_path), "stage": stage, "passes": per_pass}
+    first_div = "EXACT"
+    for layer, pname, _ in PASS_GAP_CHECKPOINTS:
+        tag = f"{layer}:{pname}"
+        if tag in per_pass and per_pass[tag]["ied"] > 0.0:
+            first_div = tag
+            break
+    return {
+        "shader": os.path.basename(spv_path),
+        "stage": stage,
+        "first_div": first_div,
+        "passes": per_pass,
+        "op_deltas": op_deltas,
+    }
 
 
 def run_pass_gap_sweep(

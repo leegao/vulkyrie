@@ -408,6 +408,49 @@ int pass_mem2reg(cmpbep_pass_manager_context* pm_ctx) {
         }
     }
 
+    // Cross-block dead-store elimination for vertex entry-block constant-init ST_ATTRs
+    // unconditionally overwritten in every return block (no intervening output reads).
+    if (pm_ctx && pm_ctx->shader_ctx && pm_ctx->shader_ctx->stage == ShaderStage::Vertex && LIR.blocks.size() >= 2) {
+        std::vector<size_t> ExitBBs;
+        for (size_t bbi = 0; bbi < LIR.blocks.size(); ++bbi) {
+            bool HasRet = false;
+            for (const auto& N : LIR.blocks[bbi].nodes) {
+                if (!N.erased && N.op == cmpbe_op::RET) { HasRet = true; break; }
+            }
+            if (HasRet) ExitBBs.push_back(bbi);
+        }
+        if (!ExitBBs.empty()) {
+            std::unordered_set<uint64_t> MustWriteAllExits;
+            for (size_t ei = 0; ei < ExitBBs.size(); ++ei) {
+                std::unordered_set<uint64_t> WrittenHere;
+                for (const auto& N : LIR.blocks[ExitBBs[ei]].nodes) {
+                    if (!N.erased && N.op == cmpbe_op::ST_ATTR && N.args.size() == 1) {
+                        WrittenHere.insert(makeSlotKey(0x40000000u | N.sym_id, N.byte_offset));
+                    }
+                }
+                if (ei == 0) MustWriteAllExits = std::move(WrittenHere);
+                else {
+                    for (auto it = MustWriteAllExits.begin(); it != MustWriteAllExits.end();) {
+                        if (!WrittenHere.count(*it)) it = MustWriteAllExits.erase(it);
+                        else ++it;
+                    }
+                }
+            }
+            if (!MustWriteAllExits.empty()) {
+                auto& EntryBB = LIR.blocks[0];
+                for (auto& N : EntryBB.nodes) {
+                    if (N.erased || N.op != cmpbe_op::ST_ATTR || N.args.size() != 1) continue;
+                    uint64_t Key = makeSlotKey(0x40000000u | N.sym_id, N.byte_offset);
+                    if (!MustWriteAllExits.count(Key)) continue;
+                    const cmpbe_node* ValN = LIR.findNode(N.args[0]);
+                    if (ValN && (ValN->op == cmpbe_op::CONST_FLOAT || ValN->op == cmpbe_op::CONST_INT)) {
+                        N.erased = true;
+                    }
+                }
+            }
+        }
+    }
+
     applyLirReplacements(LIR, Repl);
     LIR.recomputeUseCounts();
     return 0;

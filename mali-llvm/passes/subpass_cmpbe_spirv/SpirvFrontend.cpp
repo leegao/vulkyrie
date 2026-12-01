@@ -2296,8 +2296,11 @@ int spirv_compile_shader(cmpbe_shader_context* ctx) {
                 SpvToNode[ResId] = appendNodeToBB(*CurBB, cmpbe_op::IABS, "iabs_" + std::to_string(ResId),
                                                   ResTyId, {SpvToNode[Words[PC + 5]]}, 0, ResId);
             } else if ((ExtOp == GLSL_Floor || ExtOp == GLSL_Round || ExtOp == GLSL_RoundEven || ExtOp == GLSL_Trunc) && WC >= 6) {
-                SpvToNode[ResId] = appendNodeToBB(*CurBB, cmpbe_op::FFLOOR, "ffloor_" + std::to_string(ResId),
+                const char* Pfx = (ExtOp == GLSL_Trunc) ? "ftrunc_" : ((ExtOp == GLSL_Floor) ? "ffloor_" : "fround_");
+                SpvToNode[ResId] = appendNodeToBB(*CurBB, cmpbe_op::FFLOOR, std::string(Pfx) + std::to_string(ResId),
                                                   ResTyId, {SpvToNode[Words[PC + 5]]}, 0, ResId);
+                if (ExtOp == GLSL_Trunc) CurBB->nodes.back().sub_pred = "trunc";
+                else if (ExtOp == GLSL_Round || ExtOp == GLSL_RoundEven) CurBB->nodes.back().sub_pred = "round";
             } else if (ExtOp == GLSL_Ceil && WC >= 6) {
                 SpvToNode[ResId] = appendNodeToBB(*CurBB, cmpbe_op::FCEIL, "fceil_" + std::to_string(ResId),
                                                   ResTyId, {SpvToNode[Words[PC + 5]]}, 0, ResId);

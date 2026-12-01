@@ -1335,7 +1335,7 @@ static void populateLLVMModuleFromLIR(const cmpbe_shader_context* ctx, mali::Mod
                 }
                 const char* Intr = (IsR54Compute && ResTy && ResTy->isFloatTy()) ? "llvm.fabs.f32" : "llvm.mali.fabs.f32";
                 if (N.op == cmpbe_op::FNEG)   Intr = "llvm.mali.fneg.f32";
-                else if (N.op == cmpbe_op::FFLOOR) Intr = "llvm.floor.f32";
+                else if (N.op == cmpbe_op::FFLOOR) Intr = (N.sub_pred == "trunc") ? "llvm.trunc.f32" : ((N.sub_pred == "round") ? "llvm.round.f32" : "llvm.floor.f32");
                 else if (N.op == cmpbe_op::FCEIL)  Intr = "llvm.ceil.f32";
                 else if (N.op == cmpbe_op::FFRACT) Intr = "llvm.mali.ffract.f32";
                 else if (N.op == cmpbe_op::FSQRT)  Intr = (!ctx->reference_r55p0 && ResTy && ResTy->isFloatTy()) ? "llvm.bifrost.sqrt.fast.f32" : "llvm.sqrt.f32";
