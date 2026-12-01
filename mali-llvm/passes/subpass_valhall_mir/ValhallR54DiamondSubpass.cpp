@@ -109,6 +109,9 @@ bool isR54DiamondSsaMir(const MachineFunction& MF) {
     for (const auto& MBB : MF.Blocks) {
         for (const auto& MI : MBB->Instrs) {
             if (!MI) continue;
+            if (MI->MirOpcode == "LD_PKA_i96" || MI->Mnemonic.find("LD_PKA.i96") == 0) {
+                return false;
+            }
             if (MI->MirOpcode == "PSEUDO_ATEST_XHX" || MI->MirOpcode == "ATEST" ||
                 MI->Mnemonic == "ATEST" || MI->Mnemonic.find("DISCARD") == 0) {
                 return false;

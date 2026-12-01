@@ -1746,6 +1746,27 @@ int spirv_compile_shader(cmpbe_shader_context* ctx) {
             SpvToNode[ResId] = TId;
             break;
         }
+        case OpImageQueryLod: {
+            uint32_t ResTyId = Words[PC + 1];
+            uint32_t ResId = Words[PC + 2];
+            uint32_t SampId = Words[PC + 3];
+            uint32_t CoordNode = SpvToNode[Words[PC + 4]];
+            std::vector<uint32_t> TexArgs = {CoordNode};
+            uint32_t SampNode = SampledImageSamplerNode.count(SampId) ? SampledImageSamplerNode[SampId] : 0;
+            if (SampNode != 0) TexArgs.push_back(SampNode);
+            uint32_t TexSymId = SampId;
+            if (SpvToNode.count(SampId)) {
+                if (const cmpbe_node* SN = ctx->lir.findNode(SpvToNode[SampId])) {
+                    if (SN->sym_id != 0) TexSymId = SN->sym_id;
+                }
+            }
+            uint32_t TId = appendNodeToBB(*CurBB, cmpbe_op::TEX_2D, "texlod_" + std::to_string(ResId),
+                                          ResTyId, std::move(TexArgs), TexSymId, ResId);
+            CurBB->nodes.back().sampler_node = SampNode;
+            CurBB->nodes.back().sub_pred = "tex_query_lod";
+            SpvToNode[ResId] = TId;
+            break;
+        }
         case OpImageFetch: {
             uint32_t ResTyId = Words[PC + 1];
             uint32_t ResId = Words[PC + 2];

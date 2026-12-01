@@ -1,6 +1,7 @@
 #include "ValhallR54MirSubpasses.h"
 #include "ValhallR54MultiBlockSubpass.h"
 #include "ValhallR54DiamondSubpass.h"
+#include "ValhallR54QuadDiamondSubpass.h"
 #include "ValhallR54SingleBlockDiscardSubpass.h"
 #include "ValhallR54ComputeSubpass.h"
 
@@ -114,6 +115,7 @@ bool isR54FragmentTexBlendPattern(const MachineFunction& MF) {
 bool materializeR54SsaMirAtISel(MachineFunction& MF) {
     if (isR54MultiBlockFragTexBlendPattern(MF)) return materializeR54MultiBlockSsaMirAtISel(MF);
     if (isR54DiamondFragTexBlendPattern(MF)) return materializeR54DiamondSsaMirAtISel(MF);
+    if (isR54QuadDiamondFragTexBlendPattern(MF)) return materializeR54QuadDiamondSsaMirAtISel(MF);
     if (isR54SingleBlockDiscardFragPattern(MF)) return materializeR54SingleBlockDiscardSsaMirAtISel(MF);
     if (isR54ComputeSsboPattern(MF)) return materializeR54ComputeSsaMirAtISel(MF);
     if (!isR54FragmentTexBlendPattern(MF)) return false;
@@ -426,6 +428,7 @@ bool materializeR54SsaMirAtISel(MachineFunction& MF) {
 bool runR54ShrinkSamplePosAndPreTexCombine(MachineFunction& MF) {
     if (!MF.UseR54MirMode || MF.Blocks.empty()) return false;
     if (isR54DiamondSsaMir(MF)) return runR54DiamondPreTexCombine(MF);
+    if (isR54QuadDiamondSsaMir(MF)) return runR54QuadDiamondPreTexCombine(MF);
     if (isR54SingleBlockDiscardSsaMir(MF)) return runR54SingleBlockDiscardPreTexCombine(MF);
     if (MF.Blocks.size() == 3) return runR54MultiBlockPreTexCombine(MF);
     if (isR54ComputeSsaMir(MF)) return runR54ComputePreTexCombine(MF);
@@ -531,12 +534,14 @@ bool foldAndEraseSubregCopiesR54(MachineFunction& MF) {
         }
     }
     if (isR54DiamondSsaMir(MF)) Changed |= runR54DiamondMachineOptimizeCleanup(MF);
+    if (isR54QuadDiamondSsaMir(MF)) Changed |= runR54QuadDiamondMachineOptimizeCleanup(MF);
     return Changed;
 }
 
 bool runR54ConstCSE(MachineFunction& MF) {
     if (!MF.UseR54MirMode) return false;
     if (isR54DiamondSsaMir(MF)) return runR54DiamondConstCSE(MF);
+    if (isR54QuadDiamondSsaMir(MF)) return runR54QuadDiamondConstCSE(MF);
     bool Changed = false;
     std::unordered_map<uint32_t, uint32_t> EntrySeenImm;
     for (size_t bi = 0; bi < MF.Blocks.size(); ++bi) {
@@ -573,6 +578,7 @@ bool runR54ConstCSE(MachineFunction& MF) {
 bool runR54UpdateMode(MachineFunction& MF) {
     if (!MF.UseR54MirMode || MF.Blocks.empty()) return false;
     if (isR54DiamondSsaMir(MF)) return runR54DiamondUpdateMode(MF);
+    if (isR54QuadDiamondSsaMir(MF)) return runR54QuadDiamondUpdateMode(MF);
     if (isR54SingleBlockDiscardSsaMir(MF)) return runR54SingleBlockDiscardUpdateMode(MF);
     if (MF.Blocks.size() >= 2) return runR54MultiBlockUpdateMode(MF);
     auto& MBB = MF.Blocks[0];
@@ -678,6 +684,7 @@ bool runR54SmallConstantPropagation(MachineFunction& MF) {
 bool runR54GlobalConstProp(MachineFunction& MF) {
     if (!MF.UseR54MirMode || MF.Blocks.empty()) return false;
     if (isR54DiamondSsaMir(MF)) return runR54DiamondGlobalConstProp(MF);
+    if (isR54QuadDiamondSsaMir(MF)) return runR54QuadDiamondGlobalConstProp(MF);
     if (isR54SingleBlockDiscardSsaMir(MF)) return runR54SingleBlockDiscardGlobalConstProp(MF);
     if (MF.Blocks.size() >= 2) return runR54MultiBlockGlobalConstProp(MF);
     if (isR54ComputeSsaMir(MF)) return runR54ComputeGlobalConstProp(MF);
@@ -752,6 +759,7 @@ bool runR54GlobalConstProp(MachineFunction& MF) {
 bool runR54ExpandBlend(MachineFunction& MF) {
     if (!MF.UseR54MirMode || MF.Blocks.empty()) return false;
     if (isR54DiamondSsaMir(MF)) return runR54DiamondExpandBlend(MF);
+    if (isR54QuadDiamondSsaMir(MF)) return runR54QuadDiamondExpandBlend(MF);
     if (isR54SingleBlockDiscardSsaMir(MF)) return runR54SingleBlockDiscardExpandBlend(MF);
     if (MF.Blocks.size() >= 2) return runR54MultiBlockExpandBlend(MF);
     bool Changed = false;
@@ -802,6 +810,7 @@ bool runR54ExpandBlend(MachineFunction& MF) {
 bool coalesceR54MirPreRegAllocPatch(MachineFunction& MF) {
     if (!MF.UseR54MirMode || MF.Blocks.empty()) return false;
     if (isR54DiamondSsaMir(MF)) return coalesceR54DiamondPostRA(MF);
+    if (isR54QuadDiamondSsaMir(MF)) return coalesceR54QuadDiamondPostRA(MF);
     if (isR54SingleBlockDiscardSsaMir(MF)) return coalesceR54SingleBlockDiscardPostRA(MF);
     if (MF.Blocks.size() >= 3) return coalesceR54MultiBlockPostRA(MF);
     if (isR54ComputeSsaMir(MF)) return coalesceR54ComputePostRA(MF);
@@ -877,6 +886,7 @@ bool coalesceR54MirPreRegAllocPatch(MachineFunction& MF) {
 bool finalizeR54MirOpcodes(MachineFunction& MF) {
     if (!MF.UseR54MirMode) return false;
     if (isR54DiamondSsaMir(MF)) return finalizeR54DiamondMirAndIsa(MF);
+    if (isR54QuadDiamondSsaMir(MF)) return finalizeR54QuadDiamondMirAndIsa(MF);
     if (isR54SingleBlockDiscardSsaMir(MF)) return finalizeR54SingleBlockDiscardMirAndIsa(MF);
     if (MF.Blocks.size() >= 3) return finalizeR54MultiBlockMirAndIsa(MF);
     if (isR54ComputeSsaMir(MF)) return finalizeR54ComputeMirAndIsa(MF);

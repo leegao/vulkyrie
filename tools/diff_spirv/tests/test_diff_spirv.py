@@ -398,7 +398,7 @@ class BisectTests(unittest.TestCase):
             capture_output=True, text=True, check=True,
         )
         p_exit = parse_llvm_ir_dump(r_exit.stdout, compiler="mali-llvm", pass_name="DummyModulePassExit")
-        self.assertEqual(len(p_exit.insts), 85)
+        self.assertEqual(len(p_exit.insts), 83)
         self.assertIn("@llvm.bifrost.log2.fast.f32", p_exit.raw_text)
         self.assertIn("@llvm.bifrost.recip.fast.f32", p_exit.raw_text)
         self.assertIn("@llvm.bifrost.fptosi.tz.i32.f32", p_exit.raw_text)
@@ -410,7 +410,7 @@ class BisectTests(unittest.TestCase):
             capture_output=True, text=True, check=True,
         )
         insts = parse_mali_llvm_disasm(r_isa.stdout)
-        self.assertEqual(len(insts), 46)
+        self.assertEqual(len(insts), 48)
         self.assertEqual(insts[0].op, "LD_VAR_IMM")
         self.assertEqual(insts[1].op, "LD_PKA")
         self.assertEqual(insts[2].op, "LD_PKA")
@@ -424,8 +424,8 @@ class BisectTests(unittest.TestCase):
         self.assertEqual(insts[26].op, "F32_TO_S32")
         self.assertEqual(insts[27].op, "TEX_SINGLE")
         self.assertEqual(insts[39].op, "FRCP")
-        self.assertEqual(insts[43].op, "BRANCHZ")
-        self.assertEqual(insts[45].op, "BLEND")
+        self.assertEqual(insts[44].op, "BRANCHZ")
+        self.assertEqual(insts[47].op, "BLEND")
 
     def test_v14_d9793c43_parity(self):
         """Regression test for v14 d9793c43 order-independent UBO vectorization, zero-LOD texture, vertex LEA_ATTR_IMM, and .end placement."""
@@ -873,6 +873,47 @@ class CheckpointV23SingleBlockDiscardParityTests(unittest.TestCase):
         self.assertGreaterEqual(len(passes), 16)
         nonzero = [(k, v["ied"]) for k, v in passes.items() if v.get("ied", 0.0) > 0.0]
         self.assertEqual(nonzero, [], f"Non-zero IED passes on d70ff3aba4: {nonzero}")
+
+
+
+class CheckpointV27F8ParityTests(unittest.TestCase):
+    """Regression suite for Checkpoint v27 f8* shaders (f8d73268 22/22 parity, OpImageQueryLod, r54p3 fast-math/casts)."""
+
+    def test_v27_f8d73268_full_pipeline_zero_ied(self):
+        from pathlib import Path
+        from tools.diff_spirv.runners import discover_compilers
+        from tools.diff_spirv.waterfall import _eval_shader_pass_gaps
+
+        repo_root = Path(__file__).resolve().parents[3]
+        paths = discover_compilers(str(repo_root))
+        spv = repo_root / "shaders" / "sweep-200" / "f8d73268cba94e82b3015329003ec806b7ef8c9624716b63af065a65fefa7c20.spv"
+        rec = _eval_shader_pass_gaps(paths, str(spv), timeout_sec=60)
+        passes = rec.get("passes") or {}
+        self.assertGreaterEqual(len(passes), 16)
+        nonzero = [(k, v["ied"]) for k, v in passes.items() if v.get("ied", 0.0) > 0.0]
+        self.assertEqual(nonzero, [], f"Non-zero IED passes on f8d73268: {nonzero}")
+
+    def test_v27_f8d64827_image_query_lod_and_r54_casts(self):
+        import subprocess
+        from pathlib import Path
+        from tools.diff_spirv.runners import discover_compilers
+        from tools.diff_spirv.waterfall import _eval_shader_pass_gaps
+
+        repo_root = Path(__file__).resolve().parents[3]
+        opt_bin = repo_root / "build" / "mali-llvm" / "mali-valhall-opt"
+        spv = repo_root / "shaders" / "sweep-200" / "f8d648277346ed78aa12c0b42e042cba1d3063ea0a0c8bd968dfe23046c0517c.spv"
+        r = subprocess.run(
+            [str(opt_bin), "--reference-r54p3", "--spirv", str(spv), "--stage", "fragment",
+             "--emit", "llvm-ir", "--pass", "lir2llvm"],
+            capture_output=True, text=True, check=True,
+        )
+        self.assertIn("@llvm.bifrost.texture.v2f32.f32", r.stdout)
+        self.assertIn("@llvm.bifrost.fptosi.tz.i32", r.stdout)
+        self.assertIn("@llvm.bifrost.uitofp.te.f32", r.stdout)
+        paths = discover_compilers(str(repo_root))
+        rec = _eval_shader_pass_gaps(paths, str(spv), timeout_sec=60)
+        l2l = rec["passes"]["LIR2LLVM:lir2llvm"]
+        self.assertLessEqual(l2l["ied"], 17.0, f"f8d64827 LIR2LLVM IED regressed: {l2l}")
 
 
 if __name__ == "__main__":

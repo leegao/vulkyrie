@@ -1338,19 +1338,19 @@ static void populateLLVMModuleFromLIR(const cmpbe_shader_context* ctx, mali::Mod
                 else if (N.op == cmpbe_op::FFLOOR) Intr = "llvm.floor.f32";
                 else if (N.op == cmpbe_op::FCEIL)  Intr = "llvm.ceil.f32";
                 else if (N.op == cmpbe_op::FFRACT) Intr = "llvm.mali.ffract.f32";
-                else if (N.op == cmpbe_op::FSQRT)  Intr = "llvm.sqrt.f32";
-                else if (N.op == cmpbe_op::FRSQ)   Intr = (IsR54Compute && ResTy && ResTy->isFloatTy()) ? "llvm.bifrost.rsqrt.fast.f32" : "llvm.mali.frsq.f32";
-                else if (N.op == cmpbe_op::FEXP2)  Intr = (IsR54Compute && ResTy && ResTy->isFloatTy())
+                else if (N.op == cmpbe_op::FSQRT)  Intr = (!ctx->reference_r55p0 && ResTy && ResTy->isFloatTy()) ? "llvm.bifrost.sqrt.fast.f32" : "llvm.sqrt.f32";
+                else if (N.op == cmpbe_op::FRSQ)   Intr = (!ctx->reference_r55p0 && ResTy && ResTy->isFloatTy()) ? "llvm.bifrost.rsqrt.fast.f32" : "llvm.mali.frsq.f32";
+                else if (N.op == cmpbe_op::FEXP2)  Intr = (!ctx->reference_r55p0 && ResTy && ResTy->isFloatTy())
                                                                ? "llvm.bifrost.exp2.fast.f32" : "llvm.exp2.f32";
                 else if (N.op == cmpbe_op::FLOG2)  Intr = (!ctx->reference_r55p0 && ResTy && ResTy->isFloatTy())
                                                                ? "llvm.bifrost.log2.fast.f32" : "llvm.log2.f32";
-                else if (N.op == cmpbe_op::FSIN)   Intr = (IsR54Compute && ResTy && ResTy->isFloatTy()) ? "llvm.bifrost.sin.gles.f32" : "llvm.sin.f32";
-                else if (N.op == cmpbe_op::FCOS)   Intr = (IsR54Compute && ResTy && ResTy->isFloatTy())
+                else if (N.op == cmpbe_op::FSIN)   Intr = (!ctx->reference_r55p0 && ResTy && ResTy->isFloatTy()) ? "llvm.bifrost.sin.gles.f32" : "llvm.sin.f32";
+                else if (N.op == cmpbe_op::FCOS)   Intr = (!ctx->reference_r55p0 && ResTy && ResTy->isFloatTy())
                                                                ? "llvm.bifrost.cos.gles.f32" : "llvm.cos.f32";
                 auto I = std::make_unique<Instruction>("call", N.name, ResTy);
                 I->IntrinsicName = Intr;
-                if (((N.op == cmpbe_op::FLOG2 && !ctx->reference_r55p0) ||
-                     ((N.op == cmpbe_op::FEXP2 || N.op == cmpbe_op::FCOS || N.op == cmpbe_op::FSIN || N.op == cmpbe_op::FRSQ || N.op == cmpbe_op::FFLOOR || N.op == cmpbe_op::FABS) && IsR54Compute)) &&
+                if (((!ctx->reference_r55p0 && (N.op == cmpbe_op::FLOG2 || N.op == cmpbe_op::FSQRT || N.op == cmpbe_op::FRSQ || N.op == cmpbe_op::FEXP2 || N.op == cmpbe_op::FCOS || N.op == cmpbe_op::FSIN)) ||
+                     ((N.op == cmpbe_op::FFLOOR || N.op == cmpbe_op::FABS) && IsR54Compute)) &&
                     ResTy && ResTy->isFloatTy()) {
                     I->FastMathNSZ = true;
                     I->FastMathContract = !N.no_contraction;
@@ -1844,8 +1844,8 @@ static void populateLLVMModuleFromLIR(const cmpbe_shader_context* ctx, mali::Mod
                         break;
                     }
                 }
-                if (IsR54Compute && (N.op == cmpbe_op::CAST_F2S || N.op == cmpbe_op::CAST_F2U) && !N.args.empty() &&
-                    ResTy && (ResTy->isIntegerTy(32) || (ResTy->isVectorTy() && ResTy->getNumElements() == 2 && ResTy->getElementType() && ResTy->getElementType()->isIntegerTy(16)))) {
+                if (!ctx->reference_r55p0 && (N.op == cmpbe_op::CAST_F2S || N.op == cmpbe_op::CAST_F2U) && !N.args.empty() &&
+                    ResTy && (ResTy->isIntegerTy(32) || (IsR54Compute && ResTy->isVectorTy() && ResTy->getNumElements() == 2 && ResTy->getElementType() && ResTy->getElementType()->isIntegerTy(16)))) {
                     Value* SrcV = getValOrDefault(N.args[0]);
                     auto CallI = std::make_unique<Instruction>("call", N.name, ResTy);
                     const char* Sfx = ResTy->isVectorTy() ? ".v2i16" : ".i32";
@@ -1854,8 +1854,8 @@ static void populateLLVMModuleFromLIR(const cmpbe_shader_context* ctx, mali::Mod
                     NodeToVal[N.id] = BB->appendInst(std::move(CallI));
                     break;
                 }
-                if (IsR54Compute && (N.op == cmpbe_op::CAST_S2F || N.op == cmpbe_op::CAST_U2F) && !N.args.empty() &&
-                    ResTy && (ResTy->isFloatTy() || (ResTy->isVectorTy() && ResTy->getNumElements() == 2 && ResTy->getElementType() && ResTy->getElementType()->isHalfTy()))) {
+                if (!ctx->reference_r55p0 && (N.op == cmpbe_op::CAST_S2F || N.op == cmpbe_op::CAST_U2F) && !N.args.empty() &&
+                    ResTy && (ResTy->isFloatTy() || (IsR54Compute && ResTy->isVectorTy() && ResTy->getNumElements() == 2 && ResTy->getElementType() && ResTy->getElementType()->isHalfTy()))) {
                     Value* SrcV = getValOrDefault(N.args[0]);
                     bool MatchScalar = (ResTy->isFloatTy() && SrcV && SrcV->getType() && SrcV->getType()->isIntegerTy(32));
                     bool MatchV2i16 = (ResTy->isVectorTy() && SrcV && SrcV->getType() && SrcV->getType()->isVectorTy() &&
@@ -2297,25 +2297,66 @@ static void populateLLVMModuleFromLIR(const cmpbe_shader_context* ctx, mali::Mod
                                     }
                                 }
                                 if (!Packed) {
+                                // Sink ExistingBlend (and its blend descriptor) to the end of BB
+                                // so all 4 lane producers strictly dominate the packed blend vector.
+                                auto sinkToEnd = [&](Instruction* Target) {
+                                    if (!Target || Target->Parent != BB) return;
+                                    for (size_t idx = 0; idx < BB->InstList.size(); ++idx) {
+                                        if (BB->InstList[idx].get() == Target) {
+                                            auto UP = std::move(BB->InstList[idx]);
+                                            BB->InstList.erase(BB->InstList.begin() + static_cast<ptrdiff_t>(idx));
+                                            BB->InstList.push_back(std::move(UP));
+                                            break;
+                                        }
+                                    }
+                                };
+                                if (ExistingBlend->getNumOperands() >= 2) {
+                                    if (auto* BDescI = dynamic_cast<Instruction*>(ExistingBlend->getOperand(1))) {
+                                        sinkToEnd(BDescI);
+                                    }
+                                }
+                                sinkToEnd(ExistingBlend);
+
                                 Type* V1F32 = Type::getFixedVectorTy(F32, 1);
                                 Value* Parts[4] = {nullptr, nullptr, nullptr, nullptr};
                                 for (int k = 0; k < 4; ++k) {
-                                    auto Ins1 = std::make_unique<Instruction>("insertelement", "blend.ins." + std::to_string(k), V1F32);
-                                    Ins1->addOperand(F->getOrCreateUndef(V1F32));
-                                    Ins1->addOperand(Lanes[k]);
-                                    Ins1->addOperand(F->getOrCreateConstInt(0, I32));
-                                    Value* V1P = BB->insertBefore(ExistingBlend, std::move(Ins1));
+                                    // Match r54p3: when a lane is a single-use extractelement from a
+                                    // <4 x float> vector (e.g. ld.var), widen directly via shufflevector.
+                                    bool DirectVecWiden = false;
+                                    if (auto* ExtI = dynamic_cast<Instruction*>(Lanes[k])) {
+                                        if (ExtI->OpcodeName == "extractelement" && ExtI->getNumOperands() >= 2 &&
+                                            ExtI->getOperand(0) && ExtI->getOperand(0)->getType() &&
+                                            ExtI->getOperand(0)->getType()->isVectorTy() &&
+                                            ExtI->getOperand(0)->getType()->getNumElements() == 4 &&
+                                            ExtI->getOperand(1)->IsConstant && ExtI->users().empty()) {
+                                            int SrcLane = static_cast<int>(ExtI->getOperand(1)->ConstInt);
+                                            auto Shuf4 = std::make_unique<Instruction>("shufflevector", "blend.widen." + std::to_string(k), V4F32);
+                                            Shuf4->addOperand(ExtI->getOperand(0));
+                                            Shuf4->addOperand(F->getOrCreateUndef(V4F32));
+                                            Shuf4->ShuffleMask = {-1, -1, -1, -1};
+                                            Shuf4->ShuffleMask[k] = SrcLane;
+                                            Parts[k] = BB->insertBefore(ExistingBlend, std::move(Shuf4));
+                                            DirectVecWiden = true;
+                                        }
+                                    }
+                                    if (!DirectVecWiden) {
+                                        auto Ins1 = std::make_unique<Instruction>("insertelement", "blend.ins." + std::to_string(k), V1F32);
+                                        Ins1->addOperand(F->getOrCreateUndef(V1F32));
+                                        Ins1->addOperand(Lanes[k]);
+                                        Ins1->addOperand(F->getOrCreateConstInt(0, I32));
+                                        Value* V1P = BB->insertBefore(ExistingBlend, std::move(Ins1));
 
-                                    auto Shuf4 = std::make_unique<Instruction>("shufflevector", "blend.widen." + std::to_string(k), V4F32);
-                                    Shuf4->addOperand(V1P);
-                                    Shuf4->addOperand(F->getOrCreateUndef(V1F32));
-                                    Shuf4->ShuffleMask = {
-                                        (k == 0) ? 0 : -1,
-                                        (k == 1) ? 0 : -1,
-                                        (k == 2) ? 0 : -1,
-                                        (k == 3) ? 0 : -1
-                                    };
-                                    Parts[k] = BB->insertBefore(ExistingBlend, std::move(Shuf4));
+                                        auto Shuf4 = std::make_unique<Instruction>("shufflevector", "blend.widen." + std::to_string(k), V4F32);
+                                        Shuf4->addOperand(V1P);
+                                        Shuf4->addOperand(F->getOrCreateUndef(V1F32));
+                                        Shuf4->ShuffleMask = {
+                                            (k == 0) ? 0 : -1,
+                                            (k == 1) ? 0 : -1,
+                                            (k == 2) ? 0 : -1,
+                                            (k == 3) ? 0 : -1
+                                        };
+                                        Parts[k] = BB->insertBefore(ExistingBlend, std::move(Shuf4));
+                                    }
                                 }
                                 auto M01 = std::make_unique<Instruction>("shufflevector", "blend.m01", V4F32);
                                 M01->addOperand(Parts[0]);

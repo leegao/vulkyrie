@@ -66,6 +66,128 @@ Instruction* lowerTextureSample(
     Type* I64 = Type::getInt64Ty(LC);
     Type* V4F32 = Type::getVectorTy(F32, 4);
 
+    if (!Ctx->reference_r55p0 && Node.op == cmpbe::cmpbe_op::TEX_2D &&
+        Node.sub_pred == "tex_query_lod" && !Args.empty() && Args[0] &&
+        Args[0]->getType() && Args[0]->getType()->isVectorTy()) {
+        Type* I8 = Type::getInt8Ty(LC);
+        Type* I16 = Type::getInt16Ty(LC);
+        Type* I1 = Type::getInt1Ty(LC);
+        Type* F16 = Type::getHalfTy(LC);
+        Type* V2F32 = Type::getVectorTy(F32, 2);
+        Type* V4I16 = Type::getVectorTy(I16, 4);
+        Value* CoordVec = Args[0];
+
+        auto Coord4 = std::make_unique<Instruction>("shufflevector", Node.name + ".c4", V4F32);
+        Coord4->addOperand(CoordVec);
+        Coord4->addOperand(F->getOrCreateUndef(CoordVec->getType()));
+        Coord4->ShuffleMask = {0, 1, 0, 0};
+        BB->appendInst(std::move(Coord4));
+
+        auto ExtU = std::make_unique<Instruction>("extractelement", Node.name + ".u", F32);
+        ExtU->addOperand(CoordVec);
+        ExtU->addOperand(F->getOrCreateConstInt(0, I32));
+        Value* UVal = BB->appendInst(std::move(ExtU));
+
+        auto ExtV = std::make_unique<Instruction>("extractelement", Node.name + ".v", F32);
+        ExtV->addOperand(CoordVec);
+        ExtV->addOperand(F->getOrCreateConstInt(1, I32));
+        Value* VVal = BB->appendInst(std::move(ExtV));
+
+        auto TexCall = std::make_unique<Instruction>("call", Node.name + ".raw", V2F32);
+        TexCall->IntrinsicName = "llvm.bifrost.texture.v2f32.f32";
+        TexCall->addOperand(UVal);
+        TexCall->addOperand(VVal);
+        TexCall->addOperand(F->getOrCreateConstInt(68174080, I64));
+        TexCall->addOperand(F->getOrCreateConstInt(static_cast<int64_t>(Node.sym_id), I32));
+        TexCall->addOperand(F->getOrCreateConstInt(static_cast<int64_t>(Node.sym_id), I32));
+        attachTextureMetadata(TexCall.get(), Ctx, Node);
+        Value* RawV2 = BB->appendInst(std::move(TexCall));
+
+        auto Bc64 = std::make_unique<Instruction>("bitcast", Node.name + ".i64", I64);
+        Bc64->addOperand(RawV2);
+        Value* V64 = BB->appendInst(std::move(Bc64));
+
+        auto BcV4i16 = std::make_unique<Instruction>("bitcast", Node.name + ".v4i16", V4I16);
+        BcV4i16->addOperand(V64);
+        Value* V16Vec = BB->appendInst(std::move(BcV4i16));
+
+        auto ExtL0 = std::make_unique<Instruction>("extractelement", Node.name + ".l0i16", I16);
+        ExtL0->addOperand(V16Vec);
+        ExtL0->addOperand(F->getOrCreateConstInt(0, I32));
+        Value* L0I16 = BB->appendInst(std::move(ExtL0));
+
+        auto Sitofp = std::make_unique<Instruction>("call", Node.name + ".l0f16", F16);
+        Sitofp->IntrinsicName = "llvm.bifrost.sitofp.te.f16";
+        Sitofp->addOperand(L0I16);
+        Value* L0F16 = BB->appendInst(std::move(Sitofp));
+
+        auto Fpext = std::make_unique<Instruction>("fpext", Node.name + ".l0f32", F32);
+        Fpext->addOperand(L0F16);
+        Value* L0F32 = BB->appendInst(std::move(Fpext));
+
+        auto Scale = std::make_unique<Instruction>("fmul", Node.name + ".lod", F32);
+        Scale->addOperand(L0F32);
+        Scale->addOperand(F->getOrCreateConstFloat(0.00390625, F32));
+        Value* LodScaled = BB->appendInst(std::move(Scale));
+
+        auto PlusHalf = std::make_unique<Instruction>("fadd", Node.name + ".phalf", F32);
+        PlusHalf->addOperand(LodScaled);
+        PlusHalf->addOperand(F->getOrCreateConstFloat(0.5, F32));
+        Value* LodHalf = BB->appendInst(std::move(PlusHalf));
+
+        auto CeilCall = std::make_unique<Instruction>("call", Node.name + ".ceil", F32);
+        CeilCall->IntrinsicName = "llvm.ceil.f32";
+        CeilCall->addOperand(LodHalf);
+        Value* LodCeil = BB->appendInst(std::move(CeilCall));
+
+        auto LdMode = std::make_unique<Instruction>("call", Node.name + ".mode", I8);
+        LdMode->IntrinsicName = "llvm.bifrost.ld.uniform.i8";
+        LdMode->addOperand(F->getOrCreateConstInt(4, I32));
+        LdMode->addOperand(F->getOrCreateConstInt(16384, I32));
+        LdMode->addOperand(F->getOrCreateConstInt(1, I32));
+        Value* ModeByte = BB->appendInst(std::move(LdMode));
+
+        auto ShMode = std::make_unique<Instruction>("lshr", Node.name + ".msh", I8);
+        ShMode->addOperand(ModeByte);
+        ShMode->addOperand(F->getOrCreateConstInt(6, I8));
+        Value* ModeBits = BB->appendInst(std::move(ShMode));
+
+        auto IsMode1 = std::make_unique<Instruction>("icmp", Node.name + ".ism1", I1);
+        IsMode1->CmpPredicate = "eq";
+        IsMode1->addOperand(ModeBits);
+        IsMode1->addOperand(F->getOrCreateConstInt(1, I8));
+        Value* Cmp1 = BB->appendInst(std::move(IsMode1));
+
+        auto Sel1 = std::make_unique<Instruction>("select", Node.name + ".sel1", F32);
+        Sel1->addOperand(Cmp1);
+        Sel1->addOperand(F->getOrCreateConstFloat(0.0, F32));
+        Sel1->addOperand(LodScaled);
+        Value* S1Val = BB->appendInst(std::move(Sel1));
+
+        auto IsMode0 = std::make_unique<Instruction>("icmp", Node.name + ".ism0", I1);
+        IsMode0->CmpPredicate = "eq";
+        IsMode0->addOperand(ModeBits);
+        IsMode0->addOperand(F->getOrCreateConstInt(0, I8));
+        Value* Cmp0 = BB->appendInst(std::move(IsMode0));
+
+        auto CeilM1 = std::make_unique<Instruction>("fadd", Node.name + ".cm1", F32);
+        CeilM1->addOperand(LodCeil);
+        CeilM1->addOperand(F->getOrCreateConstFloat(-1.0, F32));
+        Value* CM1Val = BB->appendInst(std::move(CeilM1));
+
+        auto Sel0 = std::make_unique<Instruction>("select", Node.name + ".lod0", F32);
+        Sel0->addOperand(Cmp0);
+        Sel0->addOperand(CM1Val);
+        Sel0->addOperand(S1Val);
+        Value* FinalLod0 = BB->appendInst(std::move(Sel0));
+
+        auto Pack0 = std::make_unique<Instruction>("insertelement", Node.name, V2F32);
+        Pack0->addOperand(F->getOrCreateUndef(V2F32));
+        Pack0->addOperand(FinalLod0);
+        Pack0->addOperand(F->getOrCreateConstInt(0, I32));
+        return BB->appendInst(std::move(Pack0));
+    }
+
     bool UseR54ConvForm =
         !Ctx->reference_r55p0 &&
         Node.op == cmpbe::cmpbe_op::TEX_2D &&

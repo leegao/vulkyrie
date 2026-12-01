@@ -142,6 +142,59 @@ static bool isPowerOfTwoMinusOne(int64_t v, unsigned& widthOut) {
 
 PreservedAnalyses MaliIC::run(Function& F, FunctionAnalysisManager& FAM) {
     bool ComputeIcChanged = false;
+    // Systemic boolean-NOT folding: xor i1 (icmp <pred> a, b), true -> icmp <inv_pred> a, b
+    if (!F.ReferenceR55p0) {
+        auto invertIcmpPred = [](const std::string& P) -> std::string {
+            if (P == "eq") return "ne";
+            if (P == "ne") return "eq";
+            if (P == "slt") return "sge";
+            if (P == "sge") return "slt";
+            if (P == "sgt") return "sle";
+            if (P == "sle") return "sgt";
+            if (P == "ult") return "uge";
+            if (P == "uge") return "ult";
+            if (P == "ugt") return "ule";
+            if (P == "ule") return "ugt";
+            return "";
+        };
+        for (auto& BB : F.Blocks) {
+            std::vector<Instruction*> DeadXors;
+            for (auto& IPtr : BB->InstList) {
+                Instruction* XorI = IPtr.get();
+                if (XorI->OpcodeName == "xor" && XorI->Operands.size() == 2 &&
+                    XorI->getType() && XorI->getType()->isIntegerTy(1)) {
+                    Value* Op0 = XorI->Operands[0];
+                    Value* Op1 = XorI->Operands[1];
+                    Instruction* CmpI = nullptr;
+                    if (Op1 && Op1->IsConstant && (Op1->ConstInt == 1 || Op1->ConstInt == -1)) {
+                        CmpI = dynamic_cast<Instruction*>(Op0);
+                    } else if (Op0 && Op0->IsConstant && (Op0->ConstInt == 1 || Op0->ConstInt == -1)) {
+                        CmpI = dynamic_cast<Instruction*>(Op1);
+                    }
+                    if (CmpI && CmpI->OpcodeName == "icmp" && CmpI->users().size() == 1 && CmpI->users()[0] == XorI) {
+                        std::string Inv = invertIcmpPred(CmpI->CmpPredicate);
+                        if (!Inv.empty()) {
+                            CmpI->CmpPredicate = Inv;
+                            XorI->doRAUW(CmpI);
+                            DeadXors.push_back(XorI);
+                            ComputeIcChanged = true;
+                        }
+                    }
+                }
+            }
+            for (Instruction* Dead : DeadXors) {
+                for (auto it = BB->InstList.begin(); it != BB->InstList.end(); ++it) {
+                    if (it->get() == Dead) {
+                        for (Value* Op : Dead->Operands) {
+                            if (Op) Op->removeUser(Dead);
+                        }
+                        BB->InstList.erase(it);
+                        break;
+                    }
+                }
+            }
+        }
+    }
     if (!F.ReferenceR55p0 && F.StageKind == "compute") {
         auto isPow2Const = [](Value* V, int64_t& ShiftOut) -> bool {
             if (!V || !V->IsConstant || V->ConstInt <= 1) return false;

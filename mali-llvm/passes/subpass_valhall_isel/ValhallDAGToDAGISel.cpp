@@ -1030,10 +1030,17 @@ bool ValhallDAGToDAGISel::runOnMachineFunction(MachineFunction& MF) {
                     MI->addOperand(MachineOperand::CreateReg(Dst, true));
                     MI->addOperand(lowerValueOperand(I->getOperand(0), MF, VRegMap));
                     MBB->Instrs.push_back(std::move(MI));
-                } else if (Intr.find("llvm.bifrost.fptosi.tz") == 0 && I->getNumOperands() >= 1) {
+                } else if ((Intr.find("llvm.bifrost.fptosi.tz") == 0 || Intr.find("llvm.bifrost.fptoui.tz") == 0 ||
+                            Intr.find("llvm.bifrost.sitofp.te") == 0 || Intr.find("llvm.bifrost.uitofp.te") == 0) &&
+                           I->getNumOperands() >= 1) {
                     uint32_t Dst = MF.createVirtualRegister();
                     VRegMap[I] = Dst;
-                    auto MI = std::make_unique<MachineInstr>(0x3D0, "F32_TO_S32.rtz");
+                    std::string Mnem = "F32_TO_S32.rtz";
+                    uint32_t Opc = 0x3D0;
+                    if (Intr.find("fptoui") != std::string::npos) { Mnem = "F32_TO_U32.rtz"; Opc = 0x3D2; }
+                    else if (Intr.find("sitofp") != std::string::npos) { Mnem = (Intr.find("f16") != std::string::npos) ? "S16_TO_F16" : "S32_TO_F32"; Opc = 0x3D4; }
+                    else if (Intr.find("uitofp") != std::string::npos) { Mnem = (Intr.find("f16") != std::string::npos) ? "U16_TO_F16" : "U32_TO_F32"; Opc = 0x3D6; }
+                    auto MI = std::make_unique<MachineInstr>(Opc, Mnem);
                     MI->addOperand(MachineOperand::CreateReg(Dst, true));
                     MI->addOperand(lowerValueOperand(I->getOperand(0), MF, VRegMap));
                     MBB->Instrs.push_back(std::move(MI));
@@ -1177,7 +1184,8 @@ bool ValhallDAGToDAGISel::runOnMachineFunction(MachineFunction& MF) {
                     }
                 } else if ((Intr.find("llvm.floor") == 0 || Intr.find("llvm.ceil") == 0 ||
                             Intr.find("llvm.round") == 0 || Intr.find("llvm.trunc") == 0 ||
-                            Intr.find("llvm.sqrt") == 0  || Intr.find("llvm.mali.frsq") == 0 ||
+                            Intr.find("llvm.sqrt") == 0  || Intr.find("llvm.bifrost.sqrt") == 0 ||
+                            Intr.find("llvm.mali.frsq") == 0 || Intr.find("llvm.bifrost.rsqrt") == 0 ||
                             (Intr.find("llvm.exp2") == 0 || Intr.find("llvm.bifrost.exp2") == 0)  || Intr.find("llvm.log2") == 0 ||
                             Intr.find("llvm.sin") == 0   || Intr.find("llvm.cos") == 0) &&
                            I->getNumOperands() >= 1) {
@@ -1191,8 +1199,8 @@ bool ValhallDAGToDAGISel::runOnMachineFunction(MachineFunction& MF) {
                                        : (Intr.find("ceil") != std::string::npos) ? "FROUND.f32.rtp"
                                        : (Intr.find("round") != std::string::npos) ? "FROUND.f32.rte"
                                        : (Intr.find("trunc") != std::string::npos) ? "FROUND.f32.rtz"
+                                       : (Intr.find("rsqrt") != std::string::npos || Intr.find("frsq") != std::string::npos) ? "FRSQ.f32"
                                        : (Intr.find("sqrt") != std::string::npos) ? "FSQRT.f32"
-                                       : (Intr.find("frsq") != std::string::npos) ? "FRSQ.f32"
                                        : (Intr.find("exp2") != std::string::npos) ? "FEXP2.f32"
                                                                                   : "FLOG2.f32";
                     if (Mnem == "FSQRT.f32" && !MF.ReferenceR55p0) {
@@ -1684,7 +1692,8 @@ bool ValhallDAGToDAGISel::runOnMachineFunction(MachineFunction& MF) {
                             MBB->Instrs.push_back(std::move(U16));
                         }
                     } else if (I->getMetadata("mali.tex.lod") && !AlreadyEmittedTexSetup &&
-                               Intr.find("llvm.bifrost.texture.v4f32") != 0) {
+                               Intr.find("llvm.bifrost.texture.v4f32") != 0 &&
+                               Intr.find("llvm.bifrost.texture.v2f32") != 0) {
                         for (int z = 0; z < 4; ++z) {
                             uint32_t ZReg = MF.createVirtualRegister();
                             auto ZImm = std::make_unique<MachineInstr>(0x200, "IADD_IMM.i32");
@@ -1719,7 +1728,7 @@ bool ValhallDAGToDAGISel::runOnMachineFunction(MachineFunction& MF) {
                                 }
                             }
                         }
-                        if (Intr.find("llvm.bifrost.texture.v4f32") == 0) {
+                        if (Intr.find("llvm.bifrost.texture.v4f32") == 0 || Intr.find("llvm.bifrost.texture.v2f32") == 0) {
                             bool ZeroLod = (I->getMetadata("mali.tex.lod_zero") != nullptr);
                             const char* LodMode = ZeroLod ? "2d.zero" : "2d.explicit";
                             const char* Prefix = ZeroLod ? "TEX_SINGLE.s.32." : "TEX_SINGLE.skip.s.32.";
@@ -1743,7 +1752,7 @@ bool ValhallDAGToDAGISel::runOnMachineFunction(MachineFunction& MF) {
                     auto MI = std::make_unique<MachineInstr>(0x688, Mnem);
                     MI->IsMessagePassing = true;
                     MI->addOperand(MachineOperand::CreateReg(Dst, true));
-                    if (Intr.find("llvm.bifrost.texture.v4f32") == 0 ||
+                    if (Intr.find("llvm.bifrost.texture.v4f32") == 0 || Intr.find("llvm.bifrost.texture.v2f32") == 0 ||
                         (!MF.UseR54MirMode && Intr.find("llvm.bifrost.texture.conv.v4f32") == 0)) {
                         if (I->getNumOperands() >= 1) MI->addOperand(lowerValueOperand(I->getOperand(0), MF, VRegMap));
                         if (I->getNumOperands() >= 2) MI->addOperand(lowerValueOperand(I->getOperand(1), MF, VRegMap));

@@ -9,6 +9,7 @@
 #include "subpass_valhall_mir/ValhallR54MirSubpasses.h"
 #include "subpass_valhall_mir/ValhallR54MultiBlockSubpass.h"
 #include "subpass_valhall_mir/ValhallR54DiamondSubpass.h"
+#include "subpass_valhall_mir/ValhallR54QuadDiamondSubpass.h"
 #include "subpass_valhall_mir/ValhallR54SingleBlockDiscardSubpass.h"
 #include "subpass_valhall_mir/ValhallR54ComputeSubpass.h"
 
@@ -108,6 +109,8 @@ bool ValhallGlobalInputModifiers::runOnMachineFunction(MachineFunction& MF) {
         return mali::subpass_valhall_mir::runR54ComputePropagateInputModifiers(MF);
     if (mali::subpass_valhall_mir::isR54DiamondSsaMir(MF))
         return mali::subpass_valhall_mir::runR54DiamondPropagateInputModifiers(MF);
+    if (mali::subpass_valhall_mir::isR54QuadDiamondSsaMir(MF))
+        return mali::subpass_valhall_mir::runR54QuadDiamondPropagateInputModifiers(MF);
     if (mali::subpass_valhall_mir::isR54SingleBlockDiscardSsaMir(MF))
         return mali::subpass_valhall_mir::runR54SingleBlockDiscardPropagateInputModifiers(MF);
     bool Changed = mali::subpass_valhall_mir::foldFnegInputModifiers(MF);
@@ -163,7 +166,57 @@ bool ValhallPeepholeOptimizer::runOnMachineFunction(MachineFunction& MF) {
     bool Changed = mali::subpass_valhall_mir::fuseFcmpCselPeephole(MF);
     Changed |= mali::subpass_valhall_mir::fuseR54IcmpCselV2u16(MF);
     Changed |= mali::subpass_valhall_mir::runR54DiamondPeephole(MF);
+    Changed |= mali::subpass_valhall_mir::runR54QuadDiamondPeephole(MF);
     Changed |= mali::subpass_valhall_mir::runR54SingleBlockDiscardPeephole(MF);
+
+    // Fold boolean NOT of integer compare: ICMP_OR.u32.eq.m1 (ICMP_OR.<ty>.<cc>.m1 a, b, 0), 0, 0 -> ICMP_OR.<ty>.<inv_cc>.m1
+    if (!MF.ReferenceR55p0 && !MF.UseR54MirMode) {
+        auto invertIcmpMnem = [](const std::string& M) -> std::string {
+            auto rep = [&](const char* A, const char* B) -> std::string {
+                size_t p = M.find(A);
+                if (p != std::string::npos) { std::string R = M; R.replace(p, std::strlen(A), B); return R; }
+                return "";
+            };
+            if (auto r = rep(".eq.m1", ".ne.m1"); !r.empty()) return r;
+            if (auto r = rep(".ne.m1", ".eq.m1"); !r.empty()) return r;
+            if (auto r = rep(".lt.m1", ".ge.m1"); !r.empty()) return r;
+            if (auto r = rep(".ge.m1", ".lt.m1"); !r.empty()) return r;
+            if (auto r = rep(".gt.m1", ".le.m1"); !r.empty()) return r;
+            if (auto r = rep(".le.m1", ".gt.m1"); !r.empty()) return r;
+            return "";
+        };
+        for (auto& MBB : MF.Blocks) {
+            std::unordered_map<uint32_t, unsigned> UseCnt;
+            for (const auto& MI : MBB->Instrs) {
+                if (!MI) continue;
+                size_t s = (!MI->Operands.empty() && MI->Operands[0].IsDef) ? 1 : 0;
+                for (size_t k = s; k < MI->Operands.size(); ++k) {
+                    if (MI->Operands[k].Kind == MachineOperand::MO_Register) ++UseCnt[MI->Operands[k].RegNum];
+                }
+            }
+            for (size_t i = 0; i + 1 < MBB->Instrs.size(); ++i) {
+                auto& Cmp = MBB->Instrs[i];
+                auto& Not = MBB->Instrs[i + 1];
+                if (!Cmp || !Not || Cmp->Operands.size() < 4 || Not->Operands.size() < 4) continue;
+                if (Cmp->Mnemonic.find("ICMP_OR.") == 0 && Not->Mnemonic == "ICMP_OR.u32.eq.m1" &&
+                    Cmp->Operands[0].Kind == MachineOperand::MO_Register && Cmp->Operands[0].IsDef &&
+                    Not->Operands[0].Kind == MachineOperand::MO_Register && Not->Operands[0].IsDef &&
+                    Not->Operands[1].Kind == MachineOperand::MO_Register &&
+                    Not->Operands[1].RegNum == Cmp->Operands[0].RegNum &&
+                    Not->Operands[2].Kind == MachineOperand::MO_Immediate && Not->Operands[2].ImmVal == 0 &&
+                    Not->Operands[3].Kind == MachineOperand::MO_Immediate && Not->Operands[3].ImmVal == 0 &&
+                    UseCnt[Cmp->Operands[0].RegNum] == 1) {
+                    std::string Inv = invertIcmpMnem(Cmp->Mnemonic);
+                    if (!Inv.empty()) {
+                        Cmp->Mnemonic = Inv;
+                        Cmp->Operands[0].RegNum = Not->Operands[0].RegNum;
+                        MBB->Instrs.erase(MBB->Instrs.begin() + static_cast<ptrdiff_t>(i + 1));
+                        Changed = true;
+                    }
+                }
+            }
+        }
+    }
 
     // Fold double bitwise negation: LSHIFT_XOR(LSHIFT_XOR(x, -1, -1), -1, -1) -> x
     std::unordered_map<uint32_t, uint32_t> XorNotSrc;

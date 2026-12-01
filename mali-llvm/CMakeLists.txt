@@ -72,6 +72,7 @@ set(MALI_CORE_SOURCES
     passes/subpass_valhall_mir/ValhallR54MirSubpasses.cpp
     passes/subpass_valhall_mir/ValhallR54MultiBlockSubpass.cpp
     passes/subpass_valhall_mir/ValhallR54DiamondSubpass.cpp
+    passes/subpass_valhall_mir/ValhallR54QuadDiamondSubpass.cpp
     passes/subpass_valhall_mir/ValhallR54SingleBlockDiscardSubpass.cpp
     passes/subpass_valhall_mir/ValhallR54ComputeSubpass.cpp
     src/CmpbeLIRPasses.cpp

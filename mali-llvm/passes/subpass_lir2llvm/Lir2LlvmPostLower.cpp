@@ -342,7 +342,9 @@ void sinkCrossBlockExtractsAndRecip(Function* F, size_t LirBlockOffset) {
             bool IsCandidate = false;
             if (I->OpcodeName == "extractelement" && I->getNumOperands() >= 1) {
                 if (auto* SrcI = dynamic_cast<Instruction*>(I->getOperand(0))) {
-                    if (SrcI->Parent != BB) {
+                    if (SrcI->Parent != BB ||
+                        (SrcI->OpcodeName == "call" &&
+                         SrcI->IntrinsicName.find("bifrost.texture.v4f32") != std::string::npos)) {
                         IsCandidate = true;
                     }
                 }

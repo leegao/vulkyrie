@@ -8,6 +8,7 @@
 #include "subpass_valhall_mir/ValhallR54MirSubpasses.h"
 #include "subpass_valhall_mir/ValhallR54ComputeSubpass.h"
 #include "subpass_valhall_mir/ValhallR54DiamondSubpass.h"
+#include "subpass_valhall_mir/ValhallR54QuadDiamondSubpass.h"
 #include "subpass_valhall_mir/ValhallR54SingleBlockDiscardSubpass.h"
 
 #include <algorithm>
@@ -449,6 +450,7 @@ static uint64_t encodeValhallMachineWord(const MachineInstr& MI) {
 bool ValhallAsmPrinter::runOnMachineFunction(MachineFunction& MF) {
     mali::subpass_valhall_mir::lowerFmulToFmaForAsm(MF);
     mali::subpass_valhall_mir::normalizeR54DiamondFinalIsaOperands(MF);
+    mali::subpass_valhall_mir::normalizeR54QuadDiamondFinalIsaOperands(MF);
     mali::subpass_valhall_mir::normalizeR54SingleBlockDiscardFinalIsaOperands(MF);
     MF.EmittedBinaryWords.clear();
     MF.EmittedAssemblyLines.clear();
