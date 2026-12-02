@@ -89,7 +89,8 @@ bool eraseDeadSubregCopies(MachineFunction& MF) {
         std::unordered_set<uint32_t> UsedRegs;
         for (const auto& MI : MBB->Instrs) {
             if (!MI) continue;
-            for (size_t k = 1; k < MI->Operands.size(); ++k) {
+            size_t startK = (!MI->Operands.empty() && MI->Operands[0].IsDef) ? 1 : 0;
+            for (size_t k = startK; k < MI->Operands.size(); ++k) {
                 if (MI->Operands[k].Kind == MachineOperand::MO_Register) {
                     UsedRegs.insert(MI->Operands[k].RegNum);
                 }
@@ -305,7 +306,8 @@ bool foldFnegInputModifiers(MachineFunction& MF) {
         std::unordered_set<uint32_t> UsedRegs;
         for (const auto& MI : MBB->Instrs) {
             if (!MI) continue;
-            for (size_t k = 1; k < MI->Operands.size(); ++k) {
+            size_t startK = (!MI->Operands.empty() && MI->Operands[0].IsDef) ? 1 : 0;
+            for (size_t k = startK; k < MI->Operands.size(); ++k) {
                 if (MI->Operands[k].Kind == MachineOperand::MO_Register) {
                     UsedRegs.insert(MI->Operands[k].RegNum);
                 }

@@ -351,6 +351,15 @@ void sinkCrossBlockExtractsAndRecip(Function* F, size_t LirBlockOffset) {
             } else if (I->OpcodeName == "call" &&
                        I->IntrinsicName.find("recip.fast") != std::string::npos) {
                 IsCandidate = true;
+            } else if (I->OpcodeName == "fmul" && I->getNumOperands() >= 2 &&
+                       I->getOperand(1) && I->getOperand(1)->IsConstant &&
+                       std::abs(I->getOperand(1)->ConstFP - 1.0) < 1e-7) {
+                if (auto* RcpI = dynamic_cast<Instruction*>(I->getOperand(0))) {
+                    if (RcpI->OpcodeName == "call" &&
+                        RcpI->IntrinsicName.find("recip.fast") != std::string::npos) {
+                        IsCandidate = true;
+                    }
+                }
             }
             if (!IsCandidate) continue;
 
@@ -369,8 +378,8 @@ void sinkCrossBlockExtractsAndRecip(Function* F, size_t LirBlockOffset) {
                 Moves.push_back({I, FirstUser});
             }
         }
-        for (const auto& M : Moves) {
-            moveInstBefore(BB, M.first, M.second);
+        for (auto it = Moves.rbegin(); it != Moves.rend(); ++it) {
+            moveInstBefore(BB, it->first, it->second);
         }
     }
 }

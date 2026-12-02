@@ -1265,7 +1265,7 @@ static void populateLLVMModuleFromLIR(const cmpbe_shader_context* ctx, mali::Mod
                         RcpV = BB->appendInst(std::move(R));
                         FdivRecipInBB[DenV] = RcpV;
                     }
-                    if (NumV && NumV->IsConstant && std::abs(NumV->ConstFP - 1.0) < 1e-7) {
+                    if (ctx->reference_r55p0 && NumV && NumV->IsConstant && std::abs(NumV->ConstFP - 1.0) < 1e-7) {
                         NodeToVal[N.id] = RcpV;
                         break;
                     }
@@ -1274,8 +1274,13 @@ static void populateLLVMModuleFromLIR(const cmpbe_shader_context* ctx, mali::Mod
                     if (IsR54Compute) M->FastMathContract = true;
                     M->FastMathMaliNNan = true;
                     if (N.relaxed_precision) M->setMetadataTag("mali.relaxed_precision", "half");
-                    M->addOperand(NumV);
-                    M->addOperand(RcpV);
+                    if (NumV && NumV->IsConstant) {
+                        M->addOperand(RcpV);
+                        M->addOperand(NumV);
+                    } else {
+                        M->addOperand(NumV);
+                        M->addOperand(RcpV);
+                    }
                     NodeToVal[N.id] = BB->appendInst(std::move(M));
                     break;
                 }
@@ -2806,14 +2811,32 @@ static void populateLLVMModuleFromLIR(const cmpbe_shader_context* ctx, mali::Mod
                 }
             }
 
-            // 2) Hoist ld.uniform directly before recip.fast when immediately followed by fcmp using both.
+            // 2) Hoist ld.uniform directly before recip.fast when immediately followed by fcmp using both
+            //    (allowing an optional `fmul(recip.fast, 1.0)` between recip.fast and ld.uniform).
             for (size_t idx = 0; idx + 2 < EntryBB->InstList.size(); ++idx) {
                 Instruction* Recip = EntryBB->InstList[idx].get();
-                Instruction* LdU = EntryBB->InstList[idx + 1].get();
+                if (Recip->OpcodeName != "call" ||
+                    Recip->IntrinsicName.find("recip.fast") == std::string::npos) continue;
+                Instruction* Next = EntryBB->InstList[idx + 1].get();
+                if (idx + 3 < EntryBB->InstList.size() && Next->OpcodeName == "fmul" &&
+                    Next->getNumOperands() >= 2 && Next->getOperand(0) == Recip &&
+                    Next->getOperand(1) && Next->getOperand(1)->IsConstant &&
+                    std::abs(Next->getOperand(1)->ConstFP - 1.0) < 1e-7) {
+                    Instruction* LdU = EntryBB->InstList[idx + 2].get();
+                    Instruction* Cmp = EntryBB->InstList[idx + 3].get();
+                    if (LdU->OpcodeName == "call" &&
+                        mali::intrinsics::isLdUniform(LdU->IntrinsicName) &&
+                        Cmp->OpcodeName == "fcmp" && Cmp->getNumOperands() >= 2 &&
+                        Cmp->getOperand(0) == Next && Cmp->getOperand(1) == LdU) {
+                        auto LdUPtr = std::move(EntryBB->InstList[idx + 2]);
+                        EntryBB->InstList.erase(EntryBB->InstList.begin() + static_cast<ptrdiff_t>(idx + 2));
+                        EntryBB->InstList.insert(EntryBB->InstList.begin() + static_cast<ptrdiff_t>(idx), std::move(LdUPtr));
+                        continue;
+                    }
+                }
+                Instruction* LdU = Next;
                 Instruction* Cmp = EntryBB->InstList[idx + 2].get();
-                if (Recip->OpcodeName == "call" &&
-                    Recip->IntrinsicName.find("recip.fast") != std::string::npos &&
-                    LdU->OpcodeName == "call" &&
+                if (LdU->OpcodeName == "call" &&
                     mali::intrinsics::isLdUniform(LdU->IntrinsicName) &&
                     Cmp->OpcodeName == "fcmp" && Cmp->getNumOperands() >= 2 &&
                     Cmp->getOperand(0) == Recip && Cmp->getOperand(1) == LdU) {

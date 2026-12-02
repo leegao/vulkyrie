@@ -267,15 +267,20 @@ bool ValhallPostRAOptimizeNode::runOnMachineFunction(MachineFunction& MF) {
                 }
             }
             if (MF.SpirvByteSize > 0) {
-                // Canonicalize FCMP.f32.<pred> -> FCMP_OR.f32.<pred>.m1 (or FCMP_AND when followed by LSHIFT_AND)
+                // Canonicalize FCMP.f32.<pred>[.i1] -> FCMP_OR.f32.<pred>.(i1|m1) (or FCMP_AND when followed by LSHIFT_AND)
                 if (MI->Mnemonic.find("FCMP.f32.") == 0) {
                     std::string Pred = MI->Mnemonic.substr(9);
+                    std::string ResMode = ".m1";
+                    if (Pred.size() > 3 && Pred.substr(Pred.size() - 3) == ".i1") {
+                        ResMode = ".i1";
+                        Pred = Pred.substr(0, Pred.size() - 3);
+                    }
                     if (!Pred.empty() && (Pred[0] == 'o' || Pred[0] == 'u') && Pred.size() >= 3) {
                         Pred = Pred.substr(1);
                     }
                     bool NextIsAnd = (i + 1 < MBB->Instrs.size() &&
                                       (MBB->Instrs[i + 1]->Mnemonic.find("LSHIFT_AND") == 0 || MBB->Instrs[i + 1]->Mnemonic == "AND.i32"));
-                    MI->Mnemonic = (NextIsAnd ? "FCMP_AND.f32." : "FCMP_OR.f32.") + Pred + ".m1";
+                    MI->Mnemonic = (NextIsAnd ? "FCMP_AND.f32." : "FCMP_OR.f32.") + Pred + ResMode;
                     MI->Opcode = 0x0F4;
                     if (MI->Operands.size() == 3) {
                         MI->addOperand(MachineOperand::CreateImm(0));
@@ -286,12 +291,24 @@ bool ValhallPostRAOptimizeNode::runOnMachineFunction(MachineFunction& MF) {
                     Changed = true;
                 } else if (MI->Mnemonic.find("ICMP.i32.") == 0) {
                     std::string Pred = MI->Mnemonic.substr(9);
+                    std::string ResMode = ".m1";
+                    if (Pred.size() > 3 && Pred.substr(Pred.size() - 3) == ".i1") {
+                        ResMode = ".i1";
+                        Pred = Pred.substr(0, Pred.size() - 3);
+                    }
+                    bool IsUnsigned = (!Pred.empty() && Pred[0] == 'u' && Pred.size() >= 3);
                     if (!Pred.empty() && (Pred[0] == 's' || Pred[0] == 'u') && Pred.size() >= 3) {
                         Pred = Pred.substr(1);
                     }
                     bool NextIsAnd = (i + 1 < MBB->Instrs.size() &&
                                       (MBB->Instrs[i + 1]->Mnemonic.find("LSHIFT_AND") == 0 || MBB->Instrs[i + 1]->Mnemonic == "AND.i32"));
-                    MI->Mnemonic = (NextIsAnd ? "ICMP_AND.i32." : "ICMP_OR.i32.") + Pred + ".m1";
+                    // Valhall ICMP_OR/ICMP_AND only encodes eq, ne, gt, ge; swap operands for lt->gt, le->ge.
+                    if ((Pred == "lt" || Pred == "le") && MI->Operands.size() >= 3) {
+                        Pred = (Pred == "lt") ? "gt" : "ge";
+                        std::swap(MI->Operands[1], MI->Operands[2]);
+                    }
+                    std::string TySuffix = IsUnsigned ? ".u32." : ".i32.";
+                    MI->Mnemonic = std::string(NextIsAnd ? "ICMP_AND" : "ICMP_OR") + TySuffix + Pred + ResMode;
                     MI->Opcode = 0x0F8;
                     if (MI->Operands.size() == 3) {
                         MI->addOperand(MachineOperand::CreateImm(0));
@@ -464,10 +481,6 @@ bool ValhallPostRAOptimizeNode::runOnMachineFunction(MachineFunction& MF) {
                     return m.find("F16_TO_") == 0 || m.find("S16_TO_") == 0 || m.find("U16_TO_") == 0 ||
                            m.find("S8_TO_") == 0  || m.find("U8_TO_") == 0  || m.find("V2") == 0;
                 };
-                auto isScalarNarrow = [](const std::string& m) {
-                    return m.find("F16_TO_") == 0 || m.find("S16_TO_") == 0 || m.find("U16_TO_") == 0 ||
-                           m.find("S8_TO_") == 0  || m.find("U8_TO_") == 0;
-                };
                 for (size_t i = 0; i + 1 < MBB->Instrs.size(); ) {
                     if (MBB->Instrs[i]->Mnemonic == "MOV.i32" && isNarrowCvt(MBB->Instrs[i + 1]->Mnemonic)) {
                         MBB->Instrs.erase(MBB->Instrs.begin() + i);
@@ -482,13 +495,18 @@ bool ValhallPostRAOptimizeNode::runOnMachineFunction(MachineFunction& MF) {
                     }
                     ++i;
                 }
-                bool hasScalarNarrow = false;
+                bool hasByteNarrow = false;
+                bool hasHalfNarrow = false;
                 for (const auto& MI : MBB->Instrs) {
-                    if (isScalarNarrow(MI->Mnemonic)) hasScalarNarrow = true;
+                    const auto& m = MI->Mnemonic;
+                    if (m.find("S8_TO_") == 0 || m.find("U8_TO_") == 0) hasByteNarrow = true;
+                    else if (m.find("F16_TO_") == 0 || m.find("S16_TO_") == 0 || m.find("U16_TO_") == 0 ||
+                             m.find("V2S8_TO_") == 0 || m.find("V2U8_TO_") == 0) hasHalfNarrow = true;
                 }
-                if (hasScalarNarrow) {
+                if (hasByteNarrow || hasHalfNarrow) {
+                    const char* NarrowLoad = hasByteNarrow ? "LOAD.i8.unsigned" : "LOAD.i16.unsigned";
                     for (auto& MI : MBB->Instrs) {
-                        if (MI->Mnemonic == "LOAD.i32.unsigned") MI->Mnemonic = "LOAD.i16.unsigned";
+                        if (MI->Mnemonic == "LOAD.i32.unsigned") MI->Mnemonic = NarrowLoad;
                     }
                 }
             } else if (loadCount == 3 && lastLoadIdx < MBB->Instrs.size() &&

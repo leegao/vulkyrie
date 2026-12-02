@@ -238,7 +238,8 @@ bool ValhallPeepholeOptimizer::runOnMachineFunction(MachineFunction& MF) {
         std::unordered_map<uint32_t, MachineInstr*> MulFmaDef;
         for (auto& MBB : MF.Blocks) {
             for (auto& MI : MBB->Instrs) {
-                for (size_t k = 1; k < MI->Operands.size(); ++k) {
+                size_t startK = (!MI->Operands.empty() && MI->Operands[0].IsDef) ? 1 : 0;
+                for (size_t k = startK; k < MI->Operands.size(); ++k) {
                     if (MI->Operands[k].Kind == MachineOperand::MO_Register) {
                         FmaUseCnt[MI->Operands[k].RegNum]++;
                     }
@@ -428,7 +429,8 @@ bool ValhallPeepholeOptimizer::runOnMachineFunction(MachineFunction& MF) {
         std::unordered_map<uint32_t, uint32_t> UseCounts;
         for (auto& MBB : MF.Blocks) {
             for (auto& MI : MBB->Instrs) {
-                for (size_t k = 1; k < MI->Operands.size(); ++k) {
+                size_t startK = (!MI->Operands.empty() && MI->Operands[0].IsDef) ? 1 : 0;
+                for (size_t k = startK; k < MI->Operands.size(); ++k) {
                     if (MI->Operands[k].Kind == MachineOperand::MO_Register) {
                         UseCounts[MI->Operands[k].RegNum]++;
                     }

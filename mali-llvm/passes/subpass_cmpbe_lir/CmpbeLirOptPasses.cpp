@@ -1168,6 +1168,16 @@ int pass_constant_fold_blocks(cmpbep_pass_manager_context* pm_ctx) {
                 auto it = LblToIdx.find(tgt);
                 if (it == LblToIdx.end() || it->second == 0) continue;
                 size_t j = it->second;
+                if (LIR.blocks[j].name == "epilogue") {
+                    bool shaderHasDiscard = false;
+                    for (const auto& B2 : LIR.blocks) {
+                        for (const auto& N2 : B2.nodes) {
+                            if (!N2.erased && N2.op == cmpbe_op::DISCARD) { shaderHasDiscard = true; break; }
+                        }
+                        if (shaderHasDiscard) break;
+                    }
+                    if (shaderHasDiscard) continue;
+                }
                 bool hasPhi = false;
                 for (const auto& N : LIR.blocks[j].nodes) {
                     if (!N.erased && N.op == cmpbe_op::PHI) { hasPhi = true; break; }
@@ -1502,6 +1512,7 @@ int pass_optimize_basic_block_joins(cmpbep_pass_manager_context* pm_ctx) {
                 }
             }
             if (!IsJoinOnly || !TermNode || TermNode->op != cmpbe_op::BR) continue;
+            if (JPhis.size() > 1) continue;
             uint32_t JLbl = J.label_id;
             uint32_t MLbl = TermNode->target_bb;
             if (MLbl == 0 || MLbl == JLbl) continue;
@@ -1533,7 +1544,22 @@ int pass_optimize_basic_block_joins(cmpbep_pass_manager_context* pm_ctx) {
                     }
                 } else if (T.op == cmpbe_op::CONDBR && (T.target_bb == JLbl || T.false_bb == JLbl)) {
                     RefsJ = true;
-                    if (T.target_bb == MLbl || T.false_bb == MLbl) Unsafe = true;
+                    if (T.target_bb == MLbl || T.false_bb == MLbl) {
+                        if (!JPhis.empty()) {
+                            Unsafe = true;
+                        } else {
+                            for (const auto& MN : M.nodes) {
+                                if (MN.erased || MN.op != cmpbe_op::PHI) continue;
+                                uint32_t vP = 0, vJ = 0;
+                                bool hasP = false, hasJ = false;
+                                for (const auto& inc : MN.phi_incomings) {
+                                    if (inc.first == P.label_id) { vP = inc.second; hasP = true; }
+                                    else if (inc.first == JLbl) { vJ = inc.second; hasJ = true; }
+                                }
+                                if (!hasP || !hasJ || vP != vJ) { Unsafe = true; break; }
+                            }
+                        }
+                    }
                 } else if (T.op == cmpbe_op::SWITCH) {
                     if (T.target_bb == JLbl) Unsafe = true;
                     for (size_t k = 1; k < T.const_ints.size(); k += 2) {
@@ -1548,14 +1574,30 @@ int pass_optimize_basic_block_joins(cmpbep_pass_manager_context* pm_ctx) {
             }
             if (Unsafe || JPreds.empty()) continue;
 
-            // Ensure no predecessor of J already appears in any PHI of M (prevents duplicate edges).
+            std::unordered_set<uint32_t> TrianglePredLbls;
+            for (size_t pi : JPreds) {
+                const auto& P = LIR.blocks[pi];
+                for (int ni = static_cast<int>(P.nodes.size()) - 1; ni >= 0; --ni) {
+                    if (!P.nodes[ni].erased) {
+                        const auto& T = P.nodes[ni];
+                        if (T.op == cmpbe_op::CONDBR &&
+                            ((T.target_bb == JLbl && T.false_bb == MLbl) ||
+                             (T.false_bb == JLbl && T.target_bb == MLbl))) {
+                            TrianglePredLbls.insert(P.label_id);
+                        }
+                        break;
+                    }
+                }
+            }
             bool MHasPhi = false;
             bool PhiConflict = false;
             for (const auto& MN : M.nodes) {
                 if (MN.erased || MN.op != cmpbe_op::PHI) continue;
                 MHasPhi = true;
                 for (const auto& inc : MN.phi_incomings) {
-                    if (JPredLbls.count(inc.first)) { PhiConflict = true; break; }
+                    if (JPredLbls.count(inc.first) && !TrianglePredLbls.count(inc.first)) {
+                        PhiConflict = true; break;
+                    }
                 }
                 if (PhiConflict) break;
             }
@@ -1611,7 +1653,10 @@ int pass_optimize_basic_block_joins(cmpbep_pass_manager_context* pm_ctx) {
                             }
                         } else {
                             for (size_t pi : JPreds) {
-                                NewInc.push_back({LIR.blocks[pi].label_id, inc.second});
+                                uint32_t plbl = LIR.blocks[pi].label_id;
+                                if (!TrianglePredLbls.count(plbl)) {
+                                    NewInc.push_back({plbl, inc.second});
+                                }
                             }
                         }
                     }
@@ -1800,21 +1845,18 @@ int pass_conditional_select(cmpbep_pass_manager_context* pm_ctx) {
             }
 
             size_t discardIdx = LIR.blocks.size();
-            uint32_t contLbl = 0;
             bool negateCond = false;
             for (size_t k = 0; k < LIR.blocks.size(); ++k) {
                 if (k == bbi) continue;
                 if (LIR.blocks[k].label_id == TrueLbl && PredCnt[TrueLbl] == 1 &&
                     isDiscardOnlyBlock(LIR.blocks[k], FalseLbl)) {
                     discardIdx = k;
-                    contLbl = FalseLbl;
                     negateCond = false;
                     break;
                 }
                 if (LIR.blocks[k].label_id == FalseLbl && PredCnt[FalseLbl] == 1 &&
                     isDiscardOnlyBlock(LIR.blocks[k], TrueLbl)) {
                     discardIdx = k;
-                    contLbl = TrueLbl;
                     negateCond = true;
                     break;
                 }
@@ -1837,50 +1879,36 @@ int pass_conditional_select(cmpbep_pass_manager_context* pm_ctx) {
                 CondNodeId = notId;
             }
 
-            cmpbe_node& TermRef = BB.nodes[tIdx];
-            TermRef.op = cmpbe_op::DISCARD;
-            TermRef.name = "discard_cond";
-            TermRef.args = {CondNodeId};
-            TermRef.target_bb = 0;
-            TermRef.false_bb = 0;
+            cmpbe_node DiscNode;
+            DiscNode.id = LIR.next_node_id++;
+            DiscNode.op = cmpbe_op::DISCARD;
+            DiscNode.name = "discard_cond";
+            DiscNode.num_components = 4;
+            DiscNode.bit_width = 32;
+            DiscNode.is_float = false;
+            DiscNode.args = {CondNodeId};
 
-            cmpbe_node BrNode;
-            BrNode.id = LIR.next_node_id++;
-            BrNode.op = cmpbe_op::BR;
-            BrNode.name = "br";
-            BrNode.num_components = 0;
-            BrNode.bit_width = 0;
-            BrNode.is_float = false;
-            BrNode.target_bb = contLbl;
-            BB.nodes.push_back(std::move(BrNode));
+            cmpbe_node ConstCond;
+            ConstCond.id = LIR.next_node_id++;
+            ConstCond.op = cmpbe_op::CONST_INT;
+            ConstCond.name = "const_discard_skip";
+            ConstCond.num_components = 1;
+            ConstCond.bit_width = 1;
+            ConstCond.is_float = false;
+            ConstCond.const_ints = {negateCond ? 1 : 0};
+            uint32_t constCondId = ConstCond.id;
 
-            uint32_t erasedLbl = LIR.blocks[discardIdx].label_id;
-            LIR.blocks.erase(LIR.blocks.begin() + static_cast<ptrdiff_t>(discardIdx));
-            if (discardIdx < bbi) --bbi;
+            BB.nodes.insert(BB.nodes.begin() + tIdx, std::move(DiscNode));
+            tIdx++;
+            BB.nodes.insert(BB.nodes.begin() + tIdx, std::move(ConstCond));
+            tIdx++;
+            BB.nodes[tIdx].args = {constCondId};
 
-            std::unordered_map<uint32_t, uint32_t> PhiRepl;
-            for (auto& B : LIR.blocks) {
-                for (auto& N : B.nodes) {
-                    if (N.erased || N.op != cmpbe_op::PHI) continue;
-                    std::vector<std::pair<uint32_t, uint32_t>> KeptInc;
-                    std::vector<uint32_t> KeptArgs;
-                    for (const auto& inc : N.phi_incomings) {
-                        if (inc.first != erasedLbl) {
-                            KeptInc.push_back(inc);
-                            KeptArgs.push_back(inc.second);
-                        }
-                    }
-                    if (KeptInc.size() != N.phi_incomings.size()) {
-                        N.phi_incomings = std::move(KeptInc);
-                        N.args = std::move(KeptArgs);
-                        if (N.args.size() == 1) {
-                            PhiRepl[N.id] = N.args[0];
-                            N.erased = true;
-                        }
-                    }
+            for (auto& DN : LIR.blocks[discardIdx].nodes) {
+                if (!DN.erased && DN.op == cmpbe_op::DISCARD) {
+                    DN.erased = true;
                 }
             }
-            if (!PhiRepl.empty()) applyLirReplacements(LIR, PhiRepl);
             ChangedAny = true;
         }
     }
@@ -1899,6 +1927,19 @@ int pass_conditional_select(cmpbep_pass_manager_context* pm_ctx) {
         }
         return false;
     };
+    // Fold any degenerate CONDBR (target_bb == false_bb) left by empty-triangle join removal into BR.
+    for (auto& BB : LIR.blocks) {
+        if (BB.nodes.empty()) continue;
+        auto& Term = BB.nodes.back();
+        if (!Term.erased && Term.op == cmpbe_op::CONDBR &&
+            Term.target_bb != 0 && Term.target_bb == Term.false_bb) {
+            Term.op = cmpbe_op::BR;
+            Term.args.clear();
+            Term.false_bb = 0;
+            ChangedAny = true;
+        }
+    }
+
     bool Progress = true;
     while (Progress) {
         Progress = false;
@@ -1927,7 +1968,44 @@ int pass_conditional_select(cmpbep_pass_manager_context* pm_ctx) {
             auto& Hdr = LIR.blocks[hi];
             if (Hdr.nodes.empty()) continue;
             auto& Term = Hdr.nodes.back();
-            if (Term.erased || Term.op != cmpbe_op::CONDBR || Term.args.empty()) continue;
+            if (Term.erased) continue;
+            if (Term.op == cmpbe_op::BR && Term.target_bb != 0 && Term.target_bb != Hdr.label_id) {
+                bool hasDisc = false;
+                for (const auto& HN : Hdr.nodes) {
+                    if (!HN.erased && HN.op == cmpbe_op::DISCARD) { hasDisc = true; break; }
+                }
+                auto tIt = LblToIdx.find(Term.target_bb);
+                if (!hasDisc && tIt != LblToIdx.end() && tIt->second != 0 && tIt->second != hi &&
+                    Preds[Term.target_bb].size() == 1 && LIR.blocks[tIt->second].name != "epilogue") {
+                    size_t ti = tIt->second;
+                    bool hasPhi = false;
+                    for (const auto& TN : LIR.blocks[ti].nodes) {
+                        if (!TN.erased && TN.op == cmpbe_op::PHI) { hasPhi = true; break; }
+                    }
+                    if (!hasPhi) {
+                        uint32_t oldLbl = LIR.blocks[ti].label_id;
+                        uint32_t newLbl = Hdr.label_id;
+                        Hdr.nodes.pop_back();
+                        for (auto& TN : LIR.blocks[ti].nodes) {
+                            if (!TN.erased) Hdr.nodes.push_back(std::move(TN));
+                        }
+                        LIR.blocks.erase(LIR.blocks.begin() + static_cast<ptrdiff_t>(ti));
+                        for (auto& B : LIR.blocks) {
+                            for (auto& N : B.nodes) {
+                                if (N.erased || N.op != cmpbe_op::PHI) continue;
+                                for (auto& inc : N.phi_incomings) {
+                                    if (inc.first == oldLbl) inc.first = newLbl;
+                                }
+                            }
+                        }
+                        ChangedAny = true;
+                        Progress = true;
+                        break;
+                    }
+                }
+                continue;
+            }
+            if (Term.op != cmpbe_op::CONDBR || Term.args.empty()) continue;
 
             uint32_t CondId = Term.args[0];
             uint32_t TrueLbl = Term.target_bb;
@@ -1952,11 +2030,14 @@ int pass_conditional_select(cmpbep_pass_manager_context* pm_ctx) {
                     return false;
                 }
 
-                // MergeBB must have ONLY {Header, SideBB} as predecessors.
+                // MergeBB must contain both Header and SideBB among its predecessors.
                 const auto& MergePreds = Preds[MergeLbl];
-                if (MergePreds.size() != 2) return false;
-                bool hasHdr = (MergePreds[0] == Hdr.label_id || MergePreds[1] == Hdr.label_id);
-                bool hasSide = (MergePreds[0] == SideLbl || MergePreds[1] == SideLbl);
+                if (MergePreds.size() < 2) return false;
+                bool hasHdr = false, hasSide = false;
+                for (uint32_t mp : MergePreds) {
+                    if (mp == Hdr.label_id) hasHdr = true;
+                    if (mp == SideLbl) hasSide = true;
+                }
                 if (!hasHdr || !hasSide) return false;
 
                 // Check SideBB is small and safe to speculate.
@@ -1967,9 +2048,8 @@ int pass_conditional_select(cmpbep_pass_manager_context* pm_ctx) {
                     if (!isSafeToSpeculateForIfConvert(N.op)) return false;
                     ++activeNonBr;
                 }
-                if (activeNonBr > 8) return false;
+                if (activeNonBr > (MergePreds.size() == 2 ? 4u : 2u)) return false;
 
-                // Perform if-conversion: erase Header's CONDBR, hoist SideBB nodes, convert MergeBB PHIs -> SELECT.
                 auto& MergeBB = LIR.blocks[mi];
                 Hdr.nodes.pop_back();
                 for (size_t k = 0; k + 1 < SideBB.nodes.size(); ++k) {
@@ -1978,9 +2058,51 @@ int pass_conditional_select(cmpbep_pass_manager_context* pm_ctx) {
                     }
                 }
 
-                for (auto& MN : MergeBB.nodes) {
-                    if (MN.erased) continue;
-                    if (MN.op == cmpbe_op::PHI) {
+                if (MergePreds.size() == 2) {
+                    for (auto& MN : MergeBB.nodes) {
+                        if (MN.erased) continue;
+                        if (MN.op == cmpbe_op::PHI) {
+                            uint32_t ValHdr = 0, ValSide = 0;
+                            bool FoundHdr = false, FoundSide = false;
+                            for (const auto& inc : MN.phi_incomings) {
+                                if (inc.first == Hdr.label_id) { ValHdr = inc.second; FoundHdr = true; }
+                                else if (inc.first == SideLbl) { ValSide = inc.second; FoundSide = true; }
+                            }
+                            if (FoundHdr && FoundSide) {
+                                uint32_t TrueV = SideIsTrue ? ValSide : ValHdr;
+                                uint32_t FalseV = SideIsTrue ? ValHdr : ValSide;
+                                if (isIdenticalValue(TrueV, FalseV)) {
+                                    TrivialRepl[MN.id] = TrueV;
+                                    MN.erased = true;
+                                    continue;
+                                }
+                                MN.op = cmpbe_op::SELECT;
+                                MN.is_if_convert_select = true;
+                                MN.args = {CondId, TrueV, FalseV};
+                                MN.phi_incomings.clear();
+                            }
+                        }
+                        Hdr.nodes.push_back(std::move(MN));
+                    }
+
+                    for (auto& B : LIR.blocks) {
+                        for (auto& N : B.nodes) {
+                            if (N.erased || N.op != cmpbe_op::PHI) continue;
+                            for (auto& inc : N.phi_incomings) {
+                                if (inc.first == MergeLbl || inc.first == SideLbl) {
+                                    inc.first = Hdr.label_id;
+                                }
+                            }
+                        }
+                    }
+
+                    size_t hiDel = std::max(si, mi);
+                    size_t loDel = std::min(si, mi);
+                    LIR.blocks.erase(LIR.blocks.begin() + static_cast<ptrdiff_t>(hiDel));
+                    LIR.blocks.erase(LIR.blocks.begin() + static_cast<ptrdiff_t>(loDel));
+                } else {
+                    for (auto& MN : MergeBB.nodes) {
+                        if (MN.erased || MN.op != cmpbe_op::PHI) continue;
                         uint32_t ValHdr = 0, ValSide = 0;
                         bool FoundHdr = false, FoundSide = false;
                         for (const auto& inc : MN.phi_incomings) {
@@ -1990,37 +2112,39 @@ int pass_conditional_select(cmpbep_pass_manager_context* pm_ctx) {
                         if (FoundHdr && FoundSide) {
                             uint32_t TrueV = SideIsTrue ? ValSide : ValHdr;
                             uint32_t FalseV = SideIsTrue ? ValHdr : ValSide;
-                            if (isIdenticalValue(TrueV, FalseV)) {
-                                TrivialRepl[MN.id] = TrueV;
-                                MN.erased = true;
-                                continue;
+                            uint32_t MergedVal = TrueV;
+                            if (!isIdenticalValue(TrueV, FalseV)) {
+                                cmpbe_node Sel;
+                                Sel.id = LIR.next_node_id++;
+                                Sel.op = cmpbe_op::SELECT;
+                                Sel.name = "ifconv_sel";
+                                Sel.num_components = MN.num_components;
+                                Sel.bit_width = MN.bit_width;
+                                Sel.is_float = MN.is_float;
+                                Sel.is_if_convert_select = true;
+                                Sel.args = {CondId, TrueV, FalseV};
+                                MergedVal = Sel.id;
+                                Hdr.nodes.push_back(std::move(Sel));
                             }
-                            MN.op = cmpbe_op::SELECT;
-                            MN.is_if_convert_select = true;
-                            MN.args = {CondId, TrueV, FalseV};
-                            MN.phi_incomings.clear();
+                            std::vector<std::pair<uint32_t, uint32_t>> NewInc;
+                            for (const auto& inc : MN.phi_incomings) {
+                                if (inc.first == SideLbl) continue;
+                                if (inc.first == Hdr.label_id) NewInc.push_back({Hdr.label_id, MergedVal});
+                                else NewInc.push_back(inc);
+                            }
+                            MN.phi_incomings = std::move(NewInc);
+                            MN.args.clear();
+                            for (const auto& inc : MN.phi_incomings) MN.args.push_back(inc.second);
                         }
                     }
-                    Hdr.nodes.push_back(std::move(MN));
+                    cmpbe_node BrNode;
+                    BrNode.id = LIR.next_node_id++;
+                    BrNode.op = cmpbe_op::BR;
+                    BrNode.name = "br_ifconv";
+                    BrNode.target_bb = MergeLbl;
+                    Hdr.nodes.push_back(std::move(BrNode));
+                    LIR.blocks.erase(LIR.blocks.begin() + static_cast<ptrdiff_t>(si));
                 }
-
-                // Rewrite any PHI incoming labels in downstream blocks from MergeLbl -> Hdr.label_id.
-                for (auto& B : LIR.blocks) {
-                    for (auto& N : B.nodes) {
-                        if (N.erased || N.op != cmpbe_op::PHI) continue;
-                        for (auto& inc : N.phi_incomings) {
-                            if (inc.first == MergeLbl || inc.first == SideLbl) {
-                                inc.first = Hdr.label_id;
-                            }
-                        }
-                    }
-                }
-
-                // Erase SideBB and MergeBB (erase higher index first).
-                size_t hiDel = std::max(si, mi);
-                size_t loDel = std::min(si, mi);
-                LIR.blocks.erase(LIR.blocks.begin() + static_cast<ptrdiff_t>(hiDel));
-                LIR.blocks.erase(LIR.blocks.begin() + static_cast<ptrdiff_t>(loDel));
                 return true;
             };
 
@@ -2052,10 +2176,15 @@ int pass_conditional_select(cmpbep_pass_manager_context* pm_ctx) {
                 if (mi == hi || mi == ti || mi == fi) return false;
 
                 const auto& MergePreds = Preds[MergeLbl];
-                if (MergePreds.size() != 2) return false;
-                bool hasT = (MergePreds[0] == TLbl || MergePreds[1] == TLbl);
-                bool hasF = (MergePreds[0] == FLbl || MergePreds[1] == FLbl);
+                if (MergePreds.size() < 2) return false;
+                bool hasT = false, hasF = false, hasHdrPred = false;
+                for (uint32_t mp : MergePreds) {
+                    if (mp == TLbl) hasT = true;
+                    if (mp == FLbl) hasF = true;
+                    if (mp == Hdr.label_id) hasHdrPred = true;
+                }
                 if (!hasT || !hasF) return false;
+                if (MergePreds.size() > 2 && hasHdrPred) return false;
 
                 size_t activeT = 0, activeF = 0;
                 for (size_t k = 0; k + 1 < TrueBB.nodes.size(); ++k) {
@@ -2070,7 +2199,8 @@ int pass_conditional_select(cmpbep_pass_manager_context* pm_ctx) {
                     if (!isSafeToSpeculateForIfConvert(N.op)) return false;
                     ++activeF;
                 }
-                if (activeT > 8 || activeF > 8) return false;
+                size_t diaLim = (MergePreds.size() == 2 ? 4u : 2u);
+                if (activeT + activeF > diaLim) return false;
 
                 auto& MergeBB = LIR.blocks[mi];
                 Hdr.nodes.pop_back();
@@ -2080,9 +2210,51 @@ int pass_conditional_select(cmpbep_pass_manager_context* pm_ctx) {
                 for (size_t k = 0; k + 1 < FalseBB.nodes.size(); ++k) {
                     if (!FalseBB.nodes[k].erased) Hdr.nodes.push_back(std::move(FalseBB.nodes[k]));
                 }
-                for (auto& MN : MergeBB.nodes) {
-                    if (MN.erased) continue;
-                    if (MN.op == cmpbe_op::PHI) {
+
+                if (MergePreds.size() == 2) {
+                    for (auto& MN : MergeBB.nodes) {
+                        if (MN.erased) continue;
+                        if (MN.op == cmpbe_op::PHI) {
+                            uint32_t ValT = 0, ValF = 0;
+                            bool FoundT = false, FoundF = false;
+                            for (const auto& inc : MN.phi_incomings) {
+                                if (inc.first == TLbl) { ValT = inc.second; FoundT = true; }
+                                else if (inc.first == FLbl) { ValF = inc.second; FoundF = true; }
+                            }
+                            if (FoundT && FoundF) {
+                                if (isIdenticalValue(ValT, ValF)) {
+                                    TrivialRepl[MN.id] = ValT;
+                                    MN.erased = true;
+                                    continue;
+                                }
+                                MN.op = cmpbe_op::SELECT;
+                                MN.is_if_convert_select = true;
+                                MN.args = {CondId, ValT, ValF};
+                                MN.phi_incomings.clear();
+                            }
+                        }
+                        Hdr.nodes.push_back(std::move(MN));
+                    }
+
+                    for (auto& B : LIR.blocks) {
+                        for (auto& N : B.nodes) {
+                            if (N.erased || N.op != cmpbe_op::PHI) continue;
+                            for (auto& inc : N.phi_incomings) {
+                                if (inc.first == MergeLbl || inc.first == TLbl || inc.first == FLbl) {
+                                    inc.first = Hdr.label_id;
+                                }
+                            }
+                        }
+                    }
+
+                    std::vector<size_t> toDel = {ti, fi, mi};
+                    std::sort(toDel.begin(), toDel.end(), std::greater<size_t>());
+                    for (size_t idx : toDel) {
+                        LIR.blocks.erase(LIR.blocks.begin() + static_cast<ptrdiff_t>(idx));
+                    }
+                } else {
+                    for (auto& MN : MergeBB.nodes) {
+                        if (MN.erased || MN.op != cmpbe_op::PHI) continue;
                         uint32_t ValT = 0, ValF = 0;
                         bool FoundT = false, FoundF = false;
                         for (const auto& inc : MN.phi_incomings) {
@@ -2090,35 +2262,47 @@ int pass_conditional_select(cmpbep_pass_manager_context* pm_ctx) {
                             else if (inc.first == FLbl) { ValF = inc.second; FoundF = true; }
                         }
                         if (FoundT && FoundF) {
-                            if (isIdenticalValue(ValT, ValF)) {
-                                TrivialRepl[MN.id] = ValT;
-                                MN.erased = true;
-                                continue;
+                            uint32_t MergedVal = ValT;
+                            if (!isIdenticalValue(ValT, ValF)) {
+                                cmpbe_node Sel;
+                                Sel.id = LIR.next_node_id++;
+                                Sel.op = cmpbe_op::SELECT;
+                                Sel.name = "ifconv_sel";
+                                Sel.num_components = MN.num_components;
+                                Sel.bit_width = MN.bit_width;
+                                Sel.is_float = MN.is_float;
+                                Sel.is_if_convert_select = true;
+                                Sel.args = {CondId, ValT, ValF};
+                                MergedVal = Sel.id;
+                                Hdr.nodes.push_back(std::move(Sel));
                             }
-                            MN.op = cmpbe_op::SELECT;
-                            MN.is_if_convert_select = true;
-                            MN.args = {CondId, ValT, ValF};
-                            MN.phi_incomings.clear();
+                            std::vector<std::pair<uint32_t, uint32_t>> NewInc;
+                            bool Inserted = false;
+                            for (const auto& inc : MN.phi_incomings) {
+                                if (inc.first == TLbl || inc.first == FLbl) {
+                                    if (!Inserted) {
+                                        NewInc.push_back({Hdr.label_id, MergedVal});
+                                        Inserted = true;
+                                    }
+                                    continue;
+                                }
+                                NewInc.push_back(inc);
+                            }
+                            MN.phi_incomings = std::move(NewInc);
+                            MN.args.clear();
+                            for (const auto& inc : MN.phi_incomings) MN.args.push_back(inc.second);
                         }
                     }
-                    Hdr.nodes.push_back(std::move(MN));
-                }
-
-                for (auto& B : LIR.blocks) {
-                    for (auto& N : B.nodes) {
-                        if (N.erased || N.op != cmpbe_op::PHI) continue;
-                        for (auto& inc : N.phi_incomings) {
-                            if (inc.first == MergeLbl || inc.first == TLbl || inc.first == FLbl) {
-                                inc.first = Hdr.label_id;
-                            }
-                        }
-                    }
-                }
-
-                std::vector<size_t> toDel = {ti, fi, mi};
-                std::sort(toDel.begin(), toDel.end(), std::greater<size_t>());
-                for (size_t idx : toDel) {
-                    LIR.blocks.erase(LIR.blocks.begin() + static_cast<ptrdiff_t>(idx));
+                    cmpbe_node BrNode;
+                    BrNode.id = LIR.next_node_id++;
+                    BrNode.op = cmpbe_op::BR;
+                    BrNode.name = "br_ifconv";
+                    BrNode.target_bb = MergeLbl;
+                    Hdr.nodes.push_back(std::move(BrNode));
+                    size_t hiDel = std::max(ti, fi);
+                    size_t loDel = std::min(ti, fi);
+                    LIR.blocks.erase(LIR.blocks.begin() + static_cast<ptrdiff_t>(hiDel));
+                    LIR.blocks.erase(LIR.blocks.begin() + static_cast<ptrdiff_t>(loDel));
                 }
                 return true;
             };

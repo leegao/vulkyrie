@@ -488,6 +488,37 @@ bool ValhallDAGToDAGISel::runOnMachineFunction(MachineFunction& MF) {
                     MI->addOperand(MachineOperand::CreateFPImm(0.0));
                     MBB->Instrs.push_back(std::move(MI));
                 }
+            } else if (I->OpcodeName == "trunc" && F->StageKind == "compute" && I->getNumOperands() >= 1 &&
+                       I->getType() && I->getType()->isIntegerTy(16)) {
+                uint32_t Dst = MF.createVirtualRegister();
+                VRegMap[I] = Dst;
+                auto MI = std::make_unique<MachineInstr>(0x0B0, "LSHIFT_AND.i64");
+                MI->addOperand(MachineOperand::CreateReg(Dst, true));
+                MI->addOperand(MachineOperand::CreateFAU(0, 0));
+                MI->addOperand(lowerValueOperand(I->getOperand(0), MF, VRegMap));
+                MI->addOperand(MachineOperand::CreateImm(0));
+                MBB->Instrs.push_back(std::move(MI));
+            } else if (I->OpcodeName == "zext" && F->StageKind == "compute" && I->getNumOperands() >= 1 &&
+                       I->getOperand(0) && VRegMap.count(I->getOperand(0)) &&
+                       !I->getMetadata("valhall.cvt") &&
+                       !(dynamic_cast<Instruction*>(I->getOperand(0)) &&
+                         dynamic_cast<Instruction*>(I->getOperand(0))->OpcodeName == "load")) {
+                uint32_t SrcReg = VRegMap[I->getOperand(0)];
+                VRegMap[I] = SrcReg;
+                // When zext i1 -> i32 converts a compare result to 0/1, tag the compare with ".i1".
+                auto* SrcI = dynamic_cast<Instruction*>(I->getOperand(0));
+                if (SrcI && (SrcI->OpcodeName == "fcmp" || SrcI->OpcodeName == "icmp") &&
+                    I->getType() && I->getType()->isIntegerTy(32)) {
+                    for (auto it = MBB->Instrs.rbegin(); it != MBB->Instrs.rend(); ++it) {
+                        if (!(*it)->Operands.empty() && (*it)->Operands[0].Kind == MachineOperand::MO_Register &&
+                            (*it)->Operands[0].RegNum == SrcReg &&
+                            ((*it)->Mnemonic.find("FCMP.") == 0 || (*it)->Mnemonic.find("ICMP.") == 0) &&
+                            (*it)->Mnemonic.find(".i1") == std::string::npos) {
+                            (*it)->Mnemonic += ".i1";
+                            break;
+                        }
+                    }
+                }
             } else if (I->isCast() && I->getNumOperands() >= 1) {
                 if (MF.SpirvVersion >= 0x00010600u &&
                     (I->OpcodeName == "fptrunc" || I->OpcodeName == "fpext")) {
@@ -501,23 +532,41 @@ bool ValhallDAGToDAGISel::runOnMachineFunction(MachineFunction& MF) {
                 VRegMap[I] = Dst;
                 std::string Mnem = "MOV.i32";
                 uint32_t Opc = 0x122;
-                if (I->OpcodeName == "fptosi")      { Mnem = "F32_TO_S32"; Opc = 0x3D0; }
-                else if (I->OpcodeName == "fptoui") { Mnem = "F32_TO_U32"; Opc = 0x3D2; }
-                else if (I->OpcodeName == "sitofp") {
-                    Type* SrcT = (I->getNumOperands() >= 1 && I->getOperand(0)) ? I->getOperand(0)->getType() : nullptr;
-                    Type* ElemT = (SrcT && SrcT->isVectorTy()) ? SrcT->getElementType() : SrcT;
-                    if (ElemT && ElemT->isIntegerTy(16)) { Mnem = "S16_TO_F32"; Opc = 0x3D4; }
-                    else if (ElemT && ElemT->isIntegerTy(8)) { Mnem = "S8_TO_F32"; Opc = 0x3D4; }
+                Type* SrcT = (I->getNumOperands() >= 1 && I->getOperand(0)) ? I->getOperand(0)->getType() : nullptr;
+                Type* DstT = I->getType();
+                Type* SrcElem = (SrcT && SrcT->isVectorTy()) ? SrcT->getElementType() : SrcT;
+                Type* DstElem = (DstT && DstT->isVectorTy()) ? DstT->getElementType() : DstT;
+                bool IsV2Src = (SrcT && SrcT->isVectorTy() && SrcT->getNumElements() == 2);
+                bool IsV2Dst = (DstT && DstT->isVectorTy() && DstT->getNumElements() == 2);
+                if (I->OpcodeName == "fptosi") {
+                    if (IsV2Src && SrcElem && SrcElem->isHalfTy()) { Mnem = "V2F16_TO_V2S16.rtz"; Opc = 0x3D0; }
+                    else if (SrcElem && SrcElem->isHalfTy()) { Mnem = "F16_TO_S32.rtz"; Opc = 0x3D0; }
+                    else { Mnem = "F32_TO_S32"; Opc = 0x3D0; }
+                } else if (I->OpcodeName == "fptoui") {
+                    if (IsV2Src && SrcElem && SrcElem->isHalfTy()) { Mnem = "V2F16_TO_V2U16.rtz"; Opc = 0x3D2; }
+                    else if (SrcElem && SrcElem->isHalfTy()) { Mnem = "F16_TO_U32.rtz"; Opc = 0x3D2; }
+                    else { Mnem = "F32_TO_U32"; Opc = 0x3D2; }
+                } else if (I->OpcodeName == "sitofp") {
+                    if (IsV2Dst && DstElem && DstElem->isHalfTy() && SrcElem && SrcElem->isIntegerTy(8)) { Mnem = "V2S8_TO_V2F16"; Opc = 0x3D4; }
+                    else if (IsV2Dst && DstElem && DstElem->isHalfTy() && SrcElem && SrcElem->isIntegerTy(16)) { Mnem = "V2S16_TO_V2F16"; Opc = 0x3D4; }
+                    else if (SrcElem && SrcElem->isIntegerTy(16)) { Mnem = "S16_TO_F32"; Opc = 0x3D4; }
+                    else if (SrcElem && SrcElem->isIntegerTy(8)) { Mnem = "S8_TO_F32"; Opc = 0x3D4; }
                     else { Mnem = "S32_TO_F32"; Opc = 0x3D4; }
-                }
-                else if (I->OpcodeName == "uitofp") {
-                    Type* SrcT = (I->getNumOperands() >= 1 && I->getOperand(0)) ? I->getOperand(0)->getType() : nullptr;
-                    Type* ElemT = (SrcT && SrcT->isVectorTy()) ? SrcT->getElementType() : SrcT;
-                    if (ElemT && ElemT->isIntegerTy(16)) { Mnem = "U16_TO_F32"; Opc = 0x3D6; }
-                    else if (ElemT && ElemT->isIntegerTy(8)) { Mnem = "U8_TO_F32"; Opc = 0x3D6; }
+                } else if (I->OpcodeName == "uitofp") {
+                    if (IsV2Dst && DstElem && DstElem->isHalfTy() && SrcElem && SrcElem->isIntegerTy(8)) { Mnem = "V2U8_TO_V2F16"; Opc = 0x3D6; }
+                    else if (IsV2Dst && DstElem && DstElem->isHalfTy() && SrcElem && SrcElem->isIntegerTy(16)) { Mnem = "V2U16_TO_V2F16"; Opc = 0x3D6; }
+                    else if (SrcElem && SrcElem->isIntegerTy(16)) { Mnem = "U16_TO_F32"; Opc = 0x3D6; }
+                    else if (SrcElem && SrcElem->isIntegerTy(8)) { Mnem = "U8_TO_F32"; Opc = 0x3D6; }
                     else { Mnem = "U32_TO_F32"; Opc = 0x3D6; }
-                }
-                else if (I->OpcodeName == "fptrunc"){ Mnem = "F32_TO_F16"; Opc = 0x3D8; }
+                } else if (I->OpcodeName == "zext") {
+                    if (IsV2Dst && SrcElem && SrcElem->isIntegerTy(8) && DstElem && DstElem->isIntegerTy(16)) { Mnem = "V2U8_TO_V2U16"; Opc = 0x3D8; }
+                    else if (SrcElem && SrcElem->isIntegerTy(8) && DstElem && DstElem->isIntegerTy(32)) { Mnem = "U8_TO_U32"; Opc = 0x3D8; }
+                    else if (SrcElem && SrcElem->isIntegerTy(16) && DstElem && DstElem->isIntegerTy(32)) { Mnem = "U16_TO_U32"; Opc = 0x3D8; }
+                } else if (I->OpcodeName == "sext") {
+                    if (IsV2Dst && SrcElem && SrcElem->isIntegerTy(8) && DstElem && DstElem->isIntegerTy(16)) { Mnem = "V2S8_TO_V2S16"; Opc = 0x3D8; }
+                    else if (SrcElem && SrcElem->isIntegerTy(8) && DstElem && DstElem->isIntegerTy(32)) { Mnem = "S8_TO_S32"; Opc = 0x3D8; }
+                    else if (SrcElem && SrcElem->isIntegerTy(16) && DstElem && DstElem->isIntegerTy(32)) { Mnem = "S16_TO_S32"; Opc = 0x3D8; }
+                } else if (I->OpcodeName == "fptrunc") { Mnem = "F32_TO_F16"; Opc = 0x3D8; }
                 else if (I->OpcodeName == "fpext")  { Mnem = "F16_TO_F32"; Opc = 0x3DA; }
                 if (MDNode* CvtMD = I->getMetadata("valhall.cvt")) {
                     if (!CvtMD->Values.empty()) {
@@ -684,19 +733,7 @@ bool ValhallDAGToDAGISel::runOnMachineFunction(MachineFunction& MF) {
                 MI->addOperand(lowerValueOperand(I->getOperand(0), MF, VRegMap));
                 MI->addOperand(lowerValueOperand(I->getOperand(1), MF, VRegMap));
                 MBB->Instrs.push_back(std::move(MI));
-            } else if (I->OpcodeName == "trunc" && F->StageKind == "compute" && I->getNumOperands() >= 1 &&
-                       I->getType() && I->getType()->isIntegerTy(16)) {
-                uint32_t Dst = MF.createVirtualRegister();
-                VRegMap[I] = Dst;
-                auto MI = std::make_unique<MachineInstr>(0x0B0, "LSHIFT_AND.i64");
-                MI->addOperand(MachineOperand::CreateReg(Dst, true));
-                MI->addOperand(MachineOperand::CreateFAU(0, 0));
-                MI->addOperand(lowerValueOperand(I->getOperand(0), MF, VRegMap));
-                MI->addOperand(MachineOperand::CreateImm(0));
-                MBB->Instrs.push_back(std::move(MI));
-            } else if (I->OpcodeName == "zext" && F->StageKind == "compute" && I->getNumOperands() >= 1 &&
-                       I->getOperand(0) && VRegMap.count(I->getOperand(0))) {
-                VRegMap[I] = VRegMap[I->getOperand(0)];
+
             } else if (I->OpcodeName == "call") {
                 const std::string& Intr = I->IntrinsicName;
                 if (Intr.find("llvm.fma") == 0 && I->getNumOperands() >= 3) {
@@ -839,7 +876,10 @@ bool ValhallDAGToDAGISel::runOnMachineFunction(MachineFunction& MF) {
                 } else if ((Intr == "llvm.mali.iabs.i32" || Intr.find("llvm.abs.") == 0) && I->getNumOperands() >= 1) {
                     uint32_t Dst = MF.createVirtualRegister();
                     VRegMap[I] = Dst;
-                    auto MI = std::make_unique<MachineInstr>(0x218, "IABS.s32");
+                    std::string Mnem = "IABS.s32";
+                    if (Intr.find("v4i8") != std::string::npos) Mnem = "IABS.v4s8";
+                    else if (Intr.find("v2i16") != std::string::npos) Mnem = "IABS.v2s16";
+                    auto MI = std::make_unique<MachineInstr>(0x218, Mnem);
                     MI->addOperand(MachineOperand::CreateReg(Dst, true));
                     MI->addOperand(lowerValueOperand(I->getOperand(0), MF, VRegMap));
                     MBB->Instrs.push_back(std::move(MI));
@@ -856,7 +896,30 @@ bool ValhallDAGToDAGISel::runOnMachineFunction(MachineFunction& MF) {
                     Fe->addOperand(MachineOperand::CreateReg(EReg, true));
                     Fe->addOperand(lowerValueOperand(I->getOperand(0), MF, VRegMap));
                     MBB->Instrs.push_back(std::move(Fe));
-                } else if (Intr == "llvm.mali.ldexp.f32" && I->getNumOperands() >= 2) {
+                } else if (Intr == "llvm.bifrost.frexpe.i32" && I->getNumOperands() >= 1) {
+                    uint32_t Dst = MF.createVirtualRegister();
+                    VRegMap[I] = Dst;
+                    auto MI = std::make_unique<MachineInstr>(0x3EA, "FREXPE.f32");
+                    MI->addOperand(MachineOperand::CreateReg(Dst, true));
+                    MI->addOperand(lowerValueOperand(I->getOperand(0), MF, VRegMap));
+                    MBB->Instrs.push_back(std::move(MI));
+                } else if (Intr == "llvm.bifrost.frexpm.f32" && I->getNumOperands() >= 1) {
+                    uint32_t Dst = MF.createVirtualRegister();
+                    VRegMap[I] = Dst;
+                    auto MI = std::make_unique<MachineInstr>(0x3EB, "FREXPM.f32");
+                    MI->addOperand(MachineOperand::CreateReg(Dst, true));
+                    MI->addOperand(lowerValueOperand(I->getOperand(0), MF, VRegMap));
+                    MBB->Instrs.push_back(std::move(MI));
+                } else if ((Intr == "llvm.fshl.i32" || Intr == "llvm.fshr.i32") && I->getNumOperands() >= 3 &&
+                           I->getOperand(0) == I->getOperand(1)) {
+                    uint32_t Dst = MF.createVirtualRegister();
+                    VRegMap[I] = Dst;
+                    auto MI = std::make_unique<MachineInstr>(0x0B4, Intr == "llvm.fshl.i32" ? "LROT.i32" : "RROT.i32");
+                    MI->addOperand(MachineOperand::CreateReg(Dst, true));
+                    MI->addOperand(lowerValueOperand(I->getOperand(0), MF, VRegMap));
+                    MI->addOperand(lowerValueOperand(I->getOperand(2), MF, VRegMap));
+                    MBB->Instrs.push_back(std::move(MI));
+                } else if ((Intr == "llvm.mali.ldexp.f32" || Intr == "llvm.bifrost.ldexp.f32") && I->getNumOperands() >= 2) {
                     uint32_t Dst = MF.createVirtualRegister();
                     VRegMap[I] = Dst;
                     auto MI = std::make_unique<MachineInstr>(0x3EE, "FMA_RSCALE.f32");
@@ -1081,11 +1144,34 @@ bool ValhallDAGToDAGISel::runOnMachineFunction(MachineFunction& MF) {
                            I->getNumOperands() >= 1) {
                     uint32_t Dst = MF.createVirtualRegister();
                     VRegMap[I] = Dst;
+                    Type* SrcT = I->getOperand(0) ? I->getOperand(0)->getType() : nullptr;
+                    Type* SrcElem = (SrcT && SrcT->isVectorTy()) ? SrcT->getElementType() : SrcT;
+                    bool SrcIsHalf = (SrcElem && SrcElem->isHalfTy());
                     std::string Mnem = "F32_TO_S32.rtz";
                     uint32_t Opc = 0x3D0;
-                    if (Intr.find("fptoui") != std::string::npos) { Mnem = "F32_TO_U32.rtz"; Opc = 0x3D2; }
-                    else if (Intr.find("sitofp") != std::string::npos) { Mnem = (Intr.find("f16") != std::string::npos) ? "S16_TO_F16" : "S32_TO_F32"; Opc = 0x3D4; }
-                    else if (Intr.find("uitofp") != std::string::npos) { Mnem = (Intr.find("f16") != std::string::npos) ? "U16_TO_F16" : "U32_TO_F32"; Opc = 0x3D6; }
+                    if (Intr.find("fptosi") != std::string::npos) {
+                        if (Intr.find(".v2i16") != std::string::npos) Mnem = "V2F16_TO_V2S16.rtz";
+                        else if (SrcIsHalf) Mnem = "F16_TO_S32.rtz";
+                        else Mnem = "F32_TO_S32.rtz";
+                        Opc = 0x3D0;
+                    } else if (Intr.find("fptoui") != std::string::npos) {
+                        if (Intr.find(".v2i16") != std::string::npos) Mnem = "V2F16_TO_V2U16.rtz";
+                        else if (SrcIsHalf) Mnem = "F16_TO_U32.rtz";
+                        else Mnem = "F32_TO_U32.rtz";
+                        Opc = 0x3D2;
+                    } else if (Intr.find("sitofp") != std::string::npos) {
+                        if (Intr.find(".v2f16.v2i8") != std::string::npos) Mnem = "V2S8_TO_V2F16";
+                        else if (Intr.find(".v2f16") != std::string::npos) Mnem = "V2S16_TO_V2F16";
+                        else if (Intr.find("f16") != std::string::npos) Mnem = "S16_TO_F16";
+                        else Mnem = "S32_TO_F32";
+                        Opc = 0x3D4;
+                    } else if (Intr.find("uitofp") != std::string::npos) {
+                        if (Intr.find(".v2f16.v2i8") != std::string::npos) Mnem = "V2U8_TO_V2F16";
+                        else if (Intr.find(".v2f16") != std::string::npos) Mnem = "V2U16_TO_V2F16";
+                        else if (Intr.find("f16") != std::string::npos) Mnem = "U16_TO_F16";
+                        else Mnem = "U32_TO_F32";
+                        Opc = 0x3D6;
+                    }
                     auto MI = std::make_unique<MachineInstr>(Opc, Mnem);
                     MI->addOperand(MachineOperand::CreateReg(Dst, true));
                     MI->addOperand(lowerValueOperand(I->getOperand(0), MF, VRegMap));

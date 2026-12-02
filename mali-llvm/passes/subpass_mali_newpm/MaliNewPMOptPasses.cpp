@@ -1096,9 +1096,13 @@ PreservedAnalyses MaliIC::run(Function& F, FunctionAnalysisManager& FAM) {
                         continue;
                     }
                     if (RHS && RHS->IsConstant && std::abs(RHS->ConstFP - 1.0) < 1e-9) {
-                        I->doRAUW(LHS);
-                        IterChanged = true;
-                        continue;
+                        auto* LhsI = dynamic_cast<Instruction*>(LHS);
+                        if (!(LhsI && LhsI->OpcodeName == "call" &&
+                              LhsI->IntrinsicName.find("recip.fast") != std::string::npos)) {
+                            I->doRAUW(LHS);
+                            IterChanged = true;
+                            continue;
+                        }
                     }
                     if (RHS && RHS->IsConstant && std::abs(RHS->ConstFP) < 1e-9) {
                         Value* Zero = F.getOrCreateConstFloat(0.0, I->getType());

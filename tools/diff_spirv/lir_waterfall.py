@@ -14,6 +14,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
+import difflib
 import re
 import subprocess
 
@@ -95,7 +96,7 @@ _LIR_PASS_HDR_RE = re.compile(
     r"^===\s*\[CMPBE LIR PASS #(\d+):\s*([^\]]+)\]\s*BBs=(\d+)\s+LIRNodes=(\d+)"
     r"(?:\s+TopOpcodes=\{([^}]*)\})?\s*===$"
 )
-_LIR_NODE_RE = re.compile(r"^%\d+\s*=\s*(op\d+)\b")
+_LIR_NODE_RE = re.compile(r"^%\d+\s*=\s*([A-Za-z0-9_.\-]+)")
 
 
 def _parse_top_opcodes(raw: Optional[str]) -> Dict[str, int]:
@@ -239,15 +240,17 @@ def run_lir_waterfall(
     bins: CompilerPaths,
     stage: str = "auto",
     timeout: int = 20,
+    *,
+    emit_full_r54: bool = True,
 ) -> LirWaterfallResult:
-    """Execute both compilers with `--emit lir` and align their LIR pass traces."""
+    """Execute both compilers with LIR emission and align their LIR pass traces."""
     spv_str = str(spv_path)
     resolved_stage = detect_spirv_stage(spv_str) if stage == "auto" else stage
     r54_cmd = [
         bins.r54_oracle,
         "--spirv", spv_str,
         "--stage", _map_stage_for_r54(resolved_stage),
-        "--emit", "lir",
+        "--emit", "lir-full" if emit_full_r54 else "lir",
         "--timeout", str(max(5, timeout - 2)),
     ]
     vm_cmd = [
@@ -286,6 +289,118 @@ def _fmt_hist(hist: Dict[str, int], *, translate: bool = False, limit: int = 4) 
     items = sorted(hist.items(), key=lambda kv: (-kv[1], kv[0]))[:limit]
     parts = [f"{cmpbe_op_name(k) if translate else k}:{v}" for k, v in items]
     return ",".join(parts)
+
+
+
+_VM_TO_CANON_OP = {
+    "CONST_INT": "CONST",
+    "CONST_FLOAT": "CONST",
+    "CONST_VEC": "CONST",
+    "LD_BUFFER": "LD_BUF",
+    "ST_BUFFER": "ST_BUF",
+    "LD_VAR_INTERP": "LD_VAR",
+    "BR": "BRANCH",
+    "CONDBR": "COND_BRANCH",
+    "VECTOR_COMBINE": "COMBINE",
+    "SWIZZLE": "EXTRACT",
+}
+
+
+def _canonical_lir_op(op_token: str, *, is_vm: bool) -> str:
+    """Normalize r54p3 (`CONST.i32`) and mali-llvm (`op2`) opcodes to comparable keys."""
+    if is_vm:
+        name = cmpbe_op_name(op_token)
+        return _VM_TO_CANON_OP.get(name, name)
+    base = op_token.split(".", 1)[0]
+    return base
+
+
+def _format_vm_node_line(nline: str) -> str:
+    """Replace raw `opN` token in a mali-llvm LIR line with its readable opcode name."""
+    m = _LIR_NODE_RE.match(nline)
+    if not m:
+        return nline
+    tok = m.group(1)
+    readable = cmpbe_op_name(tok)
+    if readable == tok:
+        return nline
+    return nline[: m.start(1)] + readable + nline[m.end(1) :]
+
+
+def _flatten_bb_nodes(snap: LirPassSnapshot, *, is_vm: bool) -> Tuple[List[str], List[str]]:
+    """Flatten a snapshot's BBs and nodes into (align_keys, display_lines)."""
+    keys: List[str] = []
+    display: List[str] = []
+    for bb_name, nodes in snap.bb_nodes.items():
+        keys.append("<BB>")
+        display.append(f"[{bb_name}] ({len(nodes)} nodes)")
+        for nline in nodes:
+            m = _LIR_NODE_RE.match(nline)
+            op_tok = m.group(1) if m else nline
+            keys.append(_canonical_lir_op(op_tok, is_vm=is_vm))
+            display.append(_format_vm_node_line(nline) if is_vm else nline)
+    return keys, display
+
+
+def format_lir_side_by_side(
+    r54_snap: LirPassSnapshot,
+    vm_snap: LirPassSnapshot,
+    pass_label: str,
+    *,
+    max_rows: int = 60,
+    col_width: int = 52,
+) -> List[str]:
+    """Render an aligned two-sided side-by-side LIR diff between r54p3 and mali-llvm."""
+    r_keys, r_disp = _flatten_bb_nodes(r54_snap, is_vm=False)
+    v_keys, v_disp = _flatten_bb_nodes(vm_snap, is_vm=True)
+
+    sm = difflib.SequenceMatcher(a=r_keys, b=v_keys, autojunk=False)
+    aligned: List[Tuple[str, str, str]] = []
+    for tag, i1, i2, j1, j2 in sm.get_opcodes():
+        if tag == "equal":
+            for k in range(i2 - i1):
+                aligned.append(("==", r_disp[i1 + k], v_disp[j1 + k]))
+        elif tag == "replace":
+            n_r = i2 - i1
+            n_v = j2 - j1
+            n_common = min(n_r, n_v)
+            for k in range(n_common):
+                aligned.append(("!=", r_disp[i1 + k], v_disp[j1 + k]))
+            for k in range(n_common, n_r):
+                aligned.append(("--", r_disp[i1 + k], "<missing>"))
+            for k in range(n_common, n_v):
+                aligned.append(("++", "<missing>", v_disp[j1 + k]))
+        elif tag == "delete":
+            for k in range(i1, i2):
+                aligned.append(("--", r_disp[k], "<missing>"))
+        elif tag == "insert":
+            for k in range(j1, j2):
+                aligned.append(("++", "<missing>", v_disp[k]))
+
+    def _trunc(s: str) -> str:
+        return s if len(s) <= col_width else s[: col_width - 3] + "..."
+
+    out: List[str] = []
+    out.append(
+        f"  {'St':3s} | {f'r54p3 ({pass_label})':{col_width}s} | {f'mali-llvm ({pass_label})':{col_width}s}"
+    )
+    out.append("  " + "-" * (col_width * 2 + 10))
+    for st, r_s, v_s in aligned[:max_rows]:
+        out.append(f"  {st:3s} | {_trunc(r_s):{col_width}s} | {_trunc(v_s):{col_width}s}")
+    if len(aligned) > max_rows:
+        out.append(f"  ... ({len(aligned) - max_rows} more aligned rows truncated)")
+
+    # Canonical opcode delta summary
+    r_cnt = Counter(k for k in r_keys if k != "<BB>")
+    v_cnt = Counter(k for k in v_keys if k != "<BB>")
+    all_ops = sorted(set(r_cnt) | set(v_cnt))
+    deltas = [(op, v_cnt[op] - r_cnt[op], r_cnt[op], v_cnt[op]) for op in all_ops if v_cnt[op] != r_cnt[op]]
+    if deltas:
+        deltas.sort(key=lambda x: (-abs(x[1]), x[0]))
+        summary = ", ".join(f"{op}:{r}->{v}({d:+d})" for op, d, r, v in deltas[:12])
+        out.append("")
+        out.append(f"  Canonical Op Deltas (r54->vm): {summary}")
+    return out
 
 
 def format_lir_waterfall_report(
@@ -347,10 +462,19 @@ def format_lir_waterfall_report(
     )
     if div_row.r54 and div_row.r54.top_opcodes:
         lines.append(f"  r54p3 TopOpcodes : {_fmt_hist(div_row.r54.top_opcodes, limit=8)}")
+    if div_row.r54 and div_row.r54.bb_nodes:
+        r_bb_summary = ", ".join(f"{bb.split()[0]}:{len(ns)}" for bb, ns in div_row.r54.bb_nodes.items())
+        lines.append(f"  r54p3 BBs        : {r_bb_summary or '(none)'}")
     if div_row.vm:
         bb_summary = ", ".join(f"{bb}:{len(ns)}" for bb, ns in div_row.vm.bb_nodes.items())
         lines.append(f"  mali-llvm BBs    : {bb_summary or '(none)'}")
         lines.append(f"  mali-llvm Ops    : {_fmt_hist(div_row.vm.op_hist, translate=True, limit=12)}")
+    if div_row.r54 and div_row.vm and div_row.r54.bb_nodes:
+        pass_label = div_row.pass_name if div_row.occ == 1 else f"{div_row.pass_name}#{div_row.occ}"
+        lines.append("")
+        lines.append(f"--- Side-by-Side LIR Diff at First Divergence: {pass_label} (up to {max_rows} rows) ---")
+        lines.extend(format_lir_side_by_side(div_row.r54, div_row.vm, pass_label, max_rows=max_rows))
+    elif div_row.vm:
         lines.append("")
         lines.append(f"  mali-llvm LIR nodes at {div_row.pass_name} (up to {max_rows} lines):")
         shown = 0
@@ -380,7 +504,7 @@ def run_lir_waterfall_sweep(
     """Run LIR waterfall across a directory of SPIR-V shaders and aggregate per-pass gaps."""
     results: List[LirWaterfallResult] = []
     with ThreadPoolExecutor(max_workers=max(1, jobs)) as ex:
-        futs = {ex.submit(run_lir_waterfall, p, bins, "auto", timeout): p for p in spv_files}
+        futs = {ex.submit(run_lir_waterfall, p, bins, "auto", timeout, emit_full_r54=False): p for p in spv_files}
         for fut in as_completed(futs):
             results.append(fut.result())
     results.sort(key=lambda r: r.shader)
@@ -574,16 +698,19 @@ def run_lir_full_diff(
         str(oracle_bin),
         "--emit", "lir-full",
         "--pass", pass_name,
-        "--stage", resolved_stage,
+        "--stage", _map_stage_for_r54(resolved_stage),
         "--spirv", str(spv_path),
     ]
     vm_cmd = [
         str(paths.mali_llvm),
         "--emit", "lir",
+        "--reference-r54p3",
         "--stage", resolved_stage,
         "--spirv", str(spv_path),
     ]
-    r54_proc = subprocess.run(r54_cmd, capture_output=True, text=True, timeout=60)
+    r54_proc = subprocess.run(
+        r54_cmd, capture_output=True, text=True, timeout=60, env=_build_r54_env(str(oracle_bin))
+    )
     vm_proc = subprocess.run(vm_cmd, capture_output=True, text=True, timeout=60)
 
     r54_block = extract_pass_block(r54_proc.stdout + "\n" + r54_proc.stderr, pass_name, occ)
