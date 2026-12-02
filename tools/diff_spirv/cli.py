@@ -150,6 +150,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--stop-at", dest="stop_at", default=None, help="Stop r54p3 oracle at pass <name> and emit its IR in --bisect")
     p.add_argument("--waterfall", action="store_true", help="Run first-divergence waterfall across matched passes with side-by-side canonical IR")
     p.add_argument("--waterfall-lir", action="store_true", help="Run Layer-1 CMPBE LIR first-divergence waterfall (stops at first diverging LIR pass)")
+    p.add_argument("--diff-lir-full", metavar="PASS[#N]", help="Side-by-side full LIR dump of r54p3 (--emit lir-full) vs mali-llvm for a single pass")
     p.add_argument("--full-waterfall", action="store_true", help="Check all waterfall passes without stopping at first divergence")
     p.add_argument("--shrink", action="store_true", help="Shrink a diverging shader with spirv-reduce (requires single shader)")
     p.add_argument("--shrink-out", default=None, help="Output path for shrunk .spv shader (default: <shader>.reduced.spv)")
@@ -215,6 +216,13 @@ def main(argv: Optional[List[str]] = None) -> int:
             json_out=args.json_out,
         )
         print(report)
+        return 0
+
+    if args.diff_lir_full:
+        if not args.shader:
+            parser.error("--diff-lir-full requires <shader.spv>")
+        from tools.diff_spirv.lir_waterfall import run_lir_full_diff
+        print(run_lir_full_diff(Path(args.shader), paths, args.diff_lir_full, stage=args.stage))
         return 0
 
     if args.waterfall_lir:

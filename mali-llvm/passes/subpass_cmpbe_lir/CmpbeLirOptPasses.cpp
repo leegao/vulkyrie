@@ -1130,6 +1130,70 @@ int pass_constant_fold_blocks(cmpbep_pass_manager_context* pm_ctx) {
         }
     }
 
+    if (LIR.blocks.size() > 1 && LIR.blocks[0].name != "prologue") {
+        bool Merged = true;
+        while (Merged) {
+            Merged = false;
+            std::unordered_map<uint32_t, int> PredCount;
+            std::unordered_map<uint32_t, size_t> LblToIdx;
+            for (size_t i = 0; i < LIR.blocks.size(); ++i) {
+                LblToIdx[LIR.blocks[i].label_id] = i;
+            }
+            for (const auto& B : LIR.blocks) {
+                for (const auto& N : B.nodes) {
+                    if (N.erased) continue;
+                    if (N.op == cmpbe_op::BR && N.target_bb != 0) PredCount[N.target_bb]++;
+                    else if (N.op == cmpbe_op::CONDBR) {
+                        if (N.target_bb != 0) PredCount[N.target_bb]++;
+                        if (N.false_bb != 0 && N.false_bb != N.target_bb) PredCount[N.false_bb]++;
+                    } else if (N.op == cmpbe_op::SWITCH) {
+                        if (N.target_bb != 0) PredCount[N.target_bb]++;
+                        for (int t : N.swizzle) if (t != 0) PredCount[static_cast<uint32_t>(t)]++;
+                    }
+                }
+            }
+            for (size_t i = 0; i < LIR.blocks.size(); ++i) {
+                auto& A = LIR.blocks[i];
+                int tIdx = -1;
+                bool hasDiscard = false;
+                for (int ni = static_cast<int>(A.nodes.size()) - 1; ni >= 0; --ni) {
+                    if (A.nodes[ni].erased) continue;
+                    if (tIdx < 0) tIdx = ni;
+                    if (A.nodes[ni].op == cmpbe_op::DISCARD) hasDiscard = true;
+                }
+                if (tIdx < 0 || hasDiscard) continue;
+                if (A.nodes[tIdx].op != cmpbe_op::BR || A.nodes[tIdx].target_bb == 0) continue;
+                uint32_t tgt = A.nodes[tIdx].target_bb;
+                if (tgt == A.label_id || PredCount[tgt] != 1) continue;
+                auto it = LblToIdx.find(tgt);
+                if (it == LblToIdx.end() || it->second == 0) continue;
+                size_t j = it->second;
+                bool hasPhi = false;
+                for (const auto& N : LIR.blocks[j].nodes) {
+                    if (!N.erased && N.op == cmpbe_op::PHI) { hasPhi = true; break; }
+                }
+                if (hasPhi) continue;
+                A.nodes[tIdx].erased = true;
+                for (auto& N : LIR.blocks[j].nodes) {
+                    if (!N.erased) A.nodes.push_back(std::move(N));
+                }
+                uint32_t oldLbl = LIR.blocks[j].label_id;
+                uint32_t newLbl = A.label_id;
+                LIR.blocks.erase(LIR.blocks.begin() + static_cast<ptrdiff_t>(j));
+                for (auto& B : LIR.blocks) {
+                    for (auto& N : B.nodes) {
+                        if (N.erased || N.op != cmpbe_op::PHI) continue;
+                        for (auto& inc : N.phi_incomings) {
+                            if (inc.first == oldLbl) inc.first = newLbl;
+                        }
+                    }
+                }
+                Merged = true;
+                break;
+            }
+        }
+    }
+
     LIR.recomputeUseCounts();
     return 0;
 }
@@ -1314,70 +1378,6 @@ int pass_reassociate_nodes(cmpbep_pass_manager_context* pm_ctx) {
 // matching r55p0's 2-BB structure on opselect.spv before mali-simplifycfg merges them.
 int pass_optimize_basic_block_sequences(cmpbep_pass_manager_context* pm_ctx) {
     auto& LIR = pm_ctx->shader_ctx->lir;
-    for (size_t bbi = 0; bbi < LIR.blocks.size(); ++bbi) {
-        auto& BB = LIR.blocks[bbi];
-        int tIdx = -1;
-        for (int ni = static_cast<int>(BB.nodes.size()) - 1; ni >= 0; --ni) {
-            if (!BB.nodes[ni].erased) { tIdx = ni; break; }
-        }
-        if (tIdx < 0) continue;
-        cmpbe_node& Term = BB.nodes[tIdx];
-        if (Term.op == cmpbe_op::CONDBR && !Term.args.empty()) {
-            uint32_t TrueLbl = Term.target_bb;
-            uint32_t FalseLbl = Term.false_bb;
-            for (size_t k = 0; k < LIR.blocks.size(); ++k) {
-                auto& CandBB = LIR.blocks[k];
-                if (CandBB.label_id == TrueLbl) {
-                    bool OnlyDiscardRet = true;
-                    bool HasDiscard = false;
-                    auto isPureRetBlock = [&](uint32_t Lbl) -> bool {
-                        for (const auto& B2 : LIR.blocks) {
-                            if (B2.label_id != Lbl) continue;
-                            bool HasRet = false;
-                            for (const auto& N2 : B2.nodes) {
-                                if (N2.erased) continue;
-                                if (N2.op == cmpbe_op::RET) HasRet = true;
-                                else if (N2.op == cmpbe_op::PHI && N2.use_count == 0) continue;
-                                else return false;
-                            }
-                            return HasRet;
-                        }
-                        return false;
-                    };
-                    for (const auto& CN : CandBB.nodes) {
-                        if (CN.erased) continue;
-                        if (CN.op == cmpbe_op::DISCARD) HasDiscard = true;
-                        else if (CN.op != cmpbe_op::RET &&
-                                 !(CN.op == cmpbe_op::BR &&
-                                   (CN.target_bb == FalseLbl || isPureRetBlock(CN.target_bb)))) {
-                            OnlyDiscardRet = false;
-                        }
-                    }
-                    if (HasDiscard && OnlyDiscardRet) {
-                        uint32_t CondNodeId = Term.args[0];
-                        Term.op = cmpbe_op::DISCARD;
-                        Term.name = "discard_cond";
-                        Term.args = {CondNodeId};
-                        Term.target_bb = 0;
-                        Term.false_bb = 0;
-
-                        cmpbe_node BrNode;
-                        BrNode.id = LIR.next_node_id++;
-                        BrNode.op = cmpbe_op::BR;
-                        BrNode.name = "br";
-                        BrNode.num_components = 0;
-                        BrNode.bit_width = 0;
-                        BrNode.is_float = false;
-                        BrNode.target_bb = FalseLbl;
-                        BB.nodes.push_back(std::move(BrNode));
-
-                        LIR.blocks.erase(LIR.blocks.begin() + static_cast<ptrdiff_t>(k));
-                        break;
-                    }
-                }
-            }
-        }
-    }
     // Merge straight-line basic block chains (A ending in unconditional BR B where B has
     // a single predecessor A and no active PHI nodes), matching DDK r54p3
     // `optimize_basic_block_sequences` (0x01d6a530).
@@ -1484,22 +1484,34 @@ int pass_optimize_basic_block_joins(cmpbep_pass_manager_context* pm_ctx) {
         for (size_t ji = 1; ji < LIR.blocks.size(); ++ji) {
             const auto& J = LIR.blocks[ji];
             if (J.name == "epilogue") continue;
-            const cmpbe_node* OnlyNode = nullptr;
-            bool IsEmptyBr = true;
+
+            // J must contain only PHI nodes (zero or more) followed by an unconditional BR M.
+            std::vector<const cmpbe_node*> JPhis;
+            const cmpbe_node* TermNode = nullptr;
+            bool IsJoinOnly = true;
             for (const auto& N : J.nodes) {
                 if (N.erased) continue;
-                if (OnlyNode != nullptr) { IsEmptyBr = false; break; }
-                OnlyNode = &N;
+                if (TermNode != nullptr) { IsJoinOnly = false; break; }
+                if (N.op == cmpbe_op::PHI) {
+                    JPhis.push_back(&N);
+                } else if (N.op == cmpbe_op::BR) {
+                    TermNode = &N;
+                } else {
+                    IsJoinOnly = false;
+                    break;
+                }
             }
-            if (!IsEmptyBr || !OnlyNode || OnlyNode->op != cmpbe_op::BR) continue;
+            if (!IsJoinOnly || !TermNode || TermNode->op != cmpbe_op::BR) continue;
             uint32_t JLbl = J.label_id;
-            uint32_t MLbl = OnlyNode->target_bb;
+            uint32_t MLbl = TermNode->target_bb;
             if (MLbl == 0 || MLbl == JLbl) continue;
             auto mIt = LblToIdx.find(MLbl);
-            if (mIt == LblToIdx.end()) continue;
-            auto& M = LIR.blocks[mIt->second];
+            if (mIt == LblToIdx.end() || mIt->second == ji) continue;
+            size_t mi = mIt->second;
+            auto& M = LIR.blocks[mi];
 
             std::vector<size_t> JPreds;
+            std::unordered_set<uint32_t> JPredLbls;
             bool Unsafe = false;
             for (size_t pi = 0; pi < LIR.blocks.size(); ++pi) {
                 if (pi == ji) continue;
@@ -1528,24 +1540,88 @@ int pass_optimize_basic_block_joins(cmpbep_pass_manager_context* pm_ctx) {
                         if (static_cast<uint32_t>(T.const_ints[k]) == JLbl) Unsafe = true;
                     }
                 }
-                if (RefsJ) JPreds.push_back(pi);
+                if (RefsJ) {
+                    if (pi == mi) { Unsafe = true; break; }
+                    JPreds.push_back(pi);
+                    JPredLbls.insert(P.label_id);
+                }
             }
             if (Unsafe || JPreds.empty()) continue;
 
+            // Ensure no predecessor of J already appears in any PHI of M (prevents duplicate edges).
             bool MHasPhi = false;
             bool PhiConflict = false;
             for (const auto& MN : M.nodes) {
                 if (MN.erased || MN.op != cmpbe_op::PHI) continue;
                 MHasPhi = true;
-                if (JPreds.size() != 1) { PhiConflict = true; break; }
-                uint32_t PLbl = LIR.blocks[JPreds[0]].label_id;
                 for (const auto& inc : MN.phi_incomings) {
-                    if (inc.first == PLbl) { PhiConflict = true; break; }
+                    if (JPredLbls.count(inc.first)) { PhiConflict = true; break; }
                 }
                 if (PhiConflict) break;
             }
             if (PhiConflict) continue;
 
+            // If J has PHI nodes, verify every J-PHI is ONLY used as an incoming on edge JLbl in M's PHIs.
+            std::unordered_map<uint32_t, const cmpbe_node*> JPhiMap;
+            if (!JPhis.empty()) {
+                if (!MHasPhi) continue;
+                for (const cmpbe_node* JP : JPhis) {
+                    // Require every incoming label in JP to match a predecessor of J.
+                    if (JP->phi_incomings.empty()) { PhiConflict = true; break; }
+                    JPhiMap[JP->id] = JP;
+                }
+                if (PhiConflict) continue;
+
+                // Scan all active nodes in the module to verify no external uses of J-PHIs exist.
+                for (size_t bi = 0; bi < LIR.blocks.size() && !PhiConflict; ++bi) {
+                    for (const auto& N : LIR.blocks[bi].nodes) {
+                        if (N.erased) continue;
+                        if (bi == mi && N.op == cmpbe_op::PHI) {
+                            for (const auto& inc : N.phi_incomings) {
+                                if (JPhiMap.count(inc.second) && inc.first != JLbl) {
+                                    PhiConflict = true;
+                                    break;
+                                }
+                            }
+                        } else {
+                            for (uint32_t a : N.args) {
+                                if (JPhiMap.count(a)) { PhiConflict = true; break; }
+                            }
+                        }
+                        if (PhiConflict) break;
+                    }
+                }
+                if (PhiConflict) continue;
+            }
+
+            // Rewrite M's PHIs to expand edge JLbl into J's predecessors (flattening nested J-PHIs).
+            if (MHasPhi) {
+                for (auto& MN : M.nodes) {
+                    if (MN.erased || MN.op != cmpbe_op::PHI) continue;
+                    std::vector<std::pair<uint32_t, uint32_t>> NewInc;
+                    for (const auto& inc : MN.phi_incomings) {
+                        if (inc.first != JLbl) {
+                            NewInc.push_back(inc);
+                            continue;
+                        }
+                        auto jpIt = JPhiMap.find(inc.second);
+                        if (jpIt != JPhiMap.end()) {
+                            for (const auto& sub : jpIt->second->phi_incomings) {
+                                NewInc.push_back(sub);
+                            }
+                        } else {
+                            for (size_t pi : JPreds) {
+                                NewInc.push_back({LIR.blocks[pi].label_id, inc.second});
+                            }
+                        }
+                    }
+                    MN.phi_incomings = std::move(NewInc);
+                    MN.args.clear();
+                    for (const auto& inc : MN.phi_incomings) MN.args.push_back(inc.second);
+                }
+            }
+
+            // Redirect all predecessors of J directly to M.
             for (size_t pi : JPreds) {
                 auto& P = LIR.blocks[pi];
                 for (int ni = static_cast<int>(P.nodes.size()) - 1; ni >= 0; --ni) {
@@ -1559,15 +1635,7 @@ int pass_optimize_basic_block_joins(cmpbep_pass_manager_context* pm_ctx) {
                     break;
                 }
             }
-            if (MHasPhi && JPreds.size() == 1) {
-                uint32_t PLbl = LIR.blocks[JPreds[0]].label_id;
-                for (auto& MN : M.nodes) {
-                    if (MN.erased || MN.op != cmpbe_op::PHI) continue;
-                    for (auto& inc : MN.phi_incomings) {
-                        if (inc.first == JLbl) inc.first = PLbl;
-                    }
-                }
-            }
+
             LIR.blocks.erase(LIR.blocks.begin() + static_cast<ptrdiff_t>(ji));
             Changed = true;
             break;
@@ -1577,7 +1645,6 @@ int pass_optimize_basic_block_joins(cmpbep_pass_manager_context* pm_ctx) {
     return 0;
 }
 
-// 0x01d604d0: cse_nodes (Common Subexpression Elimination within basic blocks)
 int pass_cse_nodes(cmpbep_pass_manager_context* pm_ctx) {
     auto& LIR = pm_ctx->shader_ctx->lir;
     std::unordered_map<uint32_t, uint32_t> Repl;
@@ -1672,6 +1739,151 @@ int pass_conditional_select(cmpbep_pass_manager_context* pm_ctx) {
     if (LIR.blocks.size() < 3) return 0;
 
     bool ChangedAny = false;
+
+    // Fold conditional discard branches (if (cond) discard; -> predicated DISCARD cond; BR cont)
+    // here in conditional_select rather than optimize_basic_block_sequences, matching r54p3.
+    {
+        auto isPureRetBlock = [&](uint32_t Lbl) -> bool {
+            for (const auto& B2 : LIR.blocks) {
+                if (B2.label_id != Lbl) continue;
+                bool HasRet = false;
+                for (const auto& N2 : B2.nodes) {
+                    if (N2.erased) continue;
+                    if (N2.op == cmpbe_op::RET) HasRet = true;
+                    else if (N2.op == cmpbe_op::PHI && N2.use_count == 0) continue;
+                    else return false;
+                }
+                return HasRet;
+            }
+            return false;
+        };
+        auto isDiscardOnlyBlock = [&](const cmpbe_lir_bb& CandBB, uint32_t ContLbl) -> bool {
+            bool HasDiscard = false;
+            for (const auto& CN : CandBB.nodes) {
+                if (CN.erased) continue;
+                if (CN.op == cmpbe_op::DISCARD) HasDiscard = true;
+                else if (CN.op == cmpbe_op::RET) continue;
+                else if (CN.op == cmpbe_op::BR &&
+                         (CN.target_bb == ContLbl || isPureRetBlock(CN.target_bb))) continue;
+                else return false;
+            }
+            return HasDiscard;
+        };
+
+        for (size_t bbi = 0; bbi < LIR.blocks.size(); ++bbi) {
+            auto& BB = LIR.blocks[bbi];
+            int tIdx = -1;
+            for (int ni = static_cast<int>(BB.nodes.size()) - 1; ni >= 0; --ni) {
+                if (!BB.nodes[ni].erased) { tIdx = ni; break; }
+            }
+            if (tIdx < 0) continue;
+            cmpbe_node& Term = BB.nodes[tIdx];
+            if (Term.op != cmpbe_op::CONDBR || Term.args.empty()) continue;
+
+            uint32_t TrueLbl = Term.target_bb;
+            uint32_t FalseLbl = Term.false_bb;
+            if (TrueLbl == 0 || FalseLbl == 0 || TrueLbl == FalseLbl) continue;
+
+            std::unordered_map<uint32_t, int> PredCnt;
+            for (const auto& B : LIR.blocks) {
+                for (const auto& N : B.nodes) {
+                    if (N.erased) continue;
+                    if (N.op == cmpbe_op::BR && N.target_bb != 0) PredCnt[N.target_bb]++;
+                    else if (N.op == cmpbe_op::CONDBR) {
+                        if (N.target_bb != 0) PredCnt[N.target_bb]++;
+                        if (N.false_bb != 0 && N.false_bb != N.target_bb) PredCnt[N.false_bb]++;
+                    } else if (N.op == cmpbe_op::SWITCH) {
+                        if (N.target_bb != 0) PredCnt[N.target_bb]++;
+                        for (int t : N.swizzle) if (t != 0) PredCnt[static_cast<uint32_t>(t)]++;
+                    }
+                }
+            }
+
+            size_t discardIdx = LIR.blocks.size();
+            uint32_t contLbl = 0;
+            bool negateCond = false;
+            for (size_t k = 0; k < LIR.blocks.size(); ++k) {
+                if (k == bbi) continue;
+                if (LIR.blocks[k].label_id == TrueLbl && PredCnt[TrueLbl] == 1 &&
+                    isDiscardOnlyBlock(LIR.blocks[k], FalseLbl)) {
+                    discardIdx = k;
+                    contLbl = FalseLbl;
+                    negateCond = false;
+                    break;
+                }
+                if (LIR.blocks[k].label_id == FalseLbl && PredCnt[FalseLbl] == 1 &&
+                    isDiscardOnlyBlock(LIR.blocks[k], TrueLbl)) {
+                    discardIdx = k;
+                    contLbl = TrueLbl;
+                    negateCond = true;
+                    break;
+                }
+            }
+            if (discardIdx == LIR.blocks.size()) continue;
+
+            uint32_t CondNodeId = Term.args[0];
+            if (negateCond) {
+                cmpbe_node NotNode;
+                NotNode.id = LIR.next_node_id++;
+                NotNode.op = cmpbe_op::NOT;
+                NotNode.name = "not_discard";
+                NotNode.num_components = 1;
+                NotNode.bit_width = 1;
+                NotNode.is_float = false;
+                NotNode.args = {CondNodeId};
+                uint32_t notId = NotNode.id;
+                BB.nodes.insert(BB.nodes.begin() + tIdx, std::move(NotNode));
+                tIdx++;
+                CondNodeId = notId;
+            }
+
+            cmpbe_node& TermRef = BB.nodes[tIdx];
+            TermRef.op = cmpbe_op::DISCARD;
+            TermRef.name = "discard_cond";
+            TermRef.args = {CondNodeId};
+            TermRef.target_bb = 0;
+            TermRef.false_bb = 0;
+
+            cmpbe_node BrNode;
+            BrNode.id = LIR.next_node_id++;
+            BrNode.op = cmpbe_op::BR;
+            BrNode.name = "br";
+            BrNode.num_components = 0;
+            BrNode.bit_width = 0;
+            BrNode.is_float = false;
+            BrNode.target_bb = contLbl;
+            BB.nodes.push_back(std::move(BrNode));
+
+            uint32_t erasedLbl = LIR.blocks[discardIdx].label_id;
+            LIR.blocks.erase(LIR.blocks.begin() + static_cast<ptrdiff_t>(discardIdx));
+            if (discardIdx < bbi) --bbi;
+
+            std::unordered_map<uint32_t, uint32_t> PhiRepl;
+            for (auto& B : LIR.blocks) {
+                for (auto& N : B.nodes) {
+                    if (N.erased || N.op != cmpbe_op::PHI) continue;
+                    std::vector<std::pair<uint32_t, uint32_t>> KeptInc;
+                    std::vector<uint32_t> KeptArgs;
+                    for (const auto& inc : N.phi_incomings) {
+                        if (inc.first != erasedLbl) {
+                            KeptInc.push_back(inc);
+                            KeptArgs.push_back(inc.second);
+                        }
+                    }
+                    if (KeptInc.size() != N.phi_incomings.size()) {
+                        N.phi_incomings = std::move(KeptInc);
+                        N.args = std::move(KeptArgs);
+                        if (N.args.size() == 1) {
+                            PhiRepl[N.id] = N.args[0];
+                            N.erased = true;
+                        }
+                    }
+                }
+            }
+            if (!PhiRepl.empty()) applyLirReplacements(LIR, PhiRepl);
+            ChangedAny = true;
+        }
+    }
     std::unordered_map<uint32_t, uint32_t> TrivialRepl;
     auto isIdenticalValue = [&](uint32_t A, uint32_t B) -> bool {
         if (A == B) return true;

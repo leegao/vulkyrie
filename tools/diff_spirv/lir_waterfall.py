@@ -521,3 +521,83 @@ def run_lir_waterfall_sweep(
         ],
     }
     return payload, "\n".join(lines)
+
+
+def extract_pass_block(raw_text: str, pass_name: str, occ: int = 1) -> Optional[str]:
+    """Extract the full header + body lines for the Nth occurrence of pass_name."""
+    lines = raw_text.splitlines()
+    seen = 0
+    capturing = False
+    out: List[str] = []
+    for line in lines:
+        m = _LIR_PASS_HDR_RE.match(line.strip())
+        if m:
+            if capturing:
+                break
+            pname = m.group(2).strip()
+            if pname == pass_name:
+                seen += 1
+                if seen == occ:
+                    capturing = True
+                    out.append(line)
+            continue
+        if capturing:
+            if line.startswith("===") or line.startswith("---"):
+                break
+            out.append(line)
+    return "\n".join(out) if out else None
+
+
+def run_lir_full_diff(
+    spv_path: Path,
+    paths: CompilerPaths,
+    pass_spec: str,
+    stage: str = "auto",
+) -> str:
+    """Side-by-side full LIR dump of r54p3 (--emit lir-full) vs mali-llvm (--emit lir)."""
+    pass_name = pass_spec
+    occ = 1
+    if "#" in pass_spec:
+        parts = pass_spec.rsplit("#", 1)
+        pass_name = parts[0]
+        try:
+            occ = max(1, int(parts[1]))
+        except ValueError:
+            occ = 1
+
+    resolved_stage = (detect_spirv_stage(spv_path) if (not stage or stage == "auto") else stage) or "auto"
+    oracle_bin = Path(paths.r54_oracle)
+    full_oracle = Path(spv_path).resolve().parents[3] / "oracles_repo" / "build" / "ddk_google_r54p3_compiler"
+    if full_oracle.exists():
+        oracle_bin = full_oracle
+    r54_cmd = [
+        str(oracle_bin),
+        "--emit", "lir-full",
+        "--pass", pass_name,
+        "--stage", resolved_stage,
+        "--spirv", str(spv_path),
+    ]
+    vm_cmd = [
+        str(paths.mali_llvm),
+        "--emit", "lir",
+        "--stage", resolved_stage,
+        "--spirv", str(spv_path),
+    ]
+    r54_proc = subprocess.run(r54_cmd, capture_output=True, text=True, timeout=60)
+    vm_proc = subprocess.run(vm_cmd, capture_output=True, text=True, timeout=60)
+
+    r54_block = extract_pass_block(r54_proc.stdout + "\n" + r54_proc.stderr, pass_name, occ)
+    vm_block = extract_pass_block(vm_proc.stdout + "\n" + vm_proc.stderr, pass_name, occ)
+
+    out = [
+        "=" * 100,
+        f" FULL LIR SIDE-BY-SIDE: {spv_path.name} ({resolved_stage}) @ {pass_name}#{occ}",
+        "=" * 100,
+        "--- r54p3 (--emit lir-full) ---",
+        r54_block if r54_block else f"<not found: {pass_name}#{occ}>",
+        "",
+        "--- mali-llvm (--emit lir) ---",
+        vm_block if vm_block else f"<not found: {pass_name}#{occ}>",
+        "=" * 100,
+    ]
+    return "\n".join(out)

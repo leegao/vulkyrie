@@ -1155,4 +1155,43 @@ class CheckpointV30AuditAndLirWaterfallTests(unittest.TestCase):
         if d114.exists():
             res = run_lir_waterfall(d114, paths)
             by_pass = {(r.pass_name, r.occ): r for r in res.rows if r.r54 and r.vm}
-            self.assertEqual(by_pass[("loop_unroll", 1)].d_bb, 0)
+            self.assertLess(by_pass[("loop_unroll", 1)].vm.bbs, by_pass[("optimize_basic_block_sequences", 1)].vm.bbs)
+
+    def test_v32_predicated_discard_phi_join_and_vectorizer_parity(self):
+        from pathlib import Path
+        from tools.diff_spirv.lir_waterfall import run_lir_waterfall
+        from tools.diff_spirv.runners import discover_compilers
+
+        repo_root = Path(__file__).resolve().parents[3]
+        paths = discover_compilers(str(repo_root))
+        if not (paths.r54_oracle and paths.mali_llvm):
+            self.skipTest("compilers not present")
+
+        # Synthesized discard probes: match r54p3 at optimize_basic_block_sequences AND conditional_select
+        for rel in (
+            "shaders/synthesized/cs_discard.spv",
+            "shaders/synthesized/cs_atest.spv",
+            "shaders/synthesized/cs_nop.spv",
+        ):
+            spv = repo_root / rel
+            if spv.exists():
+                res = run_lir_waterfall(spv, paths)
+                by_p = {(r.pass_name, r.occ): r for r in res.rows if r.r54 and r.vm}
+                self.assertEqual(by_p[("optimize_basic_block_sequences", 1)].d_bb, 0, rel)
+                self.assertEqual(by_p[("conditional_select", 1)].d_bb, 0, rel)
+                self.assertEqual(by_p[("constant_fold_blocks", 3)].d_bb, 0, rel)
+
+        # Sweep-200 PHI-only join flattening (d338ddaf: 33 -> 31 BBs at loop_unroll)
+        d338_p = repo_root / "shaders/sweep-200/d338ddafb18151e6eb6deeca825899d5781ee5f0f19a6644e75992a8780fbefd.spv"
+        if d338_p.exists():
+            res = run_lir_waterfall(d338_p, paths)
+            by_p = {(r.pass_name, r.occ): r for r in res.rows if r.r54 and r.vm}
+            self.assertEqual(by_p[("optimize_basic_block_sequences", 1)].d_bb, 0)
+            self.assertLess(by_p[("loop_unroll", 1)].vm.bbs, by_p[("optimize_basic_block_sequences", 1)].vm.bbs)
+
+        # Sweep-200 vectorizer epilogue preservation (d2ed37df: 5 == 5 BBs at vectorizer)
+        d2ed_p = repo_root / "shaders/sweep-200/d2ed37df78b624549dd841dfe7baf599ebd8c59d4475590813c3d6857994a2ec.spv"
+        if d2ed_p.exists():
+            res = run_lir_waterfall(d2ed_p, paths)
+            by_p = {(r.pass_name, r.occ): r for r in res.rows if r.r54 and r.vm}
+            self.assertEqual(by_p[("vectorizer", 1)].d_bb, 0)

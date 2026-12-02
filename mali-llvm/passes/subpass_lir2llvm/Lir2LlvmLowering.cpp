@@ -3027,6 +3027,7 @@ std::string printModuleGlobalsAndFunctionIR(const mali::Module& M) {
 }
 
 int lir2llvm(cmpbep_pass_manager_context* pm_ctx) {
+    pass_normalize_before_llvm(pm_ctx);
     cmpbe_shader_context* ctx = pm_ctx->shader_ctx;
     ctx->llvm_ctx = std::make_unique<mali::LLVMContext>();
     ctx->llvm_module = std::make_unique<mali::Module>(ctx->shader_name, *ctx->llvm_ctx);
